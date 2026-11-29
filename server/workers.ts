@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { planObject, PlanError } from './plans.js';
 
@@ -11,8 +12,15 @@ const eventTypes = new Set(['accepted', 'ready', 'step.started', 'step.verified'
   'capture.started', 'capture.finished', 'failed', 'cancelled', 'heartbeat']);
 const workerErrors: Record<string, string> = {
   RESOURCE_BUSY: '当前桌面已被其他录制占用，请结束该任务后手动重试。',
-  WORKER_UNAVAILABLE: '请检查 Windows、Edge、Python、PyAutoGUI、Playwright 和 FFmpeg。',
-  DESKTOP_UNAVAILABLE: '请使用单主屏，保持录制窗口在前台并检查定位与 Network 面板。',
+  WORKER_UNAVAILABLE: '请检查 Windows、Edge、Python、PyAutoGUI、UI Automation 和 FFmpeg。',
+  DESKTOP_UNAVAILABLE: '请保持录制用的 Edge 窗口在前台和同一屏幕内，并检查页面定位。',
+  EDGE_FOCUS_UNAVAILABLE: '请打开常用 Edge，并把要录制的 Edge 窗口保持在前台后重试。',
+  RECORDING_TAB_INACTIVE: '录制标签未获得焦点、已切换或已关闭。请重新开始录制，并停留在自动打开的演示标签。',
+  FRAME_UNAVAILABLE: '录制页面中的业务界面未能加载，请检查当前源码预览后重试。',
+  PAGE_UNAVAILABLE: '录制页面已离开当前项目入口，请重新开始录制。',
+  VIEWPORT_UNAVAILABLE: '无法校准 Edge 页面视口，请检查页面是否完整显示后重试。',
+  DISPLAY_CHANGED: '无法保持录制屏幕。请让 Edge 留在同一屏幕，并保持显示布局和缩放稳定后重试。',
+  TASKBAR_NOT_VISIBLE: 'Edge 所在屏幕的 Windows 任务栏不可见。请在该屏显示任务栏，并关闭自动隐藏后重试。',
   DATA_PREPARATION_FAILED: '无法准备当前项目的演示数据，请核对准备策略。',
   CAPTURE_FAILED: '无法开始或封闭桌面采集，请检查 FFmpeg 与当前显示设置。',
   STEP_FAILED: '步骤定位、动作或结果检查失败，请核对方案中的目标与预期。',
@@ -21,7 +29,8 @@ const workerErrors: Record<string, string> = {
 
 export function desktopSpawnSpec() {
   if (process.platform !== 'win32') throw new PlanError('WORKER_UNAVAILABLE', workerErrors.WORKER_UNAVAILABLE!);
-  return { command: process.env.DEMO_STUDIO_PYTHON || 'python', args: ['-u', '-B', '-X', 'utf8',
+  const localPython = fileURLToPath(new URL('../.runtime/desktop/Scripts/python.exe', import.meta.url));
+  return { command: process.env.DEMO_STUDIO_PYTHON || (existsSync(localPython) ? localPython : 'python'), args: ['-u', '-B', '-X', 'utf8',
     fileURLToPath(new URL('../workers/desktop/main.py', import.meta.url))] };
 }
 

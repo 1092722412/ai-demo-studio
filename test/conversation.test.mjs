@@ -53,6 +53,24 @@ test('项目多轮对话复用产品 conversationId，不向客户端暴露 Agen
     assert.equal('threadId' in project, false);
     assert.equal('version' in project, false);
     assert.equal('threadId' in second, false);
+
+    for (let index = 0; index < 52; index += 1) {
+      repository.saveMessage({ id: 'm-history-' + index, conversationId: first.conversationId,
+        taskId: null, role: 'user', text: '历史反馈 ' + index,
+        toolCallId: null, state: 'complete', createdAt: new Date(Date.UTC(2020, 0, 1, 0, index)).toISOString() });
+    }
+    const path = `/api/v1/projects/${project.id}/messages?conversationId=${first.conversationId}`;
+    const earliest = (await injectHttp(app, { method: 'GET', url: path + '&limit=1' })).json().data.items;
+    const latest = (await injectHttp(app, { method: 'GET', url: path + '&recent=true&limit=1' })).json().data.items;
+    assert.equal(earliest[0].text, '历史反馈 0');
+    assert.equal(latest[0].text, '已收到第 2 轮。');
+    const third = (await injectHttp(app, { method: 'POST', url: path.split('?')[0], payload: {
+      requestId: 'round-3', conversationId: first.conversationId, purpose: 'discuss', text: '根据刚才的反馈修改。',
+    } })).json().data;
+    await tasks.wait(third.taskId);
+    await waitFor(() => repository.getTask(third.taskId)?.state === 'succeeded');
+    assert.deepEqual(inputs[2].context.messages.slice(-3).map(({ text }) => text),
+      ['补充异常处理。', '已收到第 2 轮。', '根据刚才的反馈修改。']);
   } finally {
     repository?.close();
     await rm(dataRoot, { recursive: true, force: true });

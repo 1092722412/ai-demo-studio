@@ -47,11 +47,6 @@ test('脚本可下载，保存方案后旧包失效且同一 requestId 可重试
   const draft = makePlan(id);
   plan = await request('PUT', '/plan', { draft }, { 'if-match': plan.headers.etag });
   const body = { requestId: 'make-script' };
-  const missingVoice = await request('POST', '/scripts', body);
-  assert.equal(missingVoice.statusCode, 422);
-  const settings = await request('GET', '/settings');
-  assert.equal((await request('PUT', '/settings', { values: { tts: { voice: 'zh-CN-XiaoxiaoNeural' } } },
-    { 'if-match': settings.headers.etag })).statusCode, 200);
   const started = await request('POST', '/scripts', body);
   assert.equal(started.statusCode, 202, started.body);
   const { taskId } = started.json().data;
@@ -80,4 +75,44 @@ test('脚本可下载，保存方案后旧包失效且同一 requestId 可重试
   assert.equal((await request('POST', '/scripts', { requestId: 'replacement' })).json().error.code, 'PLAN_STALE');
   const sources = (await request('GET', '/artifacts?kind=source')).json().data;
   assert.deepEqual(sources.filter(({ state }) => state === 'available').map(({ id }) => id), [replacement.id]);
+});
+
+test('直接从编辑中的方案生成脚本，只有发布成功才更新项目方案', async (t) => {
+  const { repository, id, request, send } = await fixture(t);
+  const task = runningTask(repository, id, 't-direct-source');
+  await createArtifactService(repository).publishArtifact(task.id, { kind: 'source', extension: '.zip',
+    mime: 'application/zip', bytes: sourceZip(), metadata: { sourceKind: 'imported', adapterId: 'synthetic' } });
+  repository.saveTask({ ...task, state: 'succeeded' });
+
+  const before = (await request('GET', '/plan')).json().data;
+  const draft = { ...makePlan(id), description: '编辑中的方案' };
+  const body = { requestId: 'direct-script', draft, editToken: before.editToken };
+  const invalid = await request('POST', '/scripts', { ...body, requestId: 'invalid-script', draft: { steps: [] } });
+  assert.equal(invalid.statusCode, 422);
+  assert.equal(repository.getPlan(id).editToken, before.editToken);
+  assert.deepEqual(repository.getPlan(id).body, before.draft);
+
+  const started = await request('POST', '/scripts', body);
+  assert.equal(started.statusCode, 202, started.body);
+  const { taskId } = started.json().data;
+  const done = await waitForTask(send, taskId);
+  assert.equal(done.state, 'succeeded', JSON.stringify(done));
+  const ready = (await request('GET', '/plan')).json().data;
+  assert.deepEqual(ready.draft, draft);
+  assert.equal(ready.state, 'ready');
+  assert.notEqual(ready.editToken, before.editToken);
+  assert.equal(done.result.manifest.planToken, ready.editToken);
+  assert.equal((await request('POST', '/scripts', body)).json().data.taskId, taskId);
+  assert.equal((await request('POST', '/scripts', { ...body, draft: { ...draft, description: '另一版本' } })).json().error.code,
+    'REQUEST_CONFLICT');
+  assert.equal((await request('POST', '/scripts', { ...body, requestId: 'stale-script' })).json().error.code, 'EDIT_CONFLICT');
+
+  t.mock.method(repository, 'compareAndSavePlan', () => ({ saved: false, editToken: null }));
+  const changed = await request('POST', '/scripts', { requestId: 'failed-publication', editToken: ready.editToken,
+    draft: { ...draft, description: '无法发布的编辑' } });
+  assert.equal(changed.statusCode, 202, changed.body);
+  assert.equal((await waitForTask(send, changed.json().data.taskId)).state, 'failed');
+  assert.equal(repository.getPlan(id).editToken, ready.editToken);
+  const artifacts = (await request('GET', '/artifacts?kind=script')).json().data;
+  assert.deepEqual(artifacts.filter(({ state, stale }) => state === 'available' && !stale).map(({ id }) => id), [done.result.artifactId]);
 });

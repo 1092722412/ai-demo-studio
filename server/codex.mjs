@@ -89,7 +89,6 @@ export async function generateWithCodex(job, directory, activity, baseDirectory)
   });
   child.stdin.on('error', () => {});
   child.stdin.end(prompt + (job.threadId ? '\n继续同一项目，以工具返回的本轮消息为准。' : ''), 'utf8');
-  const timeout = setTimeout(() => child.kill(), 260_000);
   let code;
   try {
     code = await new Promise((resolve, reject) => {
@@ -98,8 +97,6 @@ export async function generateWithCodex(job, directory, activity, baseDirectory)
     });
   } catch (error) {
     throw new Error(error.code === 'ENOENT' ? '未找到本机 Codex。请安装并登录 Codex 后重试。' : '无法启动本机 Codex。');
-  } finally {
-    clearTimeout(timeout);
   }
   if (code !== 0) {
     const diagnostics = stderr + '\n' + recentOutput.split(/\r?\n/).filter((line) => {
@@ -117,7 +114,7 @@ export async function generateWithCodex(job, directory, activity, baseDirectory)
     if (/mcp.*(failed|error)|failed.*mcp|not trusted/i.test(diagnostics)) {
       throw new Error('Codex 无法接通工作台。请重试，并检查任务目录内的 codex-error.log。');
     }
-    throw new Error(code === null ? 'Codex 生成超时，可重新提交需求。' : 'Codex 生成失败。可重试，或检查任务目录内的 codex-error.log。');
+    throw new Error(code === null ? 'Codex 进程已中断，可重新提交需求。' : 'Codex 生成失败。可重试，或检查任务目录内的 codex-error.log。');
   }
   let result;
   let skill;

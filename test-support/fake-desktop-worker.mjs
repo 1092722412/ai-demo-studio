@@ -21,6 +21,16 @@ input.on('line', (line) => {
   if (op === 'prepare') {
     capture = payload.capturePath;
     if (mode === 'prepare-wait') return;
+    if (mode === 'alias-unavailable' && new URL(payload.target.url).hostname !== '127.0.0.1') {
+      emit('failed', { code: 'FRAME_UNAVAILABLE' });
+      finish();
+      return;
+    }
+    if (mode === 'taskbar-hidden') {
+      emit('failed', { code: 'TASKBAR_NOT_VISIBLE' });
+      finish();
+      return;
+    }
     emit('ready', { commandId });
   } else if (op === 'start') {
     writeFileSync(capture, 'synthetic video');

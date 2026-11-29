@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { join, sep } from 'node:path';
 import test from 'node:test';
 import { strToU8, zipSync } from 'fflate';
@@ -61,7 +62,7 @@ test('并发打开同一源码共用健康预览，项目与方案保持原状',
   assert.deepEqual(repository.getPlan(id), plan);
 });
 
-test('录制适配器复用当前预览，仅返回固定业务 iframe 与本项目的数据路径', async (t) => {
+test('录制适配器复用当前预览，观察脚本仅在本次录制页面下启用并保留沙箱', async (t) => {
   const ctx = await fixture(t);
   const source = await publish(ctx, generated('合成录制入口'));
   const previews = createPreviewService(ctx.repository);
@@ -69,12 +70,85 @@ test('录制适配器复用当前预览，仅返回固定业务 iframe 与本项
     const { previewUrl } = await previews.open(ctx.id);
     const target = await previews.recordingTarget(ctx.id, source.id);
     assert.equal(target.url, previewUrl + '/');
+    assert.equal(target.workerPort, Number(new URL(previewUrl).port));
     assert.equal(target.framePath, '/demo');
-    assert.ok(target.data.statePath.startsWith(join(ctx.root, 'projects', ctx.id, 'previews') + sep));
+    assert.ok(target.data.statePath.startsWith(join(ctx.repository.getProjectRoot(ctx.id), 'previews') + sep));
     assert.equal(await readFile(target.data.statePath, 'utf8'), '{}');
     assert.equal(await readFile(target.data.seedPath, 'utf8'), '{}');
+    const recordingUrl = target.url + '?__studio_record=' + target.observer.browser;
+    const page = await fetch(recordingUrl);
+    assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+    const html = await page.text();
+    assert.match(html, /recording-host\.js.*sandbox="allow-scripts allow-forms" data-studio-recording/);
+    const businessFrame = html.match(/<iframe\b[^>]*data-studio-recording[^>]*>/)?.[0];
+    assert.match(businessFrame, /\baria-label="演示系统"/);
+    assert.doesNotMatch(businessFrame, /\btitle=/);
+    assert.match(html, /<title[^>]*>录制 · 合成录制入口<\/title>/);
+    const cleanPage = await (await fetch(target.url)).text();
+    assert.match(cleanPage, /recording-entry\.js/);
+    assert.doesNotMatch(cleanPage, /recording-host\.js/);
+    const [, frameUrl] = html.match(/data-studio-recording src="([^"]+)"/);
+    assert.ok(!frameUrl.includes(target.observer.browser));
+    const headers = { 'sec-fetch-dest': 'iframe' };
+    const frame = await fetch(new URL(frameUrl, target.url), { headers });
+    assert.match(frame.headers.get('content-security-policy'), /^sandbox allow-scripts allow-forms;/);
+    assert.match(await frame.text(), /recording-dom\.js/);
+    await target.close();
+    assert.doesNotMatch(await (await fetch(recordingUrl)).text(), /recording-host\.js/);
+    assert.doesNotMatch(await (await fetch(new URL(frameUrl, target.url), { headers })).text(), /recording-dom\.js/);
     await assert.rejects(previews.recordingTarget(ctx.id, 'a-stale'), { code: 'PLAN_STALE' });
     assert.equal((await previews.open(ctx.id)).previewUrl, previewUrl);
+  } finally {
+    await previews.close();
+  }
+});
+
+test('自定义录制域名只在当前观察会话内被接受', async (t) => {
+  const ctx = await fixture(t);
+  const source = await publish(ctx, generated('合成录制域名'));
+  let displayAddress;
+  const previews = createPreviewService(ctx.repository, (server) => new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      displayAddress = 'http://127.0.0.1:' + server.address().port;
+      resolve();
+    });
+  }));
+  try {
+    const { previewUrl } = await previews.open(ctx.id);
+    const port = new URL(previewUrl).port;
+    const hostname = 'ops-demo.test';
+    const throughLoopback = (path, website = hostname, extra = {}, address = displayAddress) => new Promise((resolve, reject) => {
+      const req = httpRequest(address + path, { agent: false, headers: { host: website, ...extra } }, (response) => {
+        response.setEncoding('utf8');
+        let body = '';
+        response.on('data', (chunk) => { body += chunk; });
+        response.on('end', () => resolve(new Response(body, { status: response.statusCode, headers: response.headers })));
+        response.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal((await throughLoopback('/', hostname, {}, previewUrl)).status, 403);
+    const target = await previews.recordingTarget(ctx.id, source.id, hostname);
+    assert.equal(target.url, 'http://' + hostname + '/');
+    assert.equal(target.workerPort, Number(port));
+    assert.equal((await throughLoopback('/', 'wrong.test')).status, 403);
+    const response = await throughLoopback('/?__studio_record=' + target.observer.browser);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+    const [, frameUrl] = (await response.text()).match(/data-studio-recording src="([^"]+)"/);
+    const entry = await throughLoopback('/');
+    assert.equal(entry.status, 403);
+    assert.match(await entry.text(), /recording-entry\.js/);
+    assert.equal((await throughLoopback('/demo', hostname, { 'sec-fetch-dest': 'iframe' })).status, 403);
+    const frame = await throughLoopback(frameUrl);
+    assert.equal(frame.status, 200);
+    assert.match(frame.headers.get('content-security-policy'), /script-src http:\/\/ops-demo\.test;/);
+    assert.match(await frame.text(), /recording-dom\.js/);
+    await target.close();
+    await assert.rejects(throughLoopback('/'), { code: 'ECONNREFUSED' });
+    assert.equal((await fetch(previewUrl)).status, 200);
   } finally {
     await previews.close();
   }
@@ -141,12 +215,12 @@ test('已打开的源码包被截断后回收旧预览', async (t) => {
 
 test('固定模板启动失败时清理临时目录，随后可打开替换的源码', async (t) => {
   const setup = await fixture(t);
-  const { repository, id, root, request } = setup;
+  const { repository, id, request } = setup;
   const source = await publish(setup, { ...generated('损坏的合成项目'), 'manifest.json': '{' });
   const response = await request('POST', '/preview', {});
   assert.equal(response.statusCode, 503, response.body);
   assert.equal(response.json().error.code, 'PREVIEW_UNAVAILABLE');
-  assert.deepEqual(await readdir(join(root, 'projects', id, 'previews')), []);
+  assert.deepEqual(await readdir(join(repository.getProjectRoot(id), 'previews')), []);
   assert.equal(repository.getProject(id).currentSourceId, source.id);
   await publish(setup, generated('替换后可打开'));
   await openPreview(request);
@@ -154,7 +228,7 @@ test('固定模板启动失败时清理临时目录，随后可打开替换的�
 
 test('健康响应不合格时回收已监听的端口，同一源码可重试', async (t) => {
   const setup = await fixture(t);
-  const { id, root, request } = setup;
+  const { repository, id, request } = setup;
   await publish(setup, generated('合成健康检查'));
   const realFetch = globalThis.fetch;
   let failedUrl;
@@ -170,14 +244,14 @@ test('健康响应不合格时回收已监听的端口，同一源码可重试',
   assert.equal(failed.statusCode, 503, failed.body);
   assert.ok(failedUrl);
   await assert.rejects(fetch(failedUrl));
-  assert.deepEqual(await readdir(join(root, 'projects', id, 'previews')), []);
+  assert.deepEqual(await readdir(join(repository.getProjectRoot(id), 'previews')), []);
   await openPreview(request);
 });
 
 test('当前源码替换与 Fastify 关闭回收服务和临时数据，保留 ZIP', async (t) => {
   const setup = await fixture(t);
-  const { app, repository, id, root, request } = setup;
-  const previewDirectory = join(root, 'projects', id, 'previews');
+  const { app, repository, id, request } = setup;
+  const previewDirectory = join(repository.getProjectRoot(id), 'previews');
   const old = await publish(setup, generated('旧合成预览'));
   const oldUrl = await openPreview(request);
   const oldPath = repository.getArtifactPath(id, old.id).path;

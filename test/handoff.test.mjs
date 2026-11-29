@@ -48,9 +48,6 @@ test('录制准备客户端贯通提案、冲突、试听和脚本包，成果�
   assert.deepEqual(latest.draft, saved.draft);
   await api.savePlan(id, proposal, latest.editToken);
 
-  await assert.rejects(api.previewSpeech(id, proposal.narration[0].text), { field: 'tts.voice' });
-  const settings = await api.readSettings(id);
-  await api.saveSettings(id, { tts: { voice: 'zh-CN-XiaoxiaoNeural' } }, settings.editToken);
   const failure = await api.previewSpeech(id, '合成失败输入');
   assert.equal((await waitForTask(send, failure.taskId)).error.code, 'RENDER_FAILED');
   const speech = await api.previewSpeech(id, proposal.narration[0].text);
@@ -59,7 +56,8 @@ test('录制准备客户端贯通提案、冲突、试听和脚本包，成果�
   assert.equal(audioFile.headers['content-type'], 'audio/mpeg');
   assert.equal(audioFile.body, 'synthetic audio');
 
-  const script = await api.generateScripts(id, 'handoff-script');
+  const edited = { ...proposal, description: '生成时应用的编辑' };
+  const script = await api.generateScripts(id, 'handoff-script', { draft: edited, editToken: (await api.getPlan(id)).editToken });
   const completed = await waitForTask(send, script.taskId);
   assert.equal(completed.state, 'succeeded', JSON.stringify(completed));
   const [artifact] = await api.listScripts(id);
@@ -67,7 +65,8 @@ test('录制准备客户端贯通提案、冲突、试听和脚本包，成果�
   assert.equal(artifact.stale, false);
   const download = await inject(artifactContentUrl(id, artifact.id, true));
   assert.match(download.headers['content-disposition'], /\.zip"/);
-  assert.ok(unzipSync(download.rawPayload)['plan.json']);
+  assert.equal(JSON.parse(new TextDecoder().decode(unzipSync(download.rawPayload)['plan.json'])).description, edited.description);
+  assert.deepEqual((await api.getPlan(id)).draft, edited);
 
   const other = await api.createProject({ title: '第二个合成项目', brief: '验证项目隔离' });
   assert.deepEqual((await api.getPlan(other.id)).draft, {});

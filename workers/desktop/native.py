@@ -1,6 +1,9 @@
 """Windows 交互桌面互斥、进程归属与物理窗口检查。"""
 import ctypes
+import subprocess
+from dataclasses import dataclass
 from ctypes import wintypes as win
+from ntpath import basename
 
 
 class DesktopBusy(RuntimeError):
@@ -8,7 +11,39 @@ class DesktopBusy(RuntimeError):
 
 
 class DesktopUnavailable(RuntimeError):
-    pass
+    def __init__(self, message, code="DESKTOP_UNAVAILABLE"):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class RecordingScreen:
+    monitor: int
+    bounds: tuple[int, int, int, int]
+    dpi: int
+    layout: tuple
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("size", win.DWORD), ("monitor", win.RECT), ("work", win.RECT), ("flags", win.DWORD)]
+
+
+class _KeyboardInput(ctypes.Structure):
+    _fields_ = [("key", win.WORD), ("scan", win.WORD), ("flags", win.DWORD), ("time", win.DWORD),
+                ("extra", ctypes.c_size_t)]
+
+
+class _MouseInput(ctypes.Structure):
+    _fields_ = [("x", win.LONG), ("y", win.LONG), ("data", win.DWORD), ("flags", win.DWORD),
+                ("time", win.DWORD), ("extra", ctypes.c_size_t)]
+
+
+class _InputData(ctypes.Union):
+    _fields_ = [("keyboard", _KeyboardInput), ("mouse", _MouseInput)]
+
+
+class _Input(ctypes.Structure):
+    _fields_ = [("type", win.DWORD), ("data", _InputData)]
 
 
 class _BasicLimits(ctypes.Structure):
@@ -48,17 +83,24 @@ class WindowsDesktop:
         self.assign_job = _function(kernel, "AssignProcessToJobObject", win.BOOL, win.HANDLE, win.HANDLE)
         self.current_process = _function(kernel, "GetCurrentProcess", win.HANDLE)
         self.open_process = _function(kernel, "OpenProcess", win.HANDLE, win.DWORD, win.BOOL, win.DWORD)
-        self.in_job = _function(kernel, "IsProcessInJob", win.BOOL, win.HANDLE, win.HANDLE, ctypes.POINTER(win.BOOL))
-        self.metrics = _function(user, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
+        self.process_image = _function(kernel, "QueryFullProcessImageNameW", win.BOOL, win.HANDLE,
+                                       win.DWORD, win.LPWSTR, ctypes.POINTER(win.DWORD))
+        self.monitor_from_window = _function(user, "MonitorFromWindow", win.HANDLE, win.HWND, win.DWORD)
+        self.monitor_info = _function(user, "GetMonitorInfoW", win.BOOL, win.HANDLE, ctypes.POINTER(_MonitorInfo))
+        self.window_dpi = _function(user, "GetDpiForWindow", win.UINT, win.HWND)
+        self.monitor_callback = ctypes.WINFUNCTYPE(win.BOOL, win.HANDLE, win.HDC, ctypes.POINTER(win.RECT), win.LPARAM)
+        self.enum_monitors = _function(user, "EnumDisplayMonitors", win.BOOL, win.HDC, ctypes.POINTER(win.RECT), self.monitor_callback, win.LPARAM)
         self.get_foreground = _function(user, "GetForegroundWindow", win.HWND)
         self.window_pid = _function(user, "GetWindowThreadProcessId", win.DWORD, win.HWND, ctypes.POINTER(win.DWORD))
         self.window_class = _function(user, "GetClassNameW", ctypes.c_int, win.HWND, win.LPWSTR, ctypes.c_int)
         self.window_at = _function(user, "WindowFromPoint", win.HWND, win.POINT)
         self.ancestor = _function(user, "GetAncestor", win.HWND, win.HWND, win.UINT)
         self.find_window = _function(user, "FindWindowW", win.HWND, win.LPCWSTR, win.LPCWSTR)
+        self.find_window_ex = _function(user, "FindWindowExW", win.HWND, win.HWND, win.HWND, win.LPCWSTR, win.LPCWSTR)
         self.get_rect = _function(user, "GetWindowRect", win.BOOL, win.HWND, ctypes.POINTER(win.RECT))
         self.visible = _function(user, "IsWindowVisible", win.BOOL, win.HWND)
         self.key_state = _function(user, "GetAsyncKeyState", ctypes.c_short, ctypes.c_int)
+        self.send_input = _function(user, "SendInput", win.UINT, win.UINT, ctypes.POINTER(_Input), ctypes.c_int)
         self.set_dpi = _function(user, "SetProcessDpiAwarenessContext", win.BOOL, win.HANDLE)
         self.get_dpi = _function(user, "GetThreadDpiAwarenessContext", win.HANDLE)
         self.same_dpi = _function(user, "AreDpiAwarenessContextsEqual", win.BOOL, win.HANDLE, win.HANDLE)
@@ -107,41 +149,84 @@ class WindowsDesktop:
             self.close_handle(self.mutex)
             self.mutex = None
 
-    def screen(self):
-        width, height = self.metrics(0), self.metrics(1)
-        taskbar = self.find_window("Shell_TrayWnd", None)
-        rect = win.RECT()
-        if (self.metrics(80) != 1 or width <= 0 or height <= 0
-                or not taskbar or not self.visible(taskbar) or not self.get_rect(taskbar, ctypes.byref(rect))
-                or min(rect.right, width) - max(rect.left, 0) < 3
-                or min(rect.bottom, height) - max(rect.top, 0) < 3):
-            raise DesktopUnavailable("需要任务栏可见的单主屏")
-        return width, height
+    def screen(self, hwnd):
+        monitor = self.monitor_from_window(hwnd, 0)
+        info = _MonitorInfo()
+        info.size = ctypes.sizeof(info)
+        dpi = self.window_dpi(hwnd)
+        if not monitor or not dpi or not self.monitor_info(monitor, ctypes.byref(info)):
+            raise DesktopUnavailable("无法确定 Edge 窗口所在的屏幕", "DISPLAY_CHANGED")
+        rect = info.monitor
+        bounds = (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+        layout = []
 
-    def owns_edge(self, hwnd):
+        @self.monitor_callback
+        def visit(handle, _dc, rectangle, _data):
+            area = rectangle.contents
+            layout.append((handle, area.left, area.top, area.right, area.bottom))
+            return True
+
+        if min(bounds[2:]) <= 0 or not self.enum_monitors(None, None, visit, 0) or monitor not in {item[0] for item in layout}:
+            raise DesktopUnavailable("无法确认显示布局", "DISPLAY_CHANGED")
+        return RecordingScreen(monitor, bounds, dpi, tuple(sorted(layout)))
+
+    def require_taskbar(self, screen):
+        left, top, width, height = screen.bounds
+        rect = win.RECT()
+
+        def on_screen(window):
+            return (window and self.visible(window) and self.get_rect(window, ctypes.byref(rect))
+                    and min(rect.right, left + width) - max(rect.left, left) >= 3
+                    and min(rect.bottom, top + height) - max(rect.top, top) >= 3)
+
+        if on_screen(self.find_window("Shell_TrayWnd", None)):
+            return
+        taskbar = self.find_window_ex(None, None, "Shell_SecondaryTrayWnd", None)
+        while taskbar:
+            if on_screen(taskbar):
+                return
+            taskbar = self.find_window_ex(None, taskbar, "Shell_SecondaryTrayWnd", None)
+        raise DesktopUnavailable("目标屏幕上的 Windows 任务栏不可见", "TASKBAR_NOT_VISIBLE")
+
+    def edge_path(self, hwnd):
         if not hwnd or not self.visible(hwnd):
-            return False
+            return None
         name = ctypes.create_unicode_buffer(64)
         self.window_class(hwnd, name, len(name))
         if name.value != "Chrome_WidgetWin_1":
-            return False
+            return None
         pid = win.DWORD()
         self.window_pid(hwnd, ctypes.byref(pid))
         process = self.open_process(0x1000, False, pid.value)
         if not process:
-            return False
+            return None
         try:
-            member = win.BOOL()
-            return bool(self.in_job(process, self.job, ctypes.byref(member)) and member.value)
+            path = ctypes.create_unicode_buffer(32768)
+            size = win.DWORD(len(path))
+            if self.process_image(process, 0, path, ctypes.byref(size)) and basename(path.value).lower() == "msedge.exe":
+                return path.value
+            return None
         finally:
             self.close_handle(process)
 
+    def open_edge_tab(self, hwnd, url):
+        executable = self.edge_path(hwnd)
+        if not executable or self.get_foreground() != hwnd:
+            raise DesktopUnavailable("录制窗口失焦", "EDGE_FOCUS_UNAVAILABLE")
+        try:
+            subprocess.Popen([executable, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            raise DesktopUnavailable("无法在 Edge 打开录制地址", "PAGE_UNAVAILABLE") from error
+
     def foreground_edge(self):
+        foreground = self.get_foreground()
+        if self.edge_path(foreground):
+            return foreground
         windows = []
 
         @self.enum_callback
         def visit(hwnd, _):
-            if self.owns_edge(hwnd):
+            if self.edge_path(hwnd):
                 windows.append(hwnd)
             return True
 
@@ -159,3 +244,18 @@ class WindowsDesktop:
 
     def stop_pressed(self):
         return all(self.key_state(key) & 0x8000 for key in (0x11, 0x12, 0x10, 0x79))
+
+    def write_ascii(self, char):
+        if len(char) != 1 or not " " <= char <= "~":
+            raise ValueError("仅支持可打印 ASCII 字符")
+        self.write_ascii_text(char)
+
+    def write_ascii_text(self, text):
+        if not text or any(not " " <= char <= "~" for char in text):
+            raise ValueError("仅支持可打印 ASCII 字符")
+        # KEYEVENTF_UNICODE 生成 VK_PACKET，避免按键被活动输入法重新解释。
+        events = (_Input * (len(text) * 2))(*(
+            _Input(1, _InputData(keyboard=_KeyboardInput(0, ord(char), flags, 0, 0)))
+            for char in text for flags in (0x0004, 0x0006)))
+        if self.send_input(len(events), events, ctypes.sizeof(_Input)) != len(events):
+            raise OSError("无法发送 Windows 文本输入事件")

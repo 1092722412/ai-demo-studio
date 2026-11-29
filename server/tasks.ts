@@ -5,6 +5,7 @@ import {
   type AiInput,
   type AiResult,
   type AiRuntime,
+  type SystemDelivery,
 } from './ai/contracts.js';
 
 export type TaskState = 'queued' | 'running' | 'waiting_input' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
@@ -21,6 +22,7 @@ export type TaskRuntimeDependencies = Omit<AiRuntime, 'signal' | 'emit' | 'await
 export type TaskServiceOptions = {
   adapter: AiAdapter;
   createRuntime(input: AiInput): TaskRuntimeDependencies | Promise<TaskRuntimeDependencies>;
+  checkSystem?(delivery: SystemDelivery, signal: AbortSignal): Promise<string[]>;
   onEvent?(taskId: string, event: AiEvent): void | Promise<void>;
   maxEventBytes?: number;
 };
@@ -40,7 +42,6 @@ type TaskRun = {
   error: AiTaskError | null;
   execution: Promise<void>;
   cancelRequested: boolean;
-  timedOut: boolean;
   permissions: Map<string, PendingPermission>;
 };
 
@@ -66,7 +67,6 @@ export class TaskService {
       error: null,
       execution: Promise.resolve(),
       cancelRequested: false,
-      timedOut: false,
       permissions: new Map(),
     };
     this.runs.set(input.taskId, run);
@@ -120,10 +120,6 @@ export class TaskService {
       return;
     }
     run.state = 'running';
-    const timer = setTimeout(() => {
-      run.timedOut = true;
-      run.controller.abort('task-timeout');
-    }, input.limits.timeoutMs);
     try {
       const dependencies = await this.options.createRuntime(input);
       const runtime: AiRuntime = {
@@ -137,11 +133,9 @@ export class TaskService {
         },
         awaitPermission: (event) => this.awaitPermission(run, event),
       };
-      const result = await this.options.adapter.execute(input, runtime);
+      const result = await this.runWithSystemChecks(input, runtime);
       if (run.controller.signal.aborted) {
-        this.finishError(run, run.timedOut
-          ? new AiTaskError('TIMEOUT', 'AI 任务已达到时限。', true)
-          : new AiTaskError('TASK_CANCELLED', 'AI 任务已取消。'));
+        this.finishError(run, new AiTaskError('TASK_CANCELLED', 'AI 任务已取消。'));
         return;
       }
       run.result = result;
@@ -151,11 +145,7 @@ export class TaskService {
       const taskError = error instanceof AiTaskError
         ? error
         : new AiTaskError('CONNECTION_UNAVAILABLE', 'AI 任务执行失败，请检查连接后重试。', true);
-      if (run.timedOut) {
-        this.finishError(run, taskError.code === 'WORKER_LOST' && !taskError.confirmedStopped
-          ? taskError
-          : new AiTaskError('TIMEOUT', 'AI 任务已达到时限。', true, taskError.confirmedStopped));
-      } else if (run.cancelRequested) {
+      if (run.cancelRequested) {
         this.finishError(run, taskError.code === 'WORKER_LOST' && !taskError.confirmedStopped
           ? taskError
           : new AiTaskError('TASK_CANCELLED', 'AI 任务已停止。', false, taskError.confirmedStopped));
@@ -163,13 +153,50 @@ export class TaskService {
         this.finishError(run, taskError);
       }
     } finally {
-      clearTimeout(timer);
       for (const pending of run.permissions.values()) {
         pending.removeAbort();
         pending.reject(new AiTaskError('TASK_CANCELLED', 'AI 任务已停止。'));
       }
       run.permissions.clear();
     }
+  }
+
+  private async runWithSystemChecks(input: AiInput, runtime: AiRuntime): Promise<AiResult> {
+    const { adapter, checkSystem } = this.options;
+    let result = await adapter.execute(input, runtime);
+    if (!checkSystem || (input.purpose === 'discuss' && input.context.scopeReview)) return result;
+
+    const maxRepairs = 2;
+    for (let attempt = 0; result.delivery?.kind === 'system'; attempt += 1) {
+      runtime.signal.throwIfAborted();
+      const callId = 'generation-check-' + (attempt + 1);
+      const label = attempt === 0 ? '检查生成系统' : `检查第 ${attempt} 次修复`;
+      await runtime.emit({ type: 'tool.started', callId, name: 'generation_check', label });
+      let issues: string[];
+      try {
+        issues = await checkSystem(result.delivery, runtime.signal);
+      } catch (error) {
+        runtime.signal.throwIfAborted();
+        const summary = error instanceof Error ? error.message : '生成校验环境未能运行。';
+        await runtime.emit({ type: 'tool.finished', callId, ok: false, summary });
+        throw new AiTaskError('GENERATION_CHECK_UNAVAILABLE', summary, true);
+      }
+      runtime.signal.throwIfAborted();
+      const summary = issues.length ? issues.join('；') : '站内导航和分页检查通过';
+      await runtime.emit({ type: 'tool.finished', callId, ok: issues.length === 0, summary });
+      if (!issues.length) return result;
+      if (attempt === maxRepairs) throw new AiTaskError('GENERATION_CHECK_FAILED', summary, true);
+
+      result = await adapter.execute({
+        ...input,
+        nativeSessionRef: result.nativeSessionRef,
+        context: { ...input.context, generationFeedback: issues },
+      }, runtime);
+      if (result.delivery?.kind !== 'system') {
+        throw new AiTaskError('GENERATION_CHECK_FAILED', '自动修复未交付完整系统。' + summary, true);
+      }
+    }
+    return result;
   }
 
   private awaitPermission(

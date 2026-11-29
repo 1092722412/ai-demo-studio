@@ -32,30 +32,35 @@ test('源码构建拒绝超过固定模板和脚本读取上限的 UTF-8 初态'
   }), { code: 'OUTPUT_INVALID' });
 });
 
-async function setup(t, { mode = 'success', output = generated, denyPublication = false, systemSourceBuilder } = {}) {
+async function setup(t, { mode = 'success', output = generated, denyPublication = false, systemSourceBuilder, scoped = false,
+  systemGenerationCheck = async () => [] } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'studio-system-'));
   const trace = join(directory, 'codex.jsonl');
+  const scopedDelivery = join(directory, 'scoped-delivery.json');
   await writeFile(trace, '');
+  await writeFile(scopedDelivery, '{}');
   const readTrace = async () => (await readFile(trace, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
   let plan;
   const adapter = createCodexAppServerAdapter({
     projectRoot: root, systemRoot: root, startupTimeoutMs: 3000, interruptTimeoutMs: 1000,
     buildLaunch: (context) => ({ command: process.execPath, args: [fakeServer, context] }),
     spawnProcess: (command, args, options) => spawn(command, args, { ...options, env: {
-      ...process.env, FAKE_CODEX_MODE: mode, FAKE_CODEX_SKILL: skill, FAKE_CODEX_TRACE: trace,
+      ...process.env, FAKE_CODEX_MODE: mode, FAKE_CODEX_SKILL: skill, FAKE_CODEX_TRACE: trace, FAKE_CODEX_SCOPED_DELIVERY: scopedDelivery,
       FAKE_CODEX_OUTPUTS: JSON.stringify({
         system: { reply: '已整理系统交付。', project: output },
-        requirements: { reply: '已提议制作范围。', items: [{ text: item.text, outcome: item.outcome, sourceRef: null }] },
+        discuss: { reply: output ? '已按本轮需求更新系统。' : '当前列表可查询。', project: output },
+        requirements: { reply: '已提议制作范围。', items: [{ text: item.text, outcome: item.outcome, sourceRef: null,
+          ...(scoped ? { system: '查询页', demonstration: '打开结果', question: '' } : {}) }] },
         plan: { reply: '已整理方案草稿。', draftJson: JSON.stringify(plan) },
       }),
     } }),
   });
-  const studio = await createStudio({ dataRoot: directory, adapter, systemSourceBuilder });
+  const studio = await createStudio({ dataRoot: directory, adapter, systemSourceBuilder, systemGenerationCheck });
   let closing;
   const close = () => closing ??= studio.close();
   t.after(async () => { await close(); await rm(directory, { recursive: true, force: true }); });
   const send = (method, url, payload, headers) => injectHttp(studio.app, { method, url, payload, headers });
-  const { id } = (await send('POST', '/api/v1/projects', { title: '合成项目', brief: '验证生成与替换' })).json().data;
+  const { id } = (await send('POST', '/api/v1/projects', { title: '合成项目', brief: '验证生成与替换', scopeReview: scoped })).json().data;
   const prefix = '/api/v1/projects/' + id;
   const request = (method, path, payload, headers) => send(method, prefix + path, payload, headers);
   const start = (purpose = 'system', requestId = purpose) => request('POST', '/messages', { purpose, requestId, text: '处理合成请求' });
@@ -79,7 +84,7 @@ async function setup(t, { mode = 'success', output = generated, denyPublication 
         kind: 'source', mime: 'application/zip', bytes: bytes.length, state: 'available', createdAt: task.createdAt });
       repository.updateProject({ ...repository.getProject(id), currentSourceId: artifactId, stage: 'plan' });
       repository.saveTask({ ...task, state: 'succeeded' });
-      await writeFile(join(directory, 'projects', id, 'source'), '');
+      await writeFile(join(repository.getProjectRoot(id), 'source'), '');
       return artifactId;
     }
     const artifact = await createArtifactService(repository).publishArtifact(task.id, {
@@ -94,12 +99,169 @@ async function setup(t, { mode = 'success', output = generated, denyPublication 
     return waitForTask(send, response.json().data.taskId);
   };
   return { id, request, send, start, save, done, seedSource, repository, directory, close, readTrace,
-    setPlan: (draft) => { plan = draft; } };
+    setPlan: (draft) => { plan = draft; }, setScopedDelivery: (draft, targets) =>
+      writeFile(scopedDelivery, JSON.stringify({ planDraftJson: JSON.stringify(draft), previewTargetsJson: JSON.stringify(targets) })) };
 }
 
-test('模型提案和部分确认均拦截生成，编辑范围撤销受影响确认', async (t) => {
+test('生成校验不通过时将明细交回同一 Codex 对话，通过后才替换旧源码', async (t) => {
+  let calls = 0;
+  const failure = { rule: 'pagination', page: 'rules', element: 'rule-list', reason: '缺少分页。' };
+  const { id, start, done, seedSource, repository, readTrace } = await setup(t, {
+    systemGenerationCheck: async () => (++calls === 1 ? [failure] : []),
+  });
+  const oldSource = await seedSource();
+  const result = await done(await start());
+  assert.equal(result.state, 'succeeded');
+  assert.equal(calls, 2);
+  const turns = (await readTrace()).filter((entry) => entry.method === 'turn/start');
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].params.threadId, turns[1].params.threadId);
+  assert.match(turns[1].params.input[0].text, /rule-list.*缺少分页/);
+  assert.ok(repository.getArtifactPath(id, oldSource));
+  assert.notEqual(repository.getProject(id).currentSourceId, oldSource);
+  assert.equal(repository.listEvents(result.taskId).filter((entry) => entry.type === 'tool.finished'
+    && entry.payload.callId.startsWith('generation-check-')).length, 2);
+});
+
+test('两轮自动修复均未通过则保留上一版及其文件', async (t) => {
+  let calls = 0;
+  const { id, start, done, seedSource, repository } = await setup(t, {
+    systemGenerationCheck: async () => {
+      calls += 1;
+      return [{ rule: 'navigation', page: '', element: 'menu', reason: '站内链接未接入组件。' }];
+    },
+  });
+  const oldSource = await seedSource();
+  const oldPath = repository.getArtifactPath(id, oldSource).path;
+  const oldBytes = await readFile(oldPath);
+  const result = await done(await start());
+  assert.equal(result.state, 'failed');
+  assert.equal(result.error.code, 'GENERATION_CHECK_FAILED');
+  assert.match(result.error.message, /menu/);
+  assert.equal(calls, 3);
+  assert.equal(repository.getProject(id).currentSourceId, oldSource);
+  assert.deepEqual(await readFile(oldPath), oldBytes);
+});
+
+test('同一个对话可直接生成首版并根据反馈替换，两个版本均无需制作条款', async (t) => {
+  const { id, request, done, repository, readTrace } = await setup(t);
+  const first = await request('POST', '/messages', { requestId: 'chat-first', purpose: 'discuss', text: '做一个合成查询页面。' });
+  const initial = await done(first);
+  assert.equal(initial.state, 'succeeded', JSON.stringify(initial.error));
+  assert.ok(initial.result.sourceArtifactId);
+  const conversationId = first.json().data.conversationId;
+  const feedback = { requestId: 'chat-adjust', purpose: 'discuss', conversationId, text: '在列表上方加筛选。' };
+  const revision = await request('POST', '/messages', feedback);
+  const updated = await done(revision);
+  assert.equal(updated.state, 'succeeded', JSON.stringify(updated.error));
+  assert.ok(updated.result.sourceArtifactId);
+  assert.notEqual(updated.result.sourceArtifactId, initial.result.sourceArtifactId);
+  assert.equal(repository.getProject(id).currentSourceId, updated.result.sourceArtifactId);
+  assert.ok(repository.getArtifactPath(id, initial.result.sourceArtifactId));
+  assert.deepEqual(repository.listRequirements(id), []);
+  const context = (await readTrace()).filter(({ event }) => event === 'context').at(-1);
+  assert.equal(context.fileIndex[0].artifactId, initial.result.sourceArtifactId);
+  assert.deepEqual(context.messages.map(({ text }) => text),
+    ['做一个合成查询页面。', '已按本轮需求更新系统。', '在列表上方加筛选。']);
+  assert.equal((await request('POST', '/messages', feedback)).json().data.taskId, updated.taskId);
+  const settings = await request('GET', '/settings');
+  assert.equal((await request('PUT', '/settings', { values: { tts: { voice: 'zh-CN-XiaoxiaoNeural' } } },
+    { 'if-match': settings.headers.etag })).statusCode, 200);
+  const currentPlan = await request('GET', '/plan');
+  const draft = makePlan(id);
+  draft.source = { ...draft.source, kind: 'generated', adapterId: 'generated-local-node' };
+  draft.data.resetStrategy = 'seed';
+  assert.equal((await request('PUT', '/plan', { draft }, { 'if-match': currentPlan.headers.etag })).statusCode, 200);
+  const script = await done(await request('POST', '/scripts', { requestId: 'chat-script' }));
+  assert.equal(script.state, 'succeeded', JSON.stringify(script.error));
+  assert.equal(repository.getArtifact(script.result.artifactId).metadata.sourceArtifactId, updated.result.sourceArtifactId);
+});
+
+test('同一个对话也可只回答问题，保留当前源码', async (t) => {
+  const { id, request, done, seedSource, repository } = await setup(t, { output: null });
+  const old = await seedSource();
+  const question = await done(await request('POST', '/messages', {
+    requestId: 'chat-question', purpose: 'discuss', text: '当前列表能查询吗？',
+  }));
+  assert.equal(question.state, 'succeeded');
+  assert.equal(question.result.reply, '当前列表可查询。');
+  assert.equal(question.result.delivery, null);
+  assert.equal(repository.getProject(id).currentSourceId, old);
+});
+
+test('启用需求表的项目必须确认当前表格后才能发起系统生成', async (t) => {
+  const { send } = await setup(t);
+  const created = await send('POST', '/api/v1/projects', { title: '确认表测试', brief: '查询结果', scopeReview: true });
+  const base = '/api/v1/projects/' + created.json().data.id;
+  const system = (requestId, scopeToken) => send('POST', base + '/messages', {
+    requestId, purpose: 'system', text: '生成合成系统', scopeToken,
+  });
+  assert.equal((await system('scope-before')).json().error?.code, 'SCOPE_UNCONFIRMED');
+  const initial = await send('GET', base + '/scope');
+  const items = [{ text: '查看结果', system: '查询页', demonstration: '打开结果', outcome: '显示测试值' }];
+  const saved = await send('PUT', base + '/scope', { items, confirm: true }, { 'if-match': initial.headers.etag });
+  assert.equal(saved.statusCode, 200, saved.body);
+  const confirmed = saved.json().data;
+  assert.equal(confirmed.confirmed, true);
+  assert.ok(confirmed.items[0].id);
+  const edited = await send('PUT', base + '/scope', { items: [{ ...confirmed.items[0], outcome: '显示新结果' }] },
+    { 'if-match': saved.headers.etag });
+  assert.equal(edited.statusCode, 200, edited.body);
+  assert.equal(edited.json().data.confirmed, false);
+  assert.equal((await system('scope-after', confirmed.editToken)).json().error?.code, 'SCOPE_UNCONFIRMED');
+});
+
+test('文字分析、确认、同轮方案交付及脚本覆盖校验相互衔接', async (t) => {
+  const { id, request, start, done, setScopedDelivery, repository } = await setup(t, { scoped: true });
+  const analysis = await done(await start('requirements'));
+  assert.equal(analysis.state, 'succeeded', JSON.stringify(analysis.error));
+  const initial = await request('GET', '/scope');
+  const proposed = initial.json().data;
+  assert.equal(proposed.items[0].system, '查询页');
+  assert.equal(proposed.items[0].origin, 'analysis');
+  const question = await request('PUT', '/scope', { items: [{ ...proposed.items[0], question: '如何判定结果？' }], confirm: true },
+    { 'if-match': initial.headers.etag });
+  assert.equal(question.json().error.code, 'SCOPE_INCOMPLETE');
+  const checked = await request('PUT', '/scope', { items: proposed.items, confirm: true }, { 'if-match': initial.headers.etag });
+  const { editToken, items: [{ id: requirementId }] } = checked.json().data;
+  const rejected = await done(await start('discuss', 'scope-discuss'));
+  assert.equal(rejected.error.code, 'SCOPE_UNCONFIRMED');
+  assert.equal(repository.getProject(id).currentSourceId, null);
+  const draft = makePlan(id);
+  draft.source = { ...draft.source, kind: 'generated', adapterId: 'generated-local-node' };
+  draft.data.resetStrategy = 'seed';
+  draft.features[0].requirementId = requirementId;
+  await setScopedDelivery(draft, { [requirementId]: 'result' });
+  const first = await done(await request('POST', '/messages', { purpose: 'system', requestId: 'scope-build', text: '生成', scopeToken: editToken }));
+  assert.equal(first.state, 'succeeded', JSON.stringify(first.error));
+  assert.equal((await request('GET', '/scope')).json().data.previewTargets[requirementId], 'result');
+  const initialPlan = await request('GET', '/plan');
+  assert.deepEqual(initialPlan.json().data.draft, {});
+  assert.deepEqual(initialPlan.json().data.proposal, draft);
+  assert.deepEqual(initialPlan.json().data.issues, []);
+  assert.equal((await request('POST', '/scripts', { requestId: 'unsaved-proposal' })).statusCode, 422);
+  const unlinked = structuredClone(draft);
+  delete unlinked.features[0].requirementId;
+  const stored = await request('PUT', '/plan', { draft: unlinked }, { 'if-match': initialPlan.headers.etag });
+  assert.ok(stored.json().data.issues.some((issue) => issue.code === 'SCOPE_RESULT_MISSING'));
+  assert.equal((await request('POST', '/scripts', { requestId: 'missing-scope' })).json().error.field, '/scope/' + requirementId);
+  const saved = await request('PUT', '/plan', { draft }, { 'if-match': stored.headers.etag });
+  assert.deepEqual(saved.json().data.issues, []);
+  const script = await done(await request('POST', '/scripts', { requestId: 'scope-script' }));
+  assert.equal(script.state, 'succeeded', JSON.stringify(script.error));
+  const revision = structuredClone(draft);
+  revision.narration[0].text = '新提案不会覆盖已存讲解。';
+  await setScopedDelivery(revision, { [requirementId]: 'result' });
+  const second = await done(await request('POST', '/messages', { purpose: 'system', requestId: 'scope-rebuild', text: '更新', scopeToken: editToken }));
+  assert.equal(second.state, 'succeeded', JSON.stringify(second.error));
+  const after = (await request('GET', '/plan')).json().data;
+  assert.equal(after.state, 'needs_update');
+  assert.deepEqual(after.draft, draft);
+  assert.deepEqual(after.proposal, revision);
+});
+
+test('旧条款接口保留提案、编辑令牌和方案失效规则', async (t) => {
   const { request, send, start, save, done, seedSource, id } = await setup(t);
-  assert.equal((await start()).json().error.code, 'REQUIREMENTS_UNCONFIRMED');
   const boundary = 'studio-system-test';
   const upload = await request('POST', '/attachments', Buffer.from(
     '--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="scope.txt"\r\n' +
@@ -112,9 +274,7 @@ test('模型提案和部分确认均拦截生成，编辑范围撤销受影响�
   const proposedScope = (await request('GET', '/requirements')).json().data;
   assert.deepEqual(proposedScope.items, []);
   assert.equal(proposedScope.proposal[0].confirmed, false);
-  assert.equal((await start()).json().error.code, 'REQUIREMENTS_UNCONFIRMED');
   const [first, second] = await save([{ ...item, confirmed: true }, { ...item, text: '对照测试记录', sortOrder: 1, confirmed: false }]);
-  assert.equal((await start()).json().error.code, 'REQUIREMENTS_UNCONFIRMED');
   await save([first, { ...second, confirmed: true }]);
   const old = await seedSource();
   const plan = await request('GET', '/plan');
@@ -130,7 +290,6 @@ test('模型提案和部分确认均拦截生成，编辑范围撤销受影响�
     { 'if-match': settings.headers.etag })).statusCode, 200);
   assert.equal((await request('POST', '/scripts', { requestId: 'scope-changed' })).json().error.code, 'PLAN_STALE');
   assert.equal((await request('GET', '')).json().data.currentSourceId, old);
-  assert.equal((await start()).json().error.code, 'REQUIREMENTS_UNCONFIRMED');
   const scope = await request('GET', '/requirements');
   await request('PATCH', '', { brief: '已修改的测试范围' });
   assert.equal((await request('PUT', '/requirements', { items: [changed, unchanged] },
@@ -171,6 +330,9 @@ test('成功发布替换当前源码，旧脚本失效，新源码可生成方�
   const archive = unzipSync((await send('GET', '/api/v1/artifacts/' + sourceId + '/content?projectId=' + id + '&download=1')).rawPayload);
   assert.equal(strFromU8(archive['server.mjs']), await readFile(join(root, 'template/generated-server.mjs'), 'utf8'));
   assert.equal(strFromU8(archive['app.js']), generated.script);
+  assert.equal(JSON.parse(strFromU8(archive['manifest.json'])).studioUi, 1);
+  assert.match(strFromU8(archive['demo-ui.js']), /createPagination/);
+  assert.match(strFromU8(archive['demo-ui.css']), /studio-pagination/);
   assert.deepEqual(JSON.parse(strFromU8(archive['seed/state.json'])), { items: [] });
   assert.ok(archive['启动演示.cmd']);
   const proposal = await done(await start('plan'));
@@ -181,15 +343,14 @@ test('成功发布替换当前源码，旧脚本失效，新源码可生成方�
   assert.equal(repository.getArtifact(script.result.artifactId).metadata.sourceArtifactId, sourceId);
 });
 
-test('发布新源码后主动回收旧预览，无需再次点击打开', async (t) => {
-  const { start, save, done, request, close } = await setup(t);
-  await save([{ ...item, confirmed: true }]);
-  assert.equal((await done(await start('system', 'first-preview-source'))).state, 'succeeded');
+test('对话发布新源码后主动回收旧预览，无需再次点击打开', async (t) => {
+  const { start, done, request, close } = await setup(t);
+  assert.equal((await done(await start('discuss', 'first-preview-source'))).state, 'succeeded');
   const first = await request('POST', '/preview', {});
   assert.equal(first.statusCode, 200, first.body);
   const oldUrl = first.json().data.previewUrl;
   assert.equal((await fetch(oldUrl + '/api/health')).status, 200);
-  assert.equal((await done(await start('system', 'second-preview-source'))).state, 'succeeded');
+  assert.equal((await done(await start('discuss', 'second-preview-source'))).state, 'succeeded');
   await assert.rejects(fetch(oldUrl));
   const second = await request('POST', '/preview', {});
   assert.equal(second.statusCode, 200, second.body);
@@ -198,12 +359,11 @@ test('发布新源码后主动回收旧预览，无需再次点击打开', async
   await assert.rejects(fetch(currentUrl));
 });
 
-test('当前 ZIP 缺失时仍可按已确认条款重新生成', async (t) => {
-  const { id, start, save, done, seedSource, repository, readTrace } = await setup(t);
-  await save([{ ...item, confirmed: true }]);
+test('当前 ZIP 缺失时仍可通过对话重新生成', async (t) => {
+  const { id, start, done, seedSource, repository, readTrace } = await setup(t);
   const old = await seedSource();
   await rm(repository.getArtifactPath(id, old).path);
-  const task = await done(await start());
+  const task = await done(await start('discuss'));
   assert.equal(task.state, 'succeeded', JSON.stringify(task.error));
   assert.deepEqual((await readTrace()).find(({ event }) => event === 'context').fileIndex, []);
   assert.notEqual(repository.getProject(id).currentSourceId, old);
@@ -217,10 +377,9 @@ for (const [name, options, code] of [
   ['取消', { mode: 'cancel-race' }, 'TASK_CANCELLED'],
 ]) {
   test(name + '保留当前源码指针', async (t) => {
-    const { request, send, start, save, done, seedSource, repository, readTrace } = await setup(t, options);
-    await save([{ ...item, confirmed: true }]);
+    const { request, send, start, done, seedSource, repository, readTrace } = await setup(t, options);
     const old = await seedSource();
-    const accepted = await start();
+    const accepted = await start(name === '缺少系统交付' ? 'system' : 'discuss');
     assert.equal(accepted.statusCode, 202, accepted.body);
     const taskId = accepted.json().data.taskId;
     if (code === 'TASK_CANCELLED') {
@@ -249,7 +408,7 @@ test('重启后保留旧源码和人工确认，收尾中断构建的待发布�
   const old = await seedSource();
   const taskId = 't-interrupted-system';
   const task = runningTask(repository, id, taskId, 'ai');
-  repository.saveTask({ ...task, purpose: 'system', phase: 'build_system' });
+  repository.saveTask({ ...task, purpose: 'discuss', phase: 'build_system' });
   const relativePath = 'source/a-interrupted-system.zip';
   repository.registerArtifact({ id: 'a-interrupted-system', projectId: id, taskId, relativePath,
     kind: 'source', mime: 'application/zip', state: 'pending', bytes: 0, createdAt: task.createdAt });
@@ -272,16 +431,15 @@ test('重启后保留旧源码和人工确认，收尾中断构建的待发布�
 test('模型已返回后在源码构建阶段取消，任务停止且旧源码仍是当前源码', async (t) => {
   const started = Promise.withResolvers();
   const release = Promise.withResolvers();
-  const { request, send, start, save, done, seedSource } = await setup(t, {
+  const { request, send, start, done, seedSource } = await setup(t, {
     async systemSourceBuilder(delivery) {
       started.resolve();
       await release.promise;
       return buildSystemSource(delivery);
     },
   });
-  await save([{ ...item, confirmed: true }]);
   const old = await seedSource();
-  const accepted = await start();
+  const accepted = await start('discuss');
   assert.equal(accepted.statusCode, 202, accepted.body);
   const taskPath = '/api/v1/tasks/' + accepted.json().data.taskId;
   let timer;

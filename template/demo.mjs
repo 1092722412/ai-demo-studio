@@ -87,7 +87,7 @@ form.addEventListener('submit', async (event) => {
 
 try {
   spec = await request('/api/spec');
-  document.title = spec.title;
+  document.title = (document.querySelector('title')?.dataset.studioTitlePrefix ?? '') + spec.title;
   byId('title').textContent = spec.title;
   byId('description').textContent = spec.description;
   save.textContent = spec.submitLabel;
@@ -95,6 +95,7 @@ try {
   byId('fields').replaceChildren(...spec.fields.map(fieldControl));
   await refreshList();
   save.disabled = false;
+  document.documentElement.dataset.studioDemoReady = 'true';
 } catch {
   status.textContent = '演示系统加载失败，请刷新。';
 }

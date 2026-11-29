@@ -45,7 +45,7 @@ function makeInput(overrides = {}) {
     messageId: 'message-test-1',
     context,
     nativeSessionRef: null,
-    limits: { maxSteps: 8, timeoutMs: 3_000, maxOutputBytes: 1_000_000 },
+    limits: { maxSteps: 8, maxOutputBytes: 1_000_000 },
     ...inputOverrides,
   };
 }
@@ -63,7 +63,7 @@ async function createAdapter(mode, input = makeInput(), extraEnv = {}) {
     spawnProcess: (command, args, options) => spawn(command, args, {
       ...options,
       env: {
-        ...process.env,
+        ...(options.env ?? process.env),
         FAKE_CODEX_MODE: mode,
         FAKE_CODEX_TRACE: traceFile,
         FAKE_CODEX_SKILL: skillText,
@@ -135,6 +135,20 @@ test('初始化 app-server，会话事件、消息增量、工具事件和系统
   assert.ok(started.outputSchema);
 });
 
+test('从 Codex 桌面中启动工作台时，独立 app-server 不接入父会话的桌面工具管道', async (t) => {
+  const previous = process.env.CODEX_APP_TOOLS_PIPE_PATH;
+  process.env.CODEX_APP_TOOLS_PIPE_PATH = 'synthetic-desktop-tool-pipe';
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_APP_TOOLS_PIPE_PATH;
+    else process.env.CODEX_APP_TOOLS_PIPE_PATH = previous;
+  });
+  const input = makeInput({ purpose: 'discuss' });
+  const { adapter, dataRoot } = await createAdapter('standalone', input);
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  const result = await adapter.execute(input, makeRuntime(input, []));
+  assert.equal(result.reply, '已根据当前需求完成。');
+});
+
 test('requirements 使用独立原生输出 Schema，保留已读取的原文引用', async (t) => {
   const sourceRef = { artifactId: 'a-quote', locator: 'page:2', quote: '应提供审批流程' };
   const input = makeInput({ purpose: 'requirements', context: {
@@ -178,6 +192,30 @@ test('恢复原生线程并忽略其他 turn 与未知通知', async (t) => {
   assert.ok(methods.includes('thread/resume'));
   assert.equal(result.nativeSessionRef, 'opaque-thread-id');
   assert.ok(events.every((event) => event.type !== 'message.delta' || !event.text.includes('不可发布')));
+});
+
+test('原生线程被占用时用工作台上下文继续，并记住替代线程', async (t) => {
+  const input = makeInput({ purpose: 'discuss', nativeSessionRef: 'occupied-thread-id' });
+  const { adapter, dataRoot, traceFile } = await createAdapter('writer-conflict', input);
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+
+  const events = [];
+  const first = await adapter.execute(input, makeRuntime(input, events));
+  const second = await adapter.execute(input, makeRuntime(input, events));
+  assert.equal(first.nativeSessionRef, 'thread-new');
+  assert.equal(second.nativeSessionRef, first.nativeSessionRef);
+  const requests = (await trace(traceFile)).filter(({ event, method }) => event === 'request' && /^(thread\/|turn\/start$)/.test(method));
+  assert.deepEqual(requests.map(({ method }) => method), ['thread/resume', 'thread/start', 'turn/start', 'turn/start']);
+  assert.ok(requests.slice(2).every(({ params }) => params.threadId === first.nativeSessionRef));
+  assert.ok(events.some(({ type, nativeSessionRef }) => type === 'session.bound' && nativeSessionRef === first.nativeSessionRef));
+});
+
+test('其他会话恢复错误继续报错，不创建替代线程', async (t) => {
+  const input = makeInput({ purpose: 'discuss', nativeSessionRef: 'failed-thread-id' });
+  const { adapter, dataRoot, traceFile } = await createAdapter('resume-error', input);
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  await assert.rejects(adapter.execute(input, makeRuntime(input, [])), { code: 'CONNECTION_UNAVAILABLE' });
+  assert.ok(!(await trace(traceFile)).some(({ method }) => method === 'thread/start'));
 });
 
 test('turn/start 返回错误但同一 thread 的 turn/started 到达时，以事件确认并继续等待终态', async (t) => {
@@ -233,6 +271,21 @@ test('取消先返回 cancelling，等待 turn 终态并丢弃迟到结果', asy
   assert.ok((await trace(traceFile)).some((entry) => entry.event === 'interrupt-response'));
   assert.ok((await trace(traceFile)).some((entry) => entry.event === 'turn-completed' && entry.status === 'completed'));
   assert.equal(events.some((event) => event.type === 'message.delta'), false);
+});
+
+test('Codex 等待超过旧版任务时限后仍可手动停止', async (t) => {
+  const input = makeInput({ purpose: 'discuss' });
+  input.limits.timeoutMs = 20;
+  const { adapter, dataRoot, traceFile } = await createAdapter('cancel-race', input);
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  const controller = new AbortController();
+  const outcome = adapter.execute(input, makeRuntime(input, [], controller.signal)).catch((error) => error);
+  await until(async () => (await trace(traceFile)).some((entry) => entry.event === 'turn-start-request'));
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  const requests = await trace(traceFile);
+  controller.abort();
+  assert.equal((await outcome).code, 'TASK_CANCELLED');
+  assert.ok(!requests.some((entry) => entry.method === 'turn/interrupt'));
 });
 
 test('interrupt 超时后只终止本适配器子进程并确认停止', async (t) => {

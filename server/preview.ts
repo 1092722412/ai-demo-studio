@@ -6,8 +6,9 @@ import { PlanError } from './plans.js';
 import type { StudioRepository } from './store/repository.js';
 
 const generatedFiles = ['manifest.json', 'page.html', 'style.css', 'app.js', 'seed/data.json', 'seed/state.json'];
+const componentFiles = ['demo-ui.js', 'demo-ui.css'];
 const legacyFiles = ['spec.json', 'seed/records.json'];
-const entries = new Map([...generatedFiles, ...legacyFiles].map((name) => [name, 512 * 1024]));
+const entries = new Map([...generatedFiles, ...componentFiles, ...legacyFiles].map((name) => [name, 512 * 1024]));
 
 type PreviewServer = {
   listening: boolean;
@@ -19,13 +20,15 @@ type PreviewServer = {
   closeAllConnections(): void;
 };
 
-type Preview = { sourceId: string; directory: string; server: PreviewServer; previewUrl: string; generated: boolean };
+type RecordingBridge = { open(hostname?: string): { worker: string; browser: string; close(): void }; close(): void };
+type Preview = { sourceId: string; directory: string; server: PreviewServer & { forRecording(hostname: string): PreviewServer };
+  previewUrl: string; generated: boolean; recording: RecordingBridge; recordingListener?: PreviewServer };
 type Source = NonNullable<ReturnType<StudioRepository['getArtifactPath']>>;
 
-function listen(server: PreviewServer): Promise<string> {
+function listen(server: PreviewServer, port = 0): Promise<string> {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(port, '127.0.0.1', () => {
       server.removeListener('error', reject);
       const address = server.address();
       if (!address || typeof address === 'string') return reject(new Error('预览监听地址不可用。'));
@@ -34,13 +37,17 @@ function listen(server: PreviewServer): Promise<string> {
   });
 }
 
-async function dispose(directory: string, server?: PreviewServer) {
+async function closeListener(server?: PreviewServer) {
   if (server?.listening) {
     await new Promise<void>((resolve) => {
       server.close(resolve);
       server.closeAllConnections();
     });
   }
+}
+
+async function dispose(directory: string, server?: PreviewServer) {
+  await closeListener(server);
   await rm(directory, { recursive: true, force: true, maxRetries: 3 });
 }
 
@@ -74,24 +81,26 @@ async function startPreview(repository: StudioRepository, source: Source): Promi
   if (archive.byteLength !== source.artifact.bytes) sourceUnavailable();
   const { names, files } = openSourceArchive(archive, entries);
   const generated = generatedFiles.every((name) => names.has(name));
-  const required = generated ? generatedFiles : legacyFiles;
+  const required = generated ? [...generatedFiles, ...componentFiles.filter((name) => names.has(name))] : legacyFiles;
   if (!required.every((name) => names.has(name))) {
     throw new PlanError('SOURCE_CHECK_FAILED', '当前源码包缺少固定预览模板所需的文件。');
   }
   let directory;
-  let server: PreviewServer | undefined;
+  let server: Preview['server'] | undefined;
   try {
     directory = await mkdtemp(repository.getNewArtifactPath(source.artifact.projectId, 'previews/session-'));
     // ZIP 中只物化模板读取的固定文件，包内的服务端入口不参与预览。
     await mkdir(join(directory, 'seed'));
     for (const name of required) await writeFile(join(directory, name), files[name]);
-    const options = { sourceDir: directory, dataDir: join(directory, '.runtime') };
+    const { createRecordingBridge } = await import(new URL('../template/recording-bridge.mjs', import.meta.url).href);
+    const recording = createRecordingBridge() as RecordingBridge;
+    const options = { sourceDir: directory, dataDir: join(directory, '.runtime'), recording };
     if (generated) {
       const template = await import(new URL('../template/generated-server.mjs', import.meta.url).href);
-      server = await template.createGeneratedServer(options) as PreviewServer;
+      server = await template.createGeneratedServer(options) as Preview['server'];
     } else {
       const template = await import(new URL('../template/server.mjs', import.meta.url).href);
-      server = await template.createDemoServer({ ...options, preview: true }) as PreviewServer;
+      server = await template.createDemoServer({ ...options, preview: true }) as Preview['server'];
     }
     const previewUrl = await listen(server);
     const health = await fetch(previewUrl + '/api/health', { signal: AbortSignal.timeout(3000), redirect: 'error' });
@@ -100,14 +109,15 @@ async function startPreview(repository: StudioRepository, source: Source): Promi
       throw previewUnavailable();
     }
     if ((await health.json()).status !== 'ok') throw previewUnavailable();
-    return { sourceId: source.artifact.id, directory, server, previewUrl, generated };
+    return { sourceId: source.artifact.id, directory, server, previewUrl, generated, recording };
   } catch {
     if (directory) await dispose(directory, server);
     throw previewUnavailable();
   }
 }
 
-export function createPreviewService(repository: StudioRepository) {
+export function createPreviewService(repository: StudioRepository,
+  listenRecording: (server: PreviewServer) => Promise<unknown> = (server) => listen(server, 80)) {
   const active = new Map<string, Preview>();
   const pending = new Map<string, Promise<unknown>>();
   let closing = false;
@@ -123,47 +133,73 @@ export function createPreviewService(repository: StudioRepository) {
   async function stop(projectId: string) {
     const preview = active.get(projectId);
     if (!preview) return;
+    preview.recording.close();
+    await closeListener(preview.recordingListener);
     await dispose(preview.directory, preview.server);
     active.delete(projectId);
   }
 
-  function openSession(projectId: string, expectedSourceId?: string) {
-    return serialize(projectId, async () => {
-      if (closing) throw previewUnavailable();
-      const project = repository.getProject(projectId);
-      if (!project) throw new PlanError('VALIDATION_FAILED', '未找到项目。', 404);
-      if (expectedSourceId && project.currentSourceId !== expectedSourceId) {
-        throw new PlanError('PLAN_STALE', '录制所用源码已变更。', 409);
-      }
-      const source = getSource(repository, projectId, project.currentSourceId);
-      if (!source) {
-        await stop(projectId);
-        sourceUnavailable();
-      }
-      const current = active.get(projectId);
-      if (current?.sourceId === source.artifact.id && current.server.listening) {
-        return current;
-      }
+  async function openSession(projectId: string, expectedSourceId?: string) {
+    if (closing) throw previewUnavailable();
+    const project = repository.getProject(projectId);
+    if (!project) throw new PlanError('VALIDATION_FAILED', '未找到项目。', 404);
+    if (expectedSourceId && project.currentSourceId !== expectedSourceId) {
+      throw new PlanError('PLAN_STALE', '录制所用源码已变更。', 409);
+    }
+    const source = getSource(repository, projectId, project.currentSourceId);
+    if (!source) {
       await stop(projectId);
-      const preview = await startPreview(repository, source);
-      active.set(projectId, preview);
-      if (closing || repository.getProject(projectId)?.currentSourceId !== preview.sourceId) {
-        await stop(projectId);
-        throw new PlanError('RESOURCE_BUSY', '预览启动期间当前源码或工作台状态已改变，请重试。', 409);
-      }
-      return preview;
-    });
+      sourceUnavailable();
+    }
+    const current = active.get(projectId);
+    if (current?.sourceId === source.artifact.id && current.server.listening) {
+      return current;
+    }
+    await stop(projectId);
+    const preview = await startPreview(repository, source);
+    active.set(projectId, preview);
+    if (closing || repository.getProject(projectId)?.currentSourceId !== preview.sourceId) {
+      await stop(projectId);
+      throw new PlanError('RESOURCE_BUSY', '预览启动期间当前源码或工作台状态已改变，请重试。', 409);
+    }
+    return preview;
   }
 
   return {
     async open(projectId: string) {
-      return { previewUrl: (await openSession(projectId)).previewUrl };
+      return serialize(projectId, async () => ({ previewUrl: (await openSession(projectId)).previewUrl }));
     },
-    async recordingTarget(projectId: string, sourceId: string) {
-      const { previewUrl, directory, generated } = await openSession(projectId, sourceId);
-      return { url: previewUrl + '/', framePath: generated ? '/demo' : null, ...(generated ? {
-        data: { statePath: join(directory, '.runtime', 'state.json'), seedPath: join(directory, 'seed', 'state.json') },
-      } : {}) };
+    async recordingTarget(projectId: string, sourceId: string, hostname?: string) {
+      return serialize(projectId, async () => {
+        const preview = await openSession(projectId, sourceId);
+        const { previewUrl, directory, generated, recording, server } = preview;
+        if (preview.recordingListener?.listening) {
+          throw new PlanError('RESOURCE_BUSY', '当前项目已有录制域名正在使用。', 409);
+        }
+        const listener = hostname ? server.forRecording(hostname) : undefined;
+        if (listener) {
+          try { await listenRecording(listener); }
+          catch {
+            await closeListener(listener);
+            throw new PlanError('RECORDING_HOST_UNAVAILABLE', '无法监听本机 HTTP 端口 80。请检查是否有其他应用占用端口后重试。', 422, 'hostname');
+          }
+          if (closing || repository.getProject(projectId)?.currentSourceId !== sourceId) {
+            await closeListener(listener);
+            throw new PlanError('RESOURCE_BUSY', '录制入口启动期间当前源码或工作台状态已改变，请重试。', 409);
+          }
+          preview.recordingListener = listener;
+        }
+        const { close, ...observer } = recording.open(hostname);
+        return { url: hostname ? 'http://' + hostname + '/' : previewUrl + '/', workerPort: Number(new URL(previewUrl).port),
+          framePath: generated ? '/demo' : null, observer,
+          async close() {
+            close();
+            await closeListener(listener);
+            if (preview.recordingListener === listener) preview.recordingListener = undefined;
+          },
+          ...(generated ? { data: { statePath: join(directory, '.runtime', 'state.json'), seedPath: join(directory, 'seed', 'state.json') } } : {}),
+        };
+      });
     },
     async retire(projectId: string) {
       if (closing) return;

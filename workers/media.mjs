@@ -1,0 +1,124 @@
+import { createReadStream, existsSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { open, readFile, stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Zip, ZipPassThrough } from 'fflate';
+
+// 素材已由服务解析到工程目录，压缩时逐块写入，避免把完整录屏载入内存。
+export async function archiveMediaProject(outputPath, projectDir, files, signal) {
+  const info = await Promise.all(files.map((name) => stat(resolve(projectDir, name))));
+  if (files.length > 65535 || info.reduce((sum, entry) => sum + entry.size, 0) >= 0xff000000) {
+    throw new Error('HyperFrames 工程超过 ZIP 容量上限。');
+  }
+  const output = await open(outputPath, 'wx');
+  let pending = [];
+  const zip = new Zip((error, chunk) => {
+    if (error) throw error;
+    pending.push(chunk);
+  });
+  async function flush() {
+    const chunks = pending;
+    pending = [];
+    for (const chunk of chunks) await output.writeFile(chunk);
+  }
+  try {
+    for (const name of files) {
+      signal.throwIfAborted();
+      const entry = new ZipPassThrough(name);
+      zip.add(entry);
+      for await (const chunk of createReadStream(resolve(projectDir, name), { signal })) {
+        entry.push(chunk);
+        await flush();
+      }
+      entry.push(new Uint8Array(), true);
+      await flush();
+    }
+    zip.end();
+    await flush();
+  } finally {
+    zip.terminate();
+    await output.close();
+  }
+}
+
+function run(command, args, cwd, signal) {
+  signal.throwIfAborted();
+  return new Promise((done, reject) => {
+    const windows = process.platform === 'win32';
+    const child = spawn(command, args, { cwd, stdio: 'ignore', windowsHide: true, detached: !windows,
+      env: { ...process.env, ...mediaToolPaths(), ...mediaBrowserPath(), HYPERFRAMES_RENDER_DETACHED: '0',
+        HYPERFRAMES_NO_TELEMETRY: '1', DO_NOT_TRACK: '1' } });
+    let stopped = false;
+    let stop = Promise.resolve();
+    function cancel() {
+      if (stopped) return;
+      stopped = true;
+      if (!child.pid) return;
+      if (windows) {
+        stop = new Promise((finish) => {
+          execFile('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'],
+            { windowsHide: true, timeout: 5000 }, (error) => {
+              if (error) child.kill();
+              finish();
+            });
+        });
+      } else {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill(); }
+      }
+    }
+    const timer = setTimeout(cancel, 30 * 60 * 1000);
+    signal.addEventListener('abort', cancel, { once: true });
+    child.once('error', reject);
+    child.once('close', async (code) => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+      await stop;
+      if (stopped || code !== 0) reject(new Error('本机媒体工具未完成。'));
+      else done();
+    });
+  });
+}
+
+export function mediaToolPaths() {
+  const executable = (name, configured) => {
+    const local = fileURLToPath(new URL('../.runtime/ffmpeg/bin/' + name + (process.platform === 'win32' ? '.exe' : ''), import.meta.url));
+    return configured || (existsSync(local) ? local : undefined);
+  };
+  const ffmpeg = executable('ffmpeg', process.env.DEMO_STUDIO_FFMPEG || process.env.HYPERFRAMES_FFMPEG_PATH);
+  const ffprobe = executable('ffprobe', process.env.DEMO_STUDIO_FFPROBE || process.env.HYPERFRAMES_FFPROBE_PATH);
+  return { ...(ffmpeg ? { HYPERFRAMES_FFMPEG_PATH: ffmpeg } : {}), ...(ffprobe ? { HYPERFRAMES_FFPROBE_PATH: ffprobe } : {}) };
+}
+
+export function mediaBrowserPath() {
+  const env = process.env;
+  if (process.platform !== 'win32' || env.HYPERFRAMES_BROWSER_PATH || env.PRODUCER_HEADLESS_SHELL_PATH || env.PUPPETEER_EXECUTABLE_PATH) return {};
+  const roots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA].filter(Boolean);
+  for (const browser of ['Google/Chrome/Application/chrome.exe', 'Microsoft/Edge/Application/msedge.exe']) {
+    const installed = roots.map((directory) => join(directory, browser)).find((path) => existsSync(path));
+    if (installed) return { HYPERFRAMES_BROWSER_PATH: installed };
+  }
+  return {};
+}
+
+export async function hyperframesEntry() {
+  const configured = process.env.DEMO_STUDIO_HYPERFRAMES;
+  if (configured) return resolve(configured);
+  const workspacePackage = new URL('../node_modules/hyperframes/package.json', import.meta.url);
+  const packageFile = existsSync(workspacePackage) ? workspacePackage
+    : new URL('../.runtime/hyperframes/node_modules/hyperframes/package.json', import.meta.url);
+  const { bin } = JSON.parse(await readFile(packageFile, 'utf8'));
+  return fileURLToPath(new URL(typeof bin === 'string' ? bin : bin.hyperframes, packageFile));
+}
+
+export async function renderHyperFrames({ projectDir, outputPath, fps, signal }) {
+  let cliPath;
+  try {
+    cliPath = await hyperframesEntry();
+    if (!(await stat(cliPath)).isFile()) throw new Error('CLI 入口无效。');
+  } catch (cause) {
+    throw Object.assign(new Error('HyperFrames CLI 入口不可用。'), { code: 'HYPERFRAMES_UNAVAILABLE', cause });
+  }
+  const workers = process.platform === 'win32' ? ['--workers', '1'] : [];
+  await run(process.execPath, [cliPath, 'render', '--output', outputPath, '--format', 'mp4', '--fps', String(fps), ...workers], projectDir, signal);
+}

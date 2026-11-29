@@ -3,7 +3,7 @@ import test from 'node:test';
 import { AiTaskError } from '../dist-server/ai/contracts.js';
 import { TaskService } from '../dist-server/tasks.js';
 
-const input = (taskId) => ({ taskId, projectId: 'project-1', limits: { timeoutMs: 2_000 } });
+const input = (taskId) => ({ taskId, projectId: 'project-1', limits: { maxSteps: 30, maxOutputBytes: 1_048_576 } });
 const result = { reply: '已完成。', nativeSessionRef: 'thread-1', delivery: null };
 
 async function waitForState(service, taskId, expected) {
@@ -23,6 +23,20 @@ function runtime() {
     tools: { call: async () => ({ ok: false }) },
   };
 }
+
+test('任务超过旧版总时限仍可完成', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const completion = Promise.withResolvers();
+  const service = new TaskService({
+    adapter: { execute: () => completion.promise },
+    createRuntime: runtime,
+  });
+  const task = input('task-long');
+  await service.startAi({ ...task, limits: { ...task.limits, timeoutMs: 260_000 } });
+  t.mock.timers.tick(261_000);
+  completion.resolve(result);
+  assert.equal((await service.wait(task.taskId)).state, 'succeeded');
+});
 
 test('取消任务等待适配器确认并释放项目执行权', async () => {
   let calls = 0;

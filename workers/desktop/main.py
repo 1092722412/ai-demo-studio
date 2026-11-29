@@ -2,6 +2,7 @@
 import json
 import os
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 
 from capture import Capture, CaptureError, ffmpeg_command, monotonic_ms
 from native import DesktopBusy, DesktopUnavailable, WindowsDesktop
-from observer import EdgeObserver, StepError, step_end_ms
+from observer import EdgeObserver, RecordingPage, RecordingTab, StepError, step_end_ms
 
 
 class StopRequested(RuntimeError):
@@ -20,6 +21,22 @@ class StopRequested(RuntimeError):
 
 class InvalidPreparation(RuntimeError):
     pass
+
+
+def valid_recording_url(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        url = urlsplit(value)
+        label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+        hostname = url.hostname or ""
+        allowed_host = hostname == "127.0.0.1" or (
+            len(hostname) <= 253 and re.fullmatch(rf"(?:{label}\.)+[a-z](?:[a-z0-9-]{{0,61}}[a-z0-9])?", hostname))
+        if hostname == "127.0.0.1":
+            return bool(url.port and value == f"http://127.0.0.1:{url.port}/")
+        return bool(allowed_host and value == f"http://{hostname}/")
+    except ValueError:
+        return False
 
 
 class Control:
@@ -166,7 +183,7 @@ def prepare_data(preparation, target, control):
         raise InvalidPreparation() from error
 
 
-def run_steps(control, observer, plan, audio, current_step, playwright_error):
+def run_steps(control, observer, plan, audio, current_step):
     duration = {clip["narrationId"]: clip["durationMs"] for clip in audio}
     for step in plan["steps"]:
         current_step[:] = [step["id"]]
@@ -184,7 +201,7 @@ def run_steps(control, observer, plan, audio, current_step, playwright_error):
                 checks = [observer.check(check) for check in step["checks"]]
                 if all(check["passed"] for check in checks):
                     break
-            except (StepError, playwright_error):
+            except StepError:
                 # 刷新期间 iframe 可能短暂不存在，保留最近一次实测直到超时。
                 pass
             if monotonic_ms() >= timeout:
@@ -205,8 +222,16 @@ def run_steps(control, observer, plan, audio, current_step, playwright_error):
 def record(control, prepare, current_step):
     data = prepare["payload"]
     target = data["target"]
-    url = urlsplit(target["url"])
-    if url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.path != "/" or url.query or url.fragment or url.username:
+    if not valid_recording_url(target.get("url")):
+        raise InvalidPreparation()
+    worker_port = target.get("workerPort")
+    if type(worker_port) is not int or not 1 <= worker_port <= 65535:
+        raise InvalidPreparation()
+    if urlsplit(target["url"]).hostname == "127.0.0.1" and urlsplit(target["url"]).port != worker_port:
+        raise InvalidPreparation()
+    keys = target.get("observer")
+    if (not isinstance(keys, dict) or set(keys) != {"worker", "browser"} or
+            not all(isinstance(key, str) and re.fullmatch(r"[a-f0-9-]{36}", key) for key in keys.values())):
         raise InvalidPreparation()
     plan = data["plan"]
     if data["effectiveProfile"] != plan["profile"] or data["manifest"]["projectId"] != plan["projectId"]:
@@ -218,56 +243,52 @@ def record(control, prepare, current_step):
         raise ImportError("录制 Worker 需要 Windows")
     executable = ffmpeg_command()
     with WindowsDesktop() as native:
-        native.screen()
         control.hotkey = native.stop_pressed
         import pyautogui
         import uiautomation
-        from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
         pyautogui.PAUSE = 0
         pyautogui.FAILSAFE = True
         control.guard()
         prepare_data(data["preparation"], target, control)
-        with tempfile.TemporaryDirectory(prefix="studio-edge-", ignore_cleanup_errors=True) as profile, sync_playwright() as playwright:
+        page = RecordingPage(target)
+        tab = RecordingTab(native, pyautogui, uiautomation, control)
+        try:
+            tab.open(page.address(plan["source"]["entryFragment"]))
+            observer = EdgeObserver(tab, page, native, pyautogui, uiautomation, control, plan)
+            observer.prepare()
+            first = plan["steps"][0]["actions"][0]
+            if first["op"] != "observe":
+                current_step[:] = [plan["steps"][0]["id"]]
+                observer.preflight(first["target"])
+                current_step.clear()
+            control.guard()
+            control.emit("ready", commandId=prepare["commandId"],
+                         checks=["dependencies", "edgeMonitor", "taskbar", "data", "edge", "calibration"])
+            start = control.next("start")
+            if start["payload"].get("prepareCommandId") != prepare["commandId"]:
+                raise ValueError("准备指令已失效")
+            observer.guard()
             try:
-                browser = playwright.chromium.launch_persistent_context(profile, channel="msedge", headless=False,
-                    no_viewport=True, locale="en-US", timeout=15000, args=["--start-maximized",
-                    "--auto-open-devtools-for-tabs", "--force-renderer-accessibility", "--lang=en-US"])
-            except PlaywrightError as error:
-                raise ImportError("无法启动已安装的 Edge") from error
+                capture = Capture(executable, str(capture_path), observer.screen.bounds, plan["profile"]["output"]["fps"])
+            except OSError as error:
+                raise CaptureError("无法启动 FFmpeg") from error
+            observer.capture = capture
             try:
-                page = browser.pages[0] if browser.pages else browser.new_page()
-                observer = EdgeObserver(page, native, pyautogui, uiautomation, control, target, plan)
-                observer.prepare(plan["source"]["entryFragment"])
-                first = plan["steps"][0]["actions"][0]
-                if first["op"] != "observe":
-                    current_step[:] = [plan["steps"][0]["id"]]
-                    observer.preflight(first["target"])
-                    current_step.clear()
-                control.guard()
-                control.emit("ready", commandId=prepare["commandId"],
-                             checks=["dependencies", "singlePrimary", "data", "edge", "network", "calibration"])
-                start = control.next("start")
-                if start["payload"].get("prepareCommandId") != prepare["commandId"]:
-                    raise ValueError("准备指令已失效")
-                observer.guard()
-                try:
-                    capture = Capture(executable, str(capture_path), observer.screen, plan["profile"]["output"]["fps"])
-                except OSError as error:
-                    raise CaptureError("无法启动 FFmpeg") from error
-                observer.capture = capture
-                try:
-                    first_frame = capture.first_frame(observer.guard, control.pause)
-                    control.emit("capture.started", monotonicMs=first_frame,
-                                 widthPx=observer.screen[0], heightPx=observer.screen[1])
-                    run_steps(control, observer, plan, data["audio"], current_step, PlaywrightError)
-                    control.pause(150, observer.guard)
-                except BaseException:
-                    capture.close()
-                    raise
-                return capture.close(require_complete=True)
-            finally:
-                browser.close()
+                first_frame = capture.first_frame(observer.guard, control.pause)
+                control.emit("capture.started", monotonicMs=first_frame,
+                             widthPx=observer.screen.bounds[2], heightPx=observer.screen.bounds[3])
+                run_steps(control, observer, plan, data["audio"], current_step)
+                control.pause(150, observer.guard)
+            except BaseException:
+                capture.close()
+                raise
+            return capture.close(require_complete=True)
+        finally:
+            try:
+                tab.close()
+            except pyautogui.FailSafeException:
+                pass
 
 
 def main():
@@ -292,8 +313,9 @@ def main():
         fail("RESOURCE_BUSY")
     except (ImportError, FileNotFoundError):
         fail("WORKER_UNAVAILABLE")
-    except DesktopUnavailable:
-        fail("DESKTOP_UNAVAILABLE")
+    except DesktopUnavailable as error:
+        print(str(error), file=sys.stderr)
+        fail(error.code)
     except InvalidPreparation:
         fail("DATA_PREPARATION_FAILED")
     except CaptureError:

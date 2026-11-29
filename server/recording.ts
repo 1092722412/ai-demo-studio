@@ -1,21 +1,26 @@
 import { randomUUID } from 'node:crypto';
+import { scopePlanIssues, sourceRequirementIds } from './scope.js';
 import { lstatSync, renameSync } from 'node:fs';
 import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { strFromU8 } from 'fflate';
 import { openSourceArchive, sourceArchiveLimit } from './artifacts.js';
 import { checkCaptureManifest, currentPlan, currentProfile, planObject, PlanError, validatePlan } from './plans.js';
-import { checkSpeech, prepareSpeech, probeCapture } from './recording-media.js';
+import { checkSpeech, MediaProbeError, prepareSpeech, probeCapture } from './recording-media.js';
 import { recordingResults, type Audio, type RecordingPlan } from './recording-results.js';
 import { compileInputs } from './scripts.js';
 import { resolveSpeech } from './settings.js';
+import { acquireRecordingHostname, recordingAddressScope, savedRecordingHostname } from './recording-address.js';
+import { SpeechRenderError } from './speech.js';
 import type { ArtifactRecord, StudioRepository, TaskRecord } from './store/repository.js';
 import { isDeepStrictEqual } from 'node:util';
 import { desktopSpawnSpec, desktopWorkerAlive, runDesktopWorker, type WorkerTimings } from './workers.js';
 
-export type RecordingTarget = { url: string; framePath: string | null; data?: { statePath: string; seedPath: string } };
-export type ResolveTarget = (projectId: string, sourceId: string) => Promise<RecordingTarget>;
+export type RecordingTarget = { url: string; workerPort: number; framePath: string | null; data?: { statePath: string; seedPath: string };
+  observer?: { worker: string; browser: string }; close?: () => void | Promise<void> };
+export type ResolveTarget = (projectId: string, sourceId: string, hostname?: string) => Promise<RecordingTarget>;
 export type RecordingOptions = {
   resolveTarget?: ResolveTarget;
+  acquireHostname?: typeof acquireRecordingHostname;
   spawnSpec?: typeof desktopSpawnSpec;
   prepareSpeech?: typeof prepareSpeech;
   probeCapture?: typeof probeCapture;
@@ -23,7 +28,9 @@ export type RecordingOptions = {
   workerAlive?: (pid: number, taskId: string) => boolean | Promise<boolean>;
 };
 type RecordRequest = { requestId: string; planToken: string; scriptArtifactId: string };
-type RecordInput = ReturnType<typeof compileInputs> & { scriptArtifactId: string; rawArtifactId: string; captureArtifactId: string };
+type RecordInput = ReturnType<typeof compileInputs> & {
+  scriptArtifactId: string; rawArtifactId: string; captureArtifactId: string; hostname?: string;
+};
 type RecordState = 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 type Output = { artifact: ArtifactRecord; path: string; partialPath: string };
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
@@ -80,19 +87,28 @@ function fileSize(path: string): number {
   return info?.isFile() ? info.size : 0;
 }
 
-export function createRecordingService(repository: StudioRepository, resolveTarget: ResolveTarget, options: RecordingOptions = {}) {
+export function createRecordingService(repository: StudioRepository, resolveTarget: ResolveTarget, options: RecordingOptions = {},
+  media?: { enqueueCapture(tx: StudioRepository, projectId: string, captureArtifactId: string): string; dispatch(taskId: string): void }) {
   const jobs = new Map<string, { controller: AbortController; done: Promise<void> }>();
   let desktopOwner: string | undefined;
   let closing = false;
   let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
 
-  function terminal(tx: StudioRepository, task: TaskRecord, state: RecordState, output: Record<string, unknown>) {
+  function terminal(tx: StudioRepository, task: TaskRecord, state: RecordState, output: Record<string, unknown>,
+    enqueueRender?: () => string | undefined) {
     const endedAt = now();
     const project = tx.getProject(task.projectId)!;
     tx.updateProject({ ...project, stage: state === 'succeeded' ? 'media' : 'plan', updatedAt: endedAt });
-    tx.saveTask({ ...task, state, phase: state === 'succeeded' ? 'complete' : state, endedAt, runtime: null,
-      ...(state === 'succeeded' ? { result: output } : { error: output }) });
+    const finished = { ...task, state, phase: state === 'succeeded' ? 'complete' : state, endedAt, runtime: null,
+      ...(state === 'succeeded' ? { result: output } : { error: output }) };
+    tx.saveTask(finished);
+    const renderTaskId = enqueueRender?.();
+    if (renderTaskId) {
+      output = { ...output, renderTaskId };
+      tx.saveTask({ ...finished, result: output });
+    }
     tx.appendEvent({ taskId: task.id, type: 'task.' + state, payload: output, createdAt: endedAt });
+    return renderTaskId;
   }
 
   function phase(taskId: string, name: string, label: string, stage?: string) {
@@ -183,8 +199,10 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
         });
         published = true;
         audio.push({ narrationId: line.id, artifactId: id, ...clip });
-      } catch {
-        throw new PlanError('RENDER_FAILED', '录前语音或字幕准备失败，请检查 edge-tts、ffprobe、网络及所选音色。');
+      } catch (error) {
+        const message = error instanceof SpeechRenderError || error instanceof MediaProbeError
+          ? error.message : '录前音频或字幕校验失败，请检查音频输出与字幕时间。';
+        throw new PlanError('RENDER_FAILED', message);
       } finally {
         if (!published) await Promise.allSettled([temporary, path].map((file) => rm(file, { force: true })));
       }
@@ -196,6 +214,18 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
     const audio: Audio[] = [];
     const results = recordingResults(plan, audio);
     let workerState: 'failed' | 'interrupted' | 'cancelled' | undefined;
+    let renderTaskId: string | undefined;
+    let releaseTarget: RecordingTarget['close'];
+    let releaseHostname: (() => Promise<void>) | undefined;
+    async function releaseRecordingAddress() {
+      try { await releaseTarget?.(); }
+      finally {
+        releaseTarget = undefined;
+        const release = releaseHostname;
+        releaseHostname = undefined;
+        await release?.();
+      }
+    }
     try {
       await prepareAudio(task, plan, speech, signal, audio);
       signal.throwIfAborted();
@@ -203,8 +233,14 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
       desktopOwner = task.id;
       phase(task.id, 'desktop_preparation', '正在检查录制环境');
       const spec = (options.spawnSpec ?? desktopSpawnSpec)();
-      const target = await (options.resolveTarget ?? resolveTarget)(task.projectId, input.manifest.sourceArtifactId);
+      const { close, ...target } = await (options.resolveTarget ?? resolveTarget)(task.projectId, input.manifest.sourceArtifactId, input.hostname);
+      releaseTarget = close;
       signal.throwIfAborted();
+      if (input.hostname) {
+        phase(task.id, 'recording_address', '正在启用本次录制域名，如 Windows 提示请确认');
+        releaseHostname = await (options.acquireHostname ?? acquireRecordingHostname)(input.hostname, signal, Number(new URL(target.url).port || 80));
+        signal.throwIfAborted();
+      }
       let lastCheckpoint = 0;
       const worker = await runDesktopWorker({ taskId: task.id, signal, spec, timings: options.timings,
         payload: { manifest: input.manifest, plan: input.plan, effectiveProfile: input.plan.profile,
@@ -240,8 +276,13 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
           repository.appendEvent({ taskId: task.id, type: event.type, payload: event.payload, createdAt: now() });
         },
       });
+      await releaseRecordingAddress();
       if (worker.state !== 'finished') {
         workerState = worker.state;
+        if (input.hostname && worker.error?.code === 'FRAME_UNAVAILABLE') {
+          throw new PlanError('RECORDING_HOST_UNAVAILABLE',
+            'Edge 未能通过自定义域名打开录制页面。请检查浏览器代理是否允许该域名直连后重试。', 422, 'hostname');
+        }
         throw worker.error ?? new PlanError('TASK_CANCELLED', '录制已停止。');
       }
       signal.throwIfAborted();
@@ -251,19 +292,26 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
       const document = results.complete(base(task, input, raw.artifact.id), audio, video);
       await writeFile(manifest.partialPath, JSON.stringify(document), { flag: 'wx' });
       signal.throwIfAborted();
-      repository.transaction((tx) => {
+      renderTaskId = repository.transaction((tx) => {
         finalize(tx, raw, true);
         finalize(tx, manifest, true);
-        terminal(tx, tx.getTask(task.id)!, 'succeeded', { rawArtifactId: raw.artifact.id, captureArtifactId: manifest.artifact.id });
+        const output = { rawArtifactId: raw.artifact.id, captureArtifactId: manifest.artifact.id };
+        return terminal(tx, tx.getTask(task.id)!, 'succeeded', output,
+          () => media?.enqueueCapture(tx, task.projectId, manifest.artifact.id));
       });
     } catch (error) {
-      const state = workerState === 'interrupted' ? 'interrupted' : signal.aborted || workerState === 'cancelled' ? 'cancelled' : 'failed';
+      let reason = error;
+      try { await releaseRecordingAddress(); } catch (cleanupError) { reason = cleanupError; }
+      const restoreFailed = reason instanceof PlanError && reason.code === 'RECORDING_HOST_RESTORE_FAILED';
+      const state = restoreFailed ? 'failed' : workerState === 'interrupted' ? 'interrupted'
+        : signal.aborted || workerState === 'cancelled' ? 'cancelled' : 'failed';
       const failure = state === 'cancelled' ? new PlanError('TASK_CANCELLED', '录制已停止。')
-        : error instanceof PlanError ? error : outputInvalid();
+        : reason instanceof PlanError ? reason : outputInvalid();
       await endIncomplete(task, state, failure, audio).catch(() => markInterrupted(task, outputInvalid()));
     } finally {
       if (desktopOwner === task.id) desktopOwner = undefined;
     }
+    if (renderTaskId) media?.dispatch(renderTaskId);
   }
 
   function markInterrupted(task: TaskRecord, error: PlanError) {
@@ -322,9 +370,9 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
     const plan = currentPlan(repository, projectId);
     const project = repository.getProject(projectId)!;
     const sourceId = project.currentSourceId;
-    const requirements = repository.listRequirements(projectId);
+    if (scopePlanIssues(repository, projectId, plan.body).length) throw stalePlan();
     if (plan.state !== 'ready' || plan.editToken !== request.planToken || !sourceId || plan.sourceArtifactId !== sourceId ||
-        ['requirements', 'system'].includes(project.stage) || requirements.some((item) => !item.confirmed)) throw stalePlan();
+        ['requirements', 'system'].includes(project.stage)) throw stalePlan();
     const script = repository.getArtifact(request.scriptArtifactId);
     const metadata = planObject(script?.metadata);
     if (script?.kind !== 'script' || script.projectId !== projectId || script.state !== 'available' ||
@@ -341,6 +389,7 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
       const { plan, sourceId, profile } = current(projectId, request);
       const speech = resolveSpeech(profile, {});
       if (repository.listTasks(projectId).some(({ state }) => activeStates.has(state))) throw busy();
+      const hostname = savedRecordingHostname(repository.getSettings(recordingAddressScope)?.values) ?? undefined;
       const [source, script] = await Promise.all([
         readArchive(repository, projectId, sourceId, 'source', () => new PlanError('SOURCE_CHECK_FAILED', '当前源码文件不可用。')),
         readArchive(repository, projectId, request.scriptArtifactId, 'script', staleScript),
@@ -350,9 +399,9 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
         throw new PlanError('SOURCE_CHECK_FAILED', '当前源码缺少有效的项目适配器。');
       }
       const sourceRef = { projectId, artifactId: sourceId, planToken: request.planToken, kind: metadata.sourceKind,
-        adapterId: metadata.adapterId, archive: source.bytes, confirmedRequirementIds: repository.listConfirmedRequirementIds(projectId) } as const;
+        adapterId: metadata.adapterId, archive: source.bytes, confirmedRequirementIds: sourceRequirementIds(repository, projectId) } as const;
       const input: RecordInput = { ...compileInputs(plan.body, sourceRef, profile), scriptArtifactId: request.scriptArtifactId,
-        rawArtifactId: 'a-' + randomUUID(), captureArtifactId: 'a-' + randomUUID() };
+        rawArtifactId: 'a-' + randomUUID(), captureArtifactId: 'a-' + randomUUID(), ...(hostname ? { hostname } : {}) };
       checkScript(script.bytes, input);
       const task: TaskRecord = { id: 't-' + randomUUID(), projectId, kind: 'record', state: 'running', phase: 'speech_preparation',
         input, requestId: request.requestId, request: { operation: 'record', ...request }, createdAt: now(), startedAt: now() };
@@ -364,6 +413,9 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
         if (previous) return previous;
         const latest = current(projectId, request);
         if (!isDeepStrictEqual(latest.profile, profile)) throw new PlanError('EDIT_CONFLICT', '录制设置已变更，请核对生效设置后重新开始。', 409);
+        if ((savedRecordingHostname(tx.getSettings(recordingAddressScope)?.values) ?? undefined) !== hostname) {
+          throw new PlanError('EDIT_CONFLICT', '录制域名已变更，请重新开始录制。', 409);
+        }
         if (closing || tx.listTasks(projectId).some(({ state }) => activeStates.has(state))) throw busy();
         tx.saveTask(task);
         tx.registerArtifact(raw.artifact);

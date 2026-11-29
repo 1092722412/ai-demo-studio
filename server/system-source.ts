@@ -22,10 +22,14 @@ export async function buildSystemSource(delivery: SystemDelivery): Promise<Artif
     throw new PlanError('OUTPUT_INVALID', '生成的初始状态超过固定模板和脚本支持的大小。');
   }
   const manifest = { title: project.title, adapterId, entry: 'server.mjs', controls: project.fields,
-    acceptance: project.acceptance, skill: project.skill };
-  const template = fileURLToPath(new URL('../template/generated-server.mjs', import.meta.url));
+    acceptance: project.acceptance, skill: project.skill, studioUi: 1 };
+  const template = (file: string) => fileURLToPath(new URL('../template/' + file, import.meta.url));
+  const [server, ui, uiCss] = await Promise.all(['generated-server.mjs', 'demo-ui.js', 'demo-ui.css']
+    .map((file) => readFile(template(file))));
   const bytes = zipSync({
-    'server.mjs': await readFile(template),
+    'server.mjs': server,
+    'demo-ui.js': ui,
+    'demo-ui.css': uiCss,
     'page.html': strToU8(project.body),
     'style.css': strToU8(project.css),
     'app.js': strToU8(project.script),

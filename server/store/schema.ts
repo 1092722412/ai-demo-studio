@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS project (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS project_directory (
+  project_id TEXT PRIMARY KEY REFERENCES project(id) ON DELETE CASCADE,
+  name TEXT NOT NULL UNIQUE,
+  legacy_pending INTEGER NOT NULL CHECK (legacy_pending IN (0, 1))
+);
+
 CREATE TABLE IF NOT EXISTS requirement (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
@@ -34,6 +40,12 @@ CREATE TABLE IF NOT EXISTS requirement (
   source_ref_json TEXT,
   confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),
   sort_order INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_scope (
+  project_id TEXT PRIMARY KEY REFERENCES project(id) ON DELETE CASCADE,
+  items_json TEXT NOT NULL,
+  confirmed_token TEXT
 );
 
 CREATE TABLE IF NOT EXISTS conversation (

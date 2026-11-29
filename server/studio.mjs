@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -11,9 +11,30 @@ import { TaskService } from '../dist-server/tasks.js';
 import { resolveConnection } from '../dist-server/connections.js';
 import { recoverScriptPublications } from '../dist-server/scripts.js';
 import { recoverZipPublications } from '../dist-server/artifacts.js';
+import { conversationInstruction } from '../dist-server/services/projects.js';
+import { checkGeneratedSystem } from './generation-check.mjs';
+import generationRules from '../shared/generation-rules.json' with { type: 'json' };
 
 const applicationRoot = fileURLToPath(new URL('..', import.meta.url));
 const skillRelativePath = '.agents/skills/bid-demo-system/SKILL.md';
+
+async function loadFrontend(directory) {
+  try {
+    const html = await readFile(join(directory, 'index.html'), 'utf8');
+    const names = new Set([...html.matchAll(/\b(?:src|href)="\/assets\/([A-Za-z0-9_-]+\.(?:js|css))"/g)].map((match) => match[1]));
+    const assets = new Map(await Promise.all([...names].map(async (name) => [name, await readFile(join(directory, 'assets', name))])));
+    const sampleDirectory = join(directory, 'voice-samples');
+    const entries = await readdir(sampleDirectory, { withFileTypes: true }).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return [];
+    });
+    const audioNames = entries.filter((entry) => entry.isFile() && /^zh-CN-[A-Za-z]+Neural\.mp3$/.test(entry.name));
+    const voiceSamples = new Map(await Promise.all(audioNames.map(async ({ name }) => [name, await readFile(join(sampleDirectory, name))])));
+    return { html, assets, voiceSamples };
+  } catch {
+    return null;
+  }
+}
 
 export async function createStudio({ dataRoot = process.env.DEMO_STUDIO_DATA_DIR || join(applicationRoot, '.studio'), ...options } = {}) {
   const dataDirectory = resolve(dataRoot);
@@ -37,9 +58,8 @@ export async function createStudio({ dataRoot = process.env.DEMO_STUDIO_DATA_DIR
   }
 }
 
-async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSourceBuilder }) {
-  const projectDirectory = join(dataDirectory, 'projects');
-  await mkdir(projectDirectory, { recursive: true });
+async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSourceBuilder,
+  systemGenerationCheck = checkGeneratedSystem, frontendDirectory = join(applicationRoot, 'dist') }) {
   const repository = await initializeStore(dataDirectory);
   const defaultConnection = {
     id: 'codex-local',
@@ -58,9 +78,15 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
 
   const tasks = new TaskService({
     adapter,
+    async checkSystem(delivery, signal) {
+      const issues = await systemGenerationCheck(delivery.project, signal);
+      return issues.map(({ rule, page, element, reason }) => {
+        const title = generationRules.find(({ id }) => id === rule)?.title || '生成校验';
+        return `${title}（${[page, element].filter(Boolean).join(' / ')}）${reason}`;
+      });
+    },
     createRuntime: async (input) => {
-      const projectRoot = join(projectDirectory, input.projectId);
-      await mkdir(projectRoot, { recursive: true });
+      const projectRoot = repository.getProjectRoot(input.projectId);
       const task = repository.getTask(input.taskId);
       const connection = repository.getConnection(task?.connectionId ?? defaultConnection.id);
       return { connection: connection ? resolveConnection(connection) : defaultConnection, projectRoot, tools };
@@ -97,7 +123,7 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
     defaultConnection,
     skill,
     systemSourceBuilder,
-    getProjectRoot(projectId) { return join(projectDirectory, projectId); },
+    getProjectRoot(projectId) { return repository.getProjectRoot(projectId); },
     buildContext(project, _conversation, messages) {
       let source;
       if (project.currentSourceId) {
@@ -105,7 +131,7 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
         catch { /* 当前文件不在安全读取范围内，生成任务仍可按确认范围重新构建。 */ }
       }
       return {
-        instruction: '你是 AI Demo Studio 的需求讨论助手。依据项目描述和对话回答，不要声称已完成演示系统。',
+        instruction: conversationInstruction,
         brief: `${project.title}\n\n${project.brief}`,
         requirements: [],
         messages: messages.slice(-50).map(({ role, text }) => ({ role: role === 'assistant' ? 'assistant' : 'user', text })),
@@ -122,29 +148,28 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
   };
 
   recoverScriptPublications(repository);
-  recoverZipPublications(repository, 'source', (task) => task.kind === 'ai' && task.purpose === 'system',
-    '系统生成因工作台重启中断，请重新生成。');
+  recoverZipPublications(repository, 'source', (task) => task.kind === 'ai' && (task.purpose === 'system' || task.purpose === 'discuss'),
+    '对话或生成因工作台重启中断，请重新发送消息。');
+  const deferredDirectories = repository.migrateProjectDirectories();
+  if (deferredDirectories) console.warn(`有 ${deferredDirectories} 个项目目录待迁移，保留原目录并在下次启动重试。`);
   const app = createHttpApp({ repository, tasks, adapters, connectionProbes: { codex_app_server: adapter } });
+  // 与进程内 API 固定在同一版本，构建中的磁盘更新在下次启动时加载。
+  const frontend = await loadFrontend(frontendDirectory);
   app.get('/', async (_request, reply) => {
-    try {
-      const html = await readFile(join(applicationRoot, 'dist', 'index.html'));
-      return reply.type('text/html; charset=utf-8').send(html);
-    } catch {
-      return reply.code(503).type('text/plain; charset=utf-8').send('前端资源不可用，请先运行 npm run build。');
-    }
+    if (frontend) return reply.type('text/html; charset=utf-8').send(frontend.html);
+    return reply.code(503).type('text/plain; charset=utf-8').send('前端资源不可用，请先构建并重新启动工作台。');
   });
   app.get('/assets/:asset', async (request, reply) => {
     const { asset } = request.params;
-    if (!/^[A-Za-z0-9_-]+\.(js|css)$/.test(asset)) {
-      return reply.code(404).send({ error: { code: 'VALIDATION_FAILED', message: '未找到资源。', retryable: false } });
-    }
-    try {
-      const bytes = await readFile(join(applicationRoot, 'dist', 'assets', asset));
-      const contentType = asset.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8';
-      return reply.type(contentType).send(bytes);
-    } catch {
-      return reply.code(404).send({ error: { code: 'VALIDATION_FAILED', message: '未找到资源。', retryable: false } });
-    }
+    const bytes = frontend?.assets.get(asset);
+    if (!bytes) return reply.code(404).send({ error: { code: 'VALIDATION_FAILED', message: '未找到资源。', retryable: false } });
+    const contentType = asset.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8';
+    return reply.type(contentType).send(bytes);
+  });
+  app.get('/voice-samples/:sample', async (request, reply) => {
+    const bytes = frontend?.voiceSamples.get(request.params.sample);
+    if (!bytes) return reply.code(404).send({ error: { code: 'VALIDATION_FAILED', message: '未找到试听音频。', retryable: false } });
+    return reply.type('audio/mpeg').send(bytes);
   });
   return {
     app,

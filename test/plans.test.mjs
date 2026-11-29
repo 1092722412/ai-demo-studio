@@ -30,6 +30,14 @@ test('动态目标的前置检查和基础图层必须齐全', () => {
   assert.ok(validatePlan(plan).some(({ code }) => code === 'FEATURE_UNCOVERED'));
 });
 
+test('当前方案使用 Edge 所在屏幕，旧单主屏快照仍符合契约', () => {
+  const plan = makePlan();
+  assert.equal(plan.profile.display, 'edgeMonitor');
+  assert.deepEqual(validatePlan(plan), []);
+  plan.profile.display = 'singlePrimary';
+  assert.deepEqual(validatePlan(plan), []);
+});
+
 test('更换源码或修改需求描述会更新当前方案令牌', async (t) => {
   const { id, repository, request } = await fixture(t);
   const initial = await request('GET', '/plan');
@@ -65,7 +73,32 @@ test('当前草稿以 If-Match 保存，结构不完整时无法生成脚本', a
   assert.equal((await request('POST', '/scripts', { requestId: 'invalid' })).statusCode, 422);
 });
 
-test('Codex plan 单独映射提案，保留显式保存与 system 人工确认门槛', async (t) => {
+test('保存和读取草稿时列出源码引用错误，修正后消除', async (t) => {
+  const { id, repository, request } = await fixture(t);
+  const task = runningTask(repository, id, 't-plan-references');
+  await createArtifactService(repository).publishArtifact(task.id, { kind: 'source', extension: '.zip', mime: 'application/zip',
+    bytes: sourceZip(), metadata: { sourceKind: 'imported', adapterId: 'synthetic' } });
+  repository.saveTask({ ...task, state: 'succeeded' });
+  const draft = makePlan(id);
+  draft.features[0].sourceRef = '评分条款 1';
+  draft.features.push({ ...draft.features[0], id: 'second-feature', sourceRef: 'app.js#missing' });
+  draft.steps.push({ ...draft.steps[0], id: 'second-step', featureId: 'second-feature' });
+  const initial = await request('GET', '/plan');
+  const saved = await request('PUT', '/plan', { draft }, { 'if-match': initial.headers.etag });
+  const issues = (response) => response.json().data.issues.filter(({ code }) => code === 'SOURCE_CHECK_FAILED');
+  assert.equal(saved.statusCode, 200);
+  assert.deepEqual(issues(saved).map(({ path }) => path), ['/features/0/sourceRef', '/features/1/sourceRef']);
+  assert.match(issues(saved)[0].message, /文件/);
+  assert.match(issues(saved)[1].message, /文本片段/);
+  assert.deepEqual(issues(await request('GET', '/plan')), issues(saved));
+  draft.features[0].sourceRef = 'app.js';
+  draft.features[1].sourceRef = 'app.js#readback';
+  const corrected = await request('PUT', '/plan', { draft }, { 'if-match': saved.headers.etag });
+  assert.equal(corrected.statusCode, 200);
+  assert.deepEqual(issues(corrected), []);
+});
+
+test('Codex plan 单独映射提案并保留显式保存', async (t) => {
   assert.deepEqual(planOutputSchema.required, ['reply', 'draftJson']);
   assert.throws(() => mapPlanOutput({ reply: '提案', draftJson: '[]' }), { code: 'OUTPUT_INVALID' });
   const plan = { description: '模型提案' };
@@ -76,6 +109,4 @@ test('Codex plan 单独映射提案，保留显式保存与 system 人工确认�
   const task = await waitForTask(send, started.json().data.taskId);
   assert.deepEqual(task.result.delivery.draft, plan);
   assert.deepEqual((await request('GET', '/plan')).json().data.draft, {});
-  const system = await request('POST', '/messages', { requestId: 'system', purpose: 'system', text: '生成系统' });
-  assert.equal(system.json().error.code, 'REQUIREMENTS_UNCONFIRMED');
 });

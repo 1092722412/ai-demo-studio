@@ -1,10 +1,11 @@
-"""使用 FFmpeg 采集单主屏，并按采集帧的 PTS 对齐单调时钟。"""
+"""使用 FFmpeg 采集选定屏幕，并按采集帧的 PTS 对齐单调时钟。"""
 import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 
 class CaptureError(RuntimeError):
@@ -35,10 +36,17 @@ def sync_samples(first_pts, last_pts, start_clock, end_clock):
 
 
 def ffmpeg_command():
-    command = shutil.which(os.environ.get("DEMO_STUDIO_FFMPEG") or "ffmpeg")
+    local = Path(__file__).resolve().parents[2] / ".runtime" / "ffmpeg" / "bin" / "ffmpeg.exe"
+    command = shutil.which(os.environ.get("DEMO_STUDIO_FFMPEG") or (str(local) if local.is_file() else "ffmpeg"))
     if not command:
         raise FileNotFoundError("ffmpeg")
     return command
+
+
+def desktop_input_args(bounds, fps):
+    left, top, width, height = bounds
+    return ["-f", "gdigrab", "-draw_mouse", "1", "-framerate", str(fps), "-offset_x", str(left),
+            "-offset_y", str(top), "-video_size", f"{width}x{height}", "-i", "desktop"]
 
 
 class Capture:
@@ -49,13 +57,12 @@ class Capture:
         self.first_pts = None
         self.last_pts = None
         self.start_clock = clock_pair()
-        width, height = screen
+        _, _, width, height = screen
         pixel_format = "yuv444p" if width % 2 or height % 2 else "yuv420p"
         self.process = subprocess.Popen([
             executable, "-n", "-hide_banner", "-loglevel", "info", "-nostats", "-xerror",
             "-stats_period", "0.1", "-progress", "pipe:1",
-            "-copyts", "-f", "gdigrab", "-draw_mouse", "1", "-framerate", str(fps),
-            "-video_size", f"{width}x{height}", "-i", "desktop",
+            "-copyts", *desktop_input_args(screen, fps),
             "-vf", "settb=AVTB,showinfo,setpts=PTS-STARTPTS",
             "-fps_mode", "passthrough", "-enc_time_base", "1:1000000", "-video_track_timescale", "1000000",
             "-an", "-c:v", "libx264", "-preset", "ultrafast",

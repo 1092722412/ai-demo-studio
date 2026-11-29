@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { Ajv2020, type ErrorObject } from 'ajv/dist/2020.js';
-import { resolveProfile } from './settings.js';
+import { currentProfile } from './settings.js';
+export { currentProfile } from './settings.js';
 import type { PlanRecord, StudioRepository } from './store/repository.js';
 
 export type Issue = { path: string; code: string; message: string };
@@ -16,6 +17,7 @@ const checkPlan = ajv.getSchema(planSchemaId)!;
 export const checkScriptManifest = ajv.getSchema(handoff.$id + '#/$defs/script')!;
 export const checkPreparation = ajv.getSchema(handoff.$id + '#/$defs/preparation')!;
 export const checkCaptureManifest = ajv.getSchema(handoff.$id + '#/$defs/capture')!;
+export const checkRenderManifest = ajv.getSchema(handoff.$id + '#/$defs/media')!;
 
 export class PlanError extends Error {
   constructor(readonly code: string, message: string, readonly statusCode = 422, readonly field?: string, options?: ErrorOptions) {
@@ -165,9 +167,6 @@ export function currentPlan(repository: StudioRepository, projectId: string): Pl
   return plan;
 }
 
-export function currentProfile(repository: StudioRepository, projectId: string) {
-  return resolveProfile(repository.getSettings('global')?.values, repository.getSettings('project:' + projectId)?.values);
-}
 
 // 调用方在更新需求范围或当前源码的同一事务内调用。
 export function invalidatePlan(repository: StudioRepository, projectId: string, updatedAt: string): void {

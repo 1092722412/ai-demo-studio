@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { STORE_SCHEMA_SQL } from './schema.js';
@@ -24,6 +24,20 @@ export type RequirementRecord = {
   confirmed: boolean;
   sortOrder: number;
 };
+
+export type ScopeItem = {
+  id: string;
+  text: string;
+  system: string;
+  demonstration: string;
+  outcome: string;
+  sourceRef: RequirementRecord['sourceRef'];
+  origin: 'analysis' | 'user';
+  question: string;
+  excluded: boolean;
+};
+
+export type ProjectScope = { items: ScopeItem[]; confirmedToken: string | null };
 
 export type ConnectionRecord = {
   id: string;
@@ -118,9 +132,20 @@ export type ArtifactRecord = {
   createdAt: string;
 };
 
+export type ReviewRecord = {
+  id: string;
+  projectId: string;
+  videoArtifactId: string;
+  decision: 'comment' | 'accepted' | 'changes_requested';
+  timeMs: number | null;
+  comment: string;
+  createdAt: string;
+};
+
 export type PlanSave = {
   projectId: string;
   expectedEditToken: string;
+  nextEditToken?: string;
   sourceArtifactId?: string | null;
   body: unknown;
   state: 'draft' | 'ready' | 'needs_update';
@@ -144,7 +169,9 @@ export class StoreError extends Error {
 export type StudioRepository = {
   transaction<T>(work: (repository: StudioRepository) => T): T;
   getProject(projectId: string): ProjectRecord | null;
+  getProjectRoot(projectId: string): string;
   listProjects(): ProjectRecord[];
+  migrateProjectDirectories(): number;
   updateProject(project: ProjectRecord): ProjectRecord;
   getConnection(connectionId: string): ConnectionRecord | null;
   saveConnection(connection: ConnectionRecord): ConnectionRecord;
@@ -154,6 +181,7 @@ export type StudioRepository = {
   listConversations(projectId: string): ConversationRecord[];
   saveConversation(conversation: ConversationRecord): ConversationRecord;
   listMessages(conversationId: string, afterId?: string | null, limit?: number): MessageRecord[];
+  listRecentMessages(conversationId: string, limit?: number): MessageRecord[];
   saveMessage(message: MessageRecord): MessageRecord;
   getTask(taskId: string): TaskRecord | null;
   getTaskByRequest(projectId: string, requestId: string): TaskRecord | null;
@@ -164,7 +192,11 @@ export type StudioRepository = {
   listArtifacts(projectId: string, kind?: ArtifactRecord['kind']): ArtifactRecord[];
   getArtifactPath(projectId: string, artifactId: string): { artifact: ArtifactRecord; path: string } | null;
   getNewArtifactPath(projectId: string, relativePath: string): string;
+  listReviews(projectId: string, videoArtifactId: string): ReviewRecord[];
+  saveReview(review: ReviewRecord): void;
   getPlan(projectId: string): PlanRecord | null;
+  getScope(projectId: string): ProjectScope | null;
+  saveScope(projectId: string, scope: ProjectScope): void;
   listRequirements(projectId: string): RequirementRecord[];
   replaceRequirements(projectId: string, items: RequirementRecord[]): void;
   listConfirmedRequirementIds(projectId: string): string[];
@@ -185,6 +217,7 @@ export type StudioRepository = {
 export async function initializeStore(dataRoot: string): Promise<StudioRepository> {
   const root = resolve(dataRoot);
   mkdirSync(root, { recursive: true });
+  mkdirSync(join(root, 'projects'), { recursive: true });
   const database = new DatabaseSync(join(root, 'studio.sqlite'));
   try {
     database.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
@@ -204,6 +237,18 @@ class SqliteStudioRepository implements StudioRepository {
   private closed = false;
 
   constructor(private readonly database: DatabaseSync, private readonly dataRoot: string) {}
+
+  getScope(projectId: string): ProjectScope | null {
+    const row = this.database.prepare('SELECT * FROM project_scope WHERE project_id = ?').get(projectId) as DbRow | undefined;
+    return row ? { items: parseJson(row.items_json) as ScopeItem[], confirmedToken: row.confirmed_token as string | null } : null;
+  }
+
+  saveScope(projectId: string, scope: ProjectScope): void {
+    this.database.prepare(`
+      INSERT INTO project_scope (project_id, items_json, confirmed_token) VALUES (?, ?, ?)
+      ON CONFLICT(project_id) DO UPDATE SET items_json = excluded.items_json, confirmed_token = excluded.confirmed_token
+    `).run(projectId, stableStringify(scope.items), scope.confirmedToken);
+  }
 
   transaction<T>(work: (repository: StudioRepository) => T): T {
     this.assertOpen();
@@ -232,6 +277,79 @@ class SqliteStudioRepository implements StudioRepository {
     this.assertOpen();
     const row = this.database.prepare('SELECT * FROM project WHERE id = ?').get(projectId) as DbRow | undefined;
     return row ? projectFromRow(row) : null;
+  }
+
+  getProjectRoot(projectId: string): string {
+    return checkedProjectDirectory(this.projectDirectoryLocation(projectId));
+  }
+
+  private projectDirectoryLocation(projectId: string): string {
+    this.assertOpen();
+    validateId(projectId, '项目');
+    const row = this.projectDirectory(projectId);
+    const projectsRoot = realpathSync(join(this.dataRoot, 'projects'));
+    const legacy = join(projectsRoot, projectId);
+    const name = row && !(row.legacy_pending === 1 && directoryEntry(legacy)) ? String(row.name) : projectId;
+    return projectDirectoryPath(projectsRoot, name);
+  }
+
+  private projectDirectory(projectId: string) {
+    return this.database.prepare('SELECT name, legacy_pending FROM project_directory WHERE project_id = ?')
+      .get(projectId) as DbRow | undefined;
+  }
+
+  private availableDirectoryName(projectsRoot: string, title: string): string {
+    const key = (name: string) => name.normalize('NFC').toLowerCase();
+    const occupied = new Set(readdirSync(projectsRoot).map(key));
+    for (const row of this.database.prepare('SELECT name FROM project_directory UNION ALL SELECT id AS name FROM project').all() as DbRow[]) {
+      occupied.add(key(String(row.name)));
+    }
+    const base = projectDirectoryBase(title);
+    let name = base;
+    for (let suffix = 2; occupied.has(key(name)); suffix++) name = `${base} (${suffix})`;
+    return name;
+  }
+
+  // 仅由持有工作台实例锁的启动流程调用，避免移动正在使用的工作目录。
+  migrateProjectDirectories(): number {
+    const projectsRoot = realpathSync(join(this.dataRoot, 'projects'));
+    const projects = this.database.prepare(`
+      SELECT project.id, project.title FROM project LEFT JOIN project_directory ON project_directory.project_id = project.id
+      WHERE project_directory.project_id IS NULL OR project_directory.legacy_pending = 1
+      ORDER BY project.created_at, project.id
+    `).all() as DbRow[];
+    let deferred = 0;
+    for (const row of projects) {
+      const projectId = String(row.id);
+      validateId(projectId, '项目');
+      if (this.listTasks(projectId).some(({ state }) => ['queued', 'running', 'waiting_input', 'cancelling'].includes(state))) {
+        deferred++;
+        continue;
+      }
+      const legacy = join(projectsRoot, projectId);
+      const reserved = this.projectDirectory(projectId);
+      const name = reserved ? String(reserved.name) : this.availableDirectoryName(projectsRoot, String(row.title));
+      if (!reserved) {
+        // 先持久化目标名。目录移动完成后即使进程退出，下次也能从目标名恢复。
+        this.database.prepare('INSERT INTO project_directory VALUES (?, ?, 1)').run(projectId, name);
+      }
+      try {
+        const target = projectDirectoryPath(projectsRoot, name);
+        if (directoryEntry(legacy)) {
+          checkedProjectDirectory(legacy);
+          if (directoryEntry(target)) { deferred++; continue; }
+          renameSync(legacy, target);
+        } else if (!directoryEntry(target)) {
+          mkdirSync(target);
+        }
+        checkedProjectDirectory(target);
+      } catch {
+        deferred++;
+        continue;
+      }
+      this.database.prepare('UPDATE project_directory SET legacy_pending = 0 WHERE project_id = ?').run(projectId);
+    }
+    return deferred;
   }
 
   listProjects(): ProjectRecord[] {
@@ -333,6 +451,15 @@ class SqliteStudioRepository implements StudioRepository {
     return rows.map(messageFromRow);
   }
 
+  listRecentMessages(conversationId: string, limit = 50): MessageRecord[] {
+    this.assertOpen();
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const rows = this.database.prepare(
+      'SELECT * FROM message WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+    ).all(conversationId, safeLimit) as DbRow[];
+    return rows.reverse().map(messageFromRow);
+  }
+
   saveMessage(message: MessageRecord): MessageRecord {
     this.assertOpen();
     this.database.prepare(`
@@ -401,14 +528,12 @@ class SqliteStudioRepository implements StudioRepository {
     this.assertOpen();
     const artifact = this.getArtifact(artifactId, projectId);
     if (!artifact) return null;
-    const projectRoot = join(this.dataRoot, 'projects', projectId);
+    const projectRoot = this.projectDirectoryLocation(projectId);
     const path = resolveProjectPath(projectRoot, artifact.relativePath);
     if (!existsSync(path)) return null;
-    const rootReal = realpathSync(projectRoot);
-    const expectedRoot = join(realpathSync(join(this.dataRoot, 'projects')), projectId);
-    if (relative(expectedRoot, rootReal)) throw new StoreError('VALIDATION_FAILED', '项目文件目录无效。');
+    checkedProjectDirectory(projectRoot);
     const fileReal = realpathSync(path);
-    assertContained(rootReal, fileReal);
+    assertContained(projectRoot, fileReal);
     if (!statSync(fileReal).isFile()) return null;
     return { artifact, path: fileReal };
   }
@@ -420,6 +545,25 @@ class SqliteStudioRepository implements StudioRepository {
     return rows.map((row) => ({ id: String(row.id), text: String(row.text), outcome: String(row.outcome),
       sourceRef: parseNullableJson(row.source_ref_json) as RequirementRecord['sourceRef'],
       confirmed: row.confirmed === 1, sortOrder: Number(row.sort_order) }));
+  }
+
+  listReviews(projectId: string, videoArtifactId: string): ReviewRecord[] {
+    this.assertOpen();
+    const rows = this.database.prepare(`
+      SELECT * FROM review WHERE project_id = ? AND video_artifact_id = ? ORDER BY created_at DESC, rowid DESC
+    `).all(projectId, videoArtifactId) as DbRow[];
+    return rows.map((row) => ({ id: String(row.id), projectId, videoArtifactId,
+      decision: row.decision as ReviewRecord['decision'], timeMs: row.time_ms === null ? null : Number(row.time_ms),
+      comment: String(row.comment), createdAt: String(row.created_at) }));
+  }
+
+  saveReview(review: ReviewRecord): void {
+    this.assertOpen();
+    this.database.prepare(`
+      INSERT INTO review (id, project_id, video_artifact_id, decision, time_ms, comment, created_at)
+      SELECT ?, ?, id, ?, ?, ?, ? FROM artifact WHERE id = ? AND project_id = ? AND kind = 'video'
+    `).run(review.id, review.projectId, review.decision, review.timeMs, review.comment, review.createdAt,
+      review.videoArtifactId, review.projectId);
   }
 
   // 调用方在更新项目阶段和方案的同一事务内替换条款。
@@ -458,14 +602,10 @@ class SqliteStudioRepository implements StudioRepository {
   }
 
   getNewArtifactPath(projectId: string, relativePath: string): string {
-    validateId(projectId, '项目');
-    const projectsRoot = realpathSync(join(this.dataRoot, 'projects'));
-    const projectRoot = join(projectsRoot, projectId);
-    const rootReal = realpathSync(projectRoot);
-    if (relative(projectRoot, rootReal)) throw new StoreError('VALIDATION_FAILED', '项目目录不可写入。');
+    const projectRoot = this.getProjectRoot(projectId);
     const parts = normalizeRelativePath(relativePath).split('/');
     if (parts.length !== 2) throw new StoreError('VALIDATION_FAILED', '成果目录格式无效。');
-    const directory = join(rootReal, parts[0]!);
+    const directory = join(projectRoot, parts[0]!);
     mkdirSync(directory, { recursive: true });
     if (relative(directory, realpathSync(directory))) throw new StoreError('VALIDATION_FAILED', '成果目录不可写入。');
     return join(directory, parts[1]!);
@@ -509,8 +649,7 @@ class SqliteStudioRepository implements StudioRepository {
   saveProject(project: ProjectRecord): ProjectRecord {
     this.assertOpen();
     validateId(project.id, '项目');
-    const projectRoot = join(this.dataRoot, 'projects', project.id);
-    mkdirSync(projectRoot, { recursive: true });
+    const projectsRoot = realpathSync(join(this.dataRoot, 'projects'));
     return this.transaction(() => {
       this.database.prepare(`
         INSERT INTO project (id, title, brief, stage, connection_id, current_source_id, current_video_id, created_at, updated_at)
@@ -534,6 +673,9 @@ class SqliteStudioRepository implements StudioRepository {
         INSERT INTO settings (scope, values_json, edit_token, updated_at)
         VALUES (?, '{}', ?, ?)
       `).run(`project:${project.id}`, randomUUID(), project.updatedAt);
+      const name = this.availableDirectoryName(projectsRoot, project.title);
+      this.database.prepare('INSERT INTO project_directory VALUES (?, ?, 0)').run(project.id, name);
+      mkdirSync(projectDirectoryPath(projectsRoot, name));
       return project;
     });
   }
@@ -606,15 +748,15 @@ class SqliteStudioRepository implements StudioRepository {
   registerArtifact(artifact: ArtifactRecord): ArtifactRecord {
     this.assertOpen();
     validateId(artifact.id, '成果');
-    const projectRoot = join(this.dataRoot, 'projects', artifact.projectId);
+    const projectRoot = this.projectDirectoryLocation(artifact.projectId);
     const filePath = resolveProjectPath(projectRoot, artifact.relativePath);
     let state = artifact.state;
     let bytes = artifact.bytes;
     if (state !== 'pending') {
       if (existsSync(filePath)) {
-        const rootReal = realpathSync(projectRoot);
+        checkedProjectDirectory(projectRoot);
         const fileReal = realpathSync(filePath);
-        assertContained(rootReal, fileReal);
+        assertContained(projectRoot, fileReal);
         const stat = statSync(fileReal);
         if (!stat.isFile()) state = 'missing';
         else bytes = stat.size;
@@ -646,7 +788,7 @@ class SqliteStudioRepository implements StudioRepository {
   compareAndSavePlan(plan: PlanSave): { saved: boolean; editToken: string | null } {
     this.assertOpen();
     return this.transaction(() => {
-      const editToken = randomUUID();
+      const editToken = plan.nextEditToken ?? randomUUID();
       const result = this.database.prepare(`
         UPDATE plan
            SET source_artifact_id = ?, body_json = ?, state = ?, edit_token = ?, updated_at = ?
@@ -881,6 +1023,32 @@ function validateId(id: string, label: string): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(id)) {
     throw new StoreError('VALIDATION_FAILED', `${label}编号格式无效。`);
   }
+}
+
+function projectDirectoryBase(title: string): string {
+  const name = title.normalize('NFC').replace(/[\x00-\x1f<>:"/\\|?*\uD800-\uDFFF]/gu, '-').trim()
+    .slice(0, 60).replace(/[\uD800-\uDBFF]$/, '').replace(/[ .]+$/, '');
+  if (!name) return '演示项目';
+  const stem = name.split('.')[0]!.trimEnd();
+  return /^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)$/i.test(stem) ? '项目-' + name : name;
+}
+
+function projectDirectoryPath(projectsRoot: string, name: string): string {
+  if (!name || name === '.' || name === '..' || /[\x00-\x1f<>:"/\\|?*]|[ .]$/.test(name)) {
+    throw new StoreError('VALIDATION_FAILED', '项目目录名称无效。');
+  }
+  return join(projectsRoot, name);
+}
+
+function directoryEntry(path: string) {
+  return lstatSync(path, { throwIfNoEntry: false });
+}
+
+function checkedProjectDirectory(path: string): string {
+  if (!directoryEntry(path)?.isDirectory() || relative(path, realpathSync(path))) {
+    throw new StoreError('VALIDATION_FAILED', '项目文件目录无效。');
+  }
+  return path;
 }
 
 function normalizeRelativePath(path: string): string {

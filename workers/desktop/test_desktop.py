@@ -5,23 +5,35 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
-from capture import sync_samples
+from capture import desktop_input_args, sync_samples
 from main import prepare_data, StopRequested
+from native import DesktopUnavailable, RecordingScreen
 from observer import EdgeObserver, map_rect, step_end_ms, StepError
 
 
 class DesktopMathTests(unittest.TestCase):
     def test_maps_physical_viewport_with_offset_and_scale(self):
         rect = {"x": 24, "y": 40, "width": 80, "height": 32}
-        self.assertEqual(map_rect(rect, (120, 150, 1200, 800), (960, 640), (1920, 1080)),
+        self.assertEqual(map_rect(rect, (120, 150, 1200, 800), (960, 640), (0, 0, 1920, 1080)),
                          {"x": 150, "y": 200, "width": 100, "height": 40})
 
     def test_rejects_clipped_targets_and_unreliable_scale(self):
         rect = {"x": 941, "y": 10, "width": 20, "height": 10}
         with self.assertRaises(ValueError):
-            map_rect(rect, (120, 150, 1200, 800), (960, 640), (1920, 1080))
+            map_rect(rect, (120, 150, 1200, 800), (960, 640), (0, 0, 1920, 1080))
         with self.assertRaises(ValueError):
-            map_rect({**rect, "x": 4}, (120, 150, 1200, 700), (960, 640), (1920, 1080))
+            map_rect({**rect, "x": 4}, (120, 150, 1200, 700), (960, 640), (0, 0, 1920, 1080))
+
+    def test_maps_negative_monitor_coordinates_and_captures_its_bounds(self):
+        bounds = (-1080, -412, 1080, 2560)
+        css = {"x": 24, "y": 40, "width": 80, "height": 32}
+        self.assertEqual(map_rect(css, (-1000, -300, 1000, 800), (800, 640), bounds),
+                         {"x": -970, "y": -250, "width": 100, "height": 40})
+        self.assertEqual(desktop_input_args(bounds, 30), [
+            "-f", "gdigrab", "-draw_mouse", "1", "-framerate", "30", "-offset_x", "-1080",
+            "-offset_y", "-412", "-video_size", "1080x2560", "-i", "desktop"])
+        with self.assertRaises(ValueError):
+            map_rect(css, (-999, -300, 1000, 800), (800, 640), bounds)
 
     def test_hold_covers_narration_at_its_own_anchor(self):
         self.assertEqual(step_end_ms(1000, 1200, 100, [300, 500], [250]), 2300)
@@ -48,6 +60,7 @@ class InputBoundaryTests(unittest.TestCase):
         observer.input.position.return_value = (30, 30)
         observer.guard = Mock()
         observer.control = Mock()
+        observer.tab = Mock()
         observer._move = Mock()
         return observer
 
@@ -68,17 +81,81 @@ class InputBoundaryTests(unittest.TestCase):
             observer.action({"op": "click", "target": "save"})
         observer.input.click.assert_not_called()
 
+    def test_replace_ascii_dispatches_exact_text_and_checks_it_before_continuing(self):
+        observer = self.observer()
+        observer.native = Mock()
+        observer._position = Mock(return_value=({"x": 20, "y": 20, "width": 20, "height": 20},
+                                               {"disabled": False, "editable": True, "focused": True}))
+        observer._assert_edit_focus = Mock(return_value="203.0.113.0/24")
+        observer.action({"op": "replaceAscii", "target": "prefix", "text": "203.0.113.0/24"})
+        self.assertEqual([call.args[0] for call in observer.native.write_ascii.call_args_list], list("203.0.113.0/24"))
+        observer.input.write.assert_not_called()
+        observer._assert_edit_focus.return_value = "错误值"
+        with self.assertRaises(StepError) as error:
+            observer.action({"op": "replaceAscii", "target": "prefix", "text": "203.0.113.0/24"})
+        self.assertEqual(error.exception.checks[0]["actual"], "错误值")
+
+    def test_markers_are_relative_to_the_recorded_screen(self):
+        observer = self.observer()
+        observer.screen = RecordingScreen(1, (-1080, -412, 1080, 2560), 120, ())
+        observer.layers = [{"type": "box", "stepId": "s", "anchor": "start", "target": "save"}]
+        observer._position = Mock(return_value=({"x": -970, "y": -250, "width": 100, "height": 40}, {}))
+        self.assertEqual(observer.rects("s", "start"), [{"target": "save", "rectPx": {
+            "x": 110, "y": 162, "width": 100, "height": 40}}])
+
+    def test_guard_stops_when_window_moves_to_another_screen_or_dpi_changes(self):
+        observer = self.observer()
+        observer.hwnd = 17
+        observer.screen = RecordingScreen(1, (-1080, -412, 1080, 2560), 120, ())
+        observer.capture = None
+        observer.native = Mock()
+        observer.native.get_foreground.return_value = observer.hwnd
+        for changed in (RecordingScreen(2, (0, 0, 3840, 2160), 120, ()),
+                        RecordingScreen(1, observer.screen.bounds, 144, ())):
+            observer.native.screen.return_value = changed
+            with self.assertRaises(DesktopUnavailable) as error:
+                EdgeObserver.guard(observer)
+            self.assertEqual(error.exception.code, "DISPLAY_CHANGED")
+
     def test_refresh_waits_for_a_new_document_before_returning(self):
         observer = self.observer()
         observer._position = Mock(return_value=({}, {}))
-        observer._frame = Mock()
-        observer.page = Mock()
-        observer.page.evaluate.return_value = 12345
+        observer._read = Mock(side_effect=[{"document": 1}, StepError(), {"document": 1, "focused": True},
+                                           {"document": 2, "focused": True}])
         observer.action({"op": "refresh", "target": "workspace"})
         observer.input.press.assert_called_once_with("f5")
-        observer.page.wait_for_function.assert_called_once()
-        self.assertEqual(observer.page.wait_for_function.call_args.kwargs["arg"], 12345)
-        observer.page.wait_for_load_state.assert_called_once()
+        self.assertEqual(observer._read.call_count, 4)
+
+    def test_prepare_calibrates_without_operating_devtools(self):
+        observer = self.observer()
+        observer.page = Mock()
+        observer.native = Mock()
+        observer.hwnd = 17
+        observer._read = Mock()
+        observer._viewport = Mock()
+        observer.prepare()
+        observer.native.screen.assert_called_once_with(17)
+        observer._read.assert_called_once_with()
+        observer._viewport.assert_called_once_with(observer._read.return_value)
+        self.assertEqual(observer.input.mock_calls, [])
+
+    def test_preparation_retries_transient_frame_and_viewport_checks(self):
+        observer = self.observer()
+        observer.page = Mock()
+        observer.native = Mock()
+        observer.native.foreground_edge.return_value = 17
+        observer.hwnd = 17
+        observer._read = Mock(side_effect=[StepError(), object(), object()])
+        observer._viewport = Mock(side_effect=[DesktopUnavailable("视口未就绪", "VIEWPORT_UNAVAILABLE"), None])
+        observer.prepare()
+        self.assertEqual(observer._read.call_count, 3)
+        self.assertEqual(observer._viewport.call_count, 2)
+
+    def test_select_check_compares_value_instead_of_visible_text(self):
+        observer = self.observer()
+        observer._read = Mock(return_value={"count": 1, "state": {"value": "one", "text": "第一项"}})
+        self.assertTrue(observer.check({"target": "device", "op": "value", "expected": "one"})["passed"])
+        self.assertFalse(observer.check({"target": "device", "op": "value", "expected": "第一项"})["passed"])
 
     def test_explicit_data_strategies_only_write_project_state(self):
         with TemporaryDirectory() as directory:

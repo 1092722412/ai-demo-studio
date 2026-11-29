@@ -23,6 +23,15 @@ export const planOutputSchema = {
   properties: { reply: { type: 'string' }, draftJson: { type: ['string', 'null'] } },
 };
 
+const scopedFields = ['system', 'demonstration', 'question'] as const;
+const requirementItem = requirementsOutputSchema.properties.items.items;
+export const scopedRequirementsOutputSchema = { ...requirementsOutputSchema, properties: {
+  ...requirementsOutputSchema.properties, items: { type: 'array', items: { ...requirementItem,
+    required: [...requirementItem.required, ...scopedFields],
+    properties: { ...requirementItem.properties, system: { type: 'string' }, demonstration: { type: 'string' }, question: { type: 'string' } },
+  } },
+} };
+
 export function mapPlanOutput(value: unknown) {
   const output = planObject(value);
   if (output && Object.keys(output).length === 2 && typeof output.reply === 'string'
@@ -44,12 +53,13 @@ export function mapPlanOutput(value: unknown) {
   throw new AiTaskError('OUTPUT_INVALID', 'Codex 返回的方案须为 JSON 草稿对象或 null。');
 }
 
-export function mapRequirementsOutput(value: unknown, sources: readonly SourceRef[]) {
+export function mapRequirementsOutput(value: unknown, sources: readonly SourceRef[], scoped = false) {
   const output = exact(value, ['reply', 'items']);
   if (typeof output.reply !== 'string' || !/[\u3400-\u9fff]/.test(output.reply) || !Array.isArray(output.items)) invalid();
   const items: RequirementsDelivery['items'] = output.items.map((value) => {
-    const item = exact(value, ['text', 'outcome', 'sourceRef']);
-    if (typeof item.text !== 'string' || !item.text.trim() || typeof item.outcome !== 'string' || !item.outcome.trim()) invalid();
+    const item = exact(value, ['text', 'outcome', 'sourceRef', ...(scoped ? scopedFields : [])]);
+    if (typeof item.text !== 'string' || !item.text.trim() || typeof item.outcome !== 'string' || (!scoped && !item.outcome.trim())) invalid();
+    if (scoped && scopedFields.some((field) => typeof item[field] !== 'string')) invalid();
     let sourceRef: SourceRef | null = null;
     if (item.sourceRef !== null) {
       const { artifactId, locator, quote } = exact(item.sourceRef, ['artifactId', 'locator', 'quote']);
@@ -59,7 +69,8 @@ export function mapRequirementsOutput(value: unknown, sources: readonly SourceRe
       }
       sourceRef = { artifactId, locator, quote };
     }
-    return { text: item.text.trim(), outcome: item.outcome.trim(), sourceRef, confirmed: false };
+    return { text: item.text.trim(), outcome: item.outcome.trim(), sourceRef, confirmed: false,
+      ...(scoped ? { system: String(item.system).trim(), demonstration: String(item.demonstration).trim(), question: String(item.question).trim() } : {}) };
   });
   const delivery: RequirementsDelivery = { kind: 'requirements', items };
   return { reply: output.reply.trim(), delivery };

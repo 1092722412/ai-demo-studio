@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -100,12 +100,11 @@ test('消息重复提交复用同一任务；相同 requestId 的不同载荷返
   assert.equal(messages.filter((item) => item.role === 'assistant').length, 1);
 }));
 
-test('项目文件读取按项目 ID 限定；另一项目的成果返回 404', async () => withApp(async ({ app, repository, dataRoot }) => {
+test('项目文件读取按项目 ID 限定；另一项目的成果返回 404', async () => withApp(async ({ app, repository }) => {
   const first = await createProject(app, '项目甲');
   const second = await createProject(app, '项目乙');
   const relativePath = 'source/readme.txt';
-  const filePath = join(dataRoot, 'projects', second.id, ...relativePath.split('/'));
-  await mkdir(join(dataRoot, 'projects', second.id, 'source'), { recursive: true });
+  const filePath = repository.getNewArtifactPath(second.id, relativePath);
   await writeFile(filePath, '乙项目私有内容', 'utf8');
   repository.registerArtifact({
     id: 'a-private', projectId: second.id, taskId: null, kind: 'source', relativePath,

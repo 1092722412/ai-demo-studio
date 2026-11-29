@@ -16,11 +16,15 @@ export type ContextBundle = {
     id: string;
     text: string;
     outcome: string;
+    system?: string;
+    demonstration?: string;
     sourceRef: { artifactId: string; locator: string; quote: string } | null;
   }>;
   messages: Array<{ role: 'user' | 'assistant'; text: string }>;
   fileIndex: Array<{ artifactId: string; path: string; bytes: number }>;
   currentPlan?: unknown;
+  scopeReview?: boolean;
+  generationFeedback?: string[];
   attachmentIndex?: Array<{ artifactId: string; path: string; mime: string; bytes: number; name: string }>;
   skill: { name: string; text: string; digest: string };
   toolNames: string[];
@@ -43,7 +47,7 @@ export type AiInput = {
   messageId: string;
   context: ContextBundle;
   nativeSessionRef: string | null;
-  limits: { maxSteps: number; timeoutMs: number; maxOutputBytes: number };
+  limits: { maxSteps: number; maxOutputBytes: number };
 };
 
 export type AiEvent =
@@ -88,6 +92,8 @@ export type SystemDelivery = {
   kind: 'system';
   project: Record<string, unknown>;
   skill: { name: string; digest: string };
+  planDraft?: Record<string, unknown> | null;
+  previewTargets?: unknown;
 };
 
 export type RequirementsDelivery = {
@@ -97,6 +103,9 @@ export type RequirementsDelivery = {
     text: string;
     sourceRef?: { artifactId: string; locator: string; quote: string } | null;
     outcome: string;
+    system?: string;
+    demonstration?: string;
+    question?: string;
     confirmed: false;
   }>;
 };
@@ -118,6 +127,8 @@ export type AiErrorCode =
   | 'REQUEST_CONFLICT'
   | 'OUTPUT_INVALID'
   | 'SOURCE_CHECK_FAILED'
+  | 'GENERATION_CHECK_FAILED'
+  | 'GENERATION_CHECK_UNAVAILABLE'
   | 'LIMIT_EXCEEDED'
   | 'TIMEOUT'
   | 'WORKER_LOST'

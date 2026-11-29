@@ -1,28 +1,58 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { createArtifactService } from '../dist-server/artifacts.js';
 import { createHttpApp } from '../dist-server/http.js';
+import { probeCapture, readCues } from '../dist-server/recording-media.js';
 import { createStudio } from '../server/studio.mjs';
 import { injectHttp } from '../test-support/http-inject.mjs';
 import { fixture, makePlan, runningTask, sourceZip, waitForTask } from '../test-support/plan-fixture.mjs';
 
 const worker = fileURLToPath(new URL('../test-support/fake-desktop-worker.mjs', import.meta.url));
 
-async function prepareProject(ctx, id = ctx.id) {
+test('媒体探测器缺失时指出找不到 ffprobe', async (t) => {
+  const original = process.env.DEMO_STUDIO_FFPROBE;
+  process.env.DEMO_STUDIO_FFPROBE = worker + '.missing-ffprobe';
+  t.after(() => {
+    if (original === undefined) delete process.env.DEMO_STUDIO_FFPROBE;
+    else process.env.DEMO_STUDIO_FFPROBE = original;
+  });
+  await assert.rejects(probeCapture('unused.mp4'), /找不到 ffprobe/);
+});
+
+test('录前字幕对齐语音服务的轻微重叠，并拒绝明显越界的字幕', () => {
+  const srt = (firstEnd) => `1\n00:00:00,100 --> ${firstEnd}\n第一句。\n\n2\n00:00:02,225 --> 00:00:04,600\n第二句。`;
+  assert.deepEqual(readCues(srt('00:00:02,275'), 4656), [
+    { startMs: 100, endMs: 2225, text: '第一句。' },
+    { startMs: 2225, endMs: 4600, text: '第二句。' },
+  ]);
+  assert.throws(() => readCues(srt('00:00:02,725'), 4656), /字幕边界无效/);
+  assert.throws(() => readCues(srt('00:00:02,275'), 2000), /字幕边界无效/);
+});
+
+async function prepareProject(ctx, id = ctx.id, scoped = false) {
   const request = (method, path, body, headers) => ctx.send(method, '/api/v1/projects/' + id + path, body, headers);
   const task = runningTask(ctx.repository, id, 'source-' + id);
+  const draft = makePlan(id);
+  if (scoped) {
+    const row = { id: 'r-synthetic', text: '核对测试值', system: '测试系统', demonstration: '查看测试值', outcome: '显示测试值',
+      sourceRef: null, origin: 'user', question: '', excluded: false };
+    ctx.repository.saveScope(id, { items: [row], confirmedToken: 'scope-test' });
+    task.input = { scopeItems: [row] };
+    draft.features[0].requirementId = row.id;
+    ctx.repository.saveTask(task);
+  }
   await createArtifactService(ctx.repository).publishArtifact(task.id, {
     kind: 'source', extension: '.zip', mime: 'application/zip', bytes: sourceZip(),
-    metadata: { sourceKind: 'imported', adapterId: 'synthetic' },
+    metadata: { sourceKind: 'imported', adapterId: 'synthetic', ...(scoped ? { scopeToken: 'scope-test' } : {}) },
   });
   ctx.repository.saveTask({ ...task, state: 'succeeded' });
-  await setVoice(request, 'zh-CN-YunxiNeural');
   const plan = await request('GET', '/plan');
-  const saved = await request('PUT', '/plan', { draft: makePlan(id) }, { 'if-match': plan.headers.etag });
+  const saved = await request('PUT', '/plan', { draft }, { 'if-match': plan.headers.etag });
   assert.equal(saved.statusCode, 200, saved.body);
   const accepted = await request('POST', '/scripts', { requestId: 'script' });
   assert.equal(accepted.statusCode, 202, accepted.body);
@@ -31,13 +61,7 @@ async function prepareProject(ctx, id = ctx.id) {
   return { request, body: { requestId: 'record', planToken: saved.json().data.editToken, scriptArtifactId: script.result.artifactId } };
 }
 
-async function setVoice(request, voice) {
-  const settings = await request('GET', '/settings');
-  assert.equal((await request('PUT', '/settings', { values: { tts: { voice } } },
-    { 'if-match': settings.headers.etag })).statusCode, 200);
-}
-
-async function setup(t, { mode = 'success', audio, probe, timings } = {}) {
+async function setup(t, { mode = 'success', audio, probe, timings, render, acquireHostname, resolveTarget, scoped } = {}) {
   const trace = [];
   let ctx;
   const options = {
@@ -45,7 +69,8 @@ async function setup(t, { mode = 'success', audio, probe, timings } = {}) {
       trace.push('worker');
       return { command: process.execPath, args: [worker, mode, join(ctx.root, 'worker.log')] };
     },
-    resolveTarget: async () => ({ url: 'http://127.0.0.1:12345/', framePath: null }),
+    resolveTarget: resolveTarget ?? (async () => ({ url: 'http://127.0.0.1:12345/', framePath: null })),
+    acquireHostname,
     prepareSpeech: async ({ outputPath, text, signal }) => {
       trace.push('speech');
       await audio?.(signal);
@@ -55,8 +80,11 @@ async function setup(t, { mode = 'success', audio, probe, timings } = {}) {
     probeCapture: probe ?? (async () => ({ durationMs: 950, widthPx: 1920, heightPx: 1080 })),
     timings,
   };
-  ctx = await fixture(t, undefined, undefined, options);
-  return { ...ctx, ...await prepareProject(ctx), trace };
+  ctx = await fixture(t, undefined, undefined, options, {
+    render: render ?? (async ({ outputPath }) => writeFile(outputPath, '合成成片')),
+    probeVideo: async () => ({ durationMs: 950, widthPx: 1920, heightPx: 1080 }),
+  });
+  return { ...ctx, ...await prepareProject(ctx, ctx.id, scoped), trace };
 }
 
 async function start(ctx) {
@@ -73,17 +101,106 @@ async function until(assertion) {
   assert.fail('等待合成录制状态超时');
 }
 
-test('录制拒绝缺音色、过期方案、不匹配脚本和非工作台来源', async (t) => {
+test('录制拒绝过期方案、不匹配脚本和非工作台来源', async (t) => {
   const ctx = await setup(t);
   const begin = (body, headers) => ctx.request('POST', '/recordings', body, headers);
   assert.equal((await begin(ctx.body, { origin: 'http://127.0.0.1:1' })).statusCode, 403);
   assert.equal((await begin({ ...ctx.body, planToken: 'stale' })).json().error.code, 'PLAN_STALE');
   assert.equal((await begin({ ...ctx.body, scriptArtifactId: 'a-missing' })).json().error.code, 'SCRIPT_STALE');
-  await setVoice(ctx.request, null);
-  const missing = await begin(ctx.body);
-  assert.equal(missing.statusCode, 422, missing.body);
-  assert.equal(missing.json().error.field, 'tts.voice');
   assert.deepEqual(ctx.trace, []);
+});
+
+test('设置域名不修改映射，录制发起后启用并在终态前恢复', async (t) => {
+  const events = [];
+  const ctx = await setup(t, {
+    scoped: true,
+    acquireHostname: async (hostname, _signal, port) => {
+      events.push(['acquire', hostname, port]);
+      return async () => { events.push(['restore', hostname]); };
+    },
+    resolveTarget: async (_projectId, _sourceId, hostname) => {
+      events.push(['open', hostname]);
+      return { url: 'http://' + hostname + '/', workerPort: 12345, framePath: null };
+    },
+  });
+  const endpoint = '/api/v1/recording-address';
+  const initial = await ctx.send('GET', endpoint);
+  assert.equal((await ctx.send('PUT', endpoint, { hostname: 'ops-demo.test' }, { 'if-match': initial.headers.etag })).statusCode, 200);
+  assert.deepEqual(events, []);
+  assert.deepEqual(ctx.trace, []);
+  const done = await waitForTask(ctx.send, await start(ctx));
+  assert.equal(done.state, 'succeeded', JSON.stringify(done.error));
+  assert.deepEqual(events, [['open', 'ops-demo.test'], ['acquire', 'ops-demo.test', 80], ['restore', 'ops-demo.test']]);
+  await waitForTask(ctx.send, done.result.renderTaskId);
+});
+
+test('自定义域名加载失败时恢复临时设置并报告域名错误', async (t) => {
+  const events = [];
+  const ctx = await setup(t, {
+    mode: 'alias-unavailable',
+    acquireHostname: async () => async () => { events.push('restore'); },
+    resolveTarget: async (_projectId, _sourceId, hostname) => {
+      const host = hostname ?? '127.0.0.1';
+      events.push('open ' + host);
+      return { url: 'http://' + host + ':12345/', framePath: null, close: () => events.push('close ' + host) };
+    },
+  });
+  const endpoint = '/api/v1/recording-address';
+  const setting = await ctx.send('GET', endpoint);
+  assert.equal((await ctx.send('PUT', endpoint, { hostname: 'ops-demo.test' }, { 'if-match': setting.headers.etag })).statusCode, 200);
+  const taskId = await start(ctx);
+  const done = await waitForTask(ctx.send, taskId);
+  assert.equal(done.error.code, 'RECORDING_HOST_UNAVAILABLE');
+  assert.deepEqual(events, ['open ops-demo.test', 'close ops-demo.test', 'restore']);
+  assert.equal(await readFile(join(ctx.root, 'worker.log'), 'utf8'), 'prepare\n');
+  assert.equal((await ctx.send('GET', endpoint)).json().data.hostname, 'ops-demo.test');
+});
+
+test('桌面准备失败也恢复临时域名映射', async (t) => {
+  const events = [];
+  const ctx = await setup(t, { mode: 'taskbar-hidden', acquireHostname: async () => {
+    events.push('acquire');
+    return async () => { events.push('restore'); };
+  } });
+  const url = '/api/v1/recording-address';
+  const setting = await ctx.send('GET', url);
+  assert.equal((await ctx.send('PUT', url, { hostname: 'ops-demo.test' }, { 'if-match': setting.headers.etag })).statusCode, 200);
+  const done = await waitForTask(ctx.send, await start(ctx));
+  assert.equal(done.error.code, 'TASKBAR_NOT_VISIBLE');
+  assert.deepEqual(events, ['acquire', 'restore']);
+});
+
+test('旧屏幕、Network 和 CDP 设置的脚本可以录制，新清单使用当前策略', async (t) => {
+  const ctx = await setup(t);
+  const file = ctx.repository.getArtifactPath(ctx.id, ctx.body.scriptArtifactId);
+  const zip = unzipSync(await readFile(file.path));
+  const plan = JSON.parse(strFromU8(zip['plan.json']));
+  plan.profile.display = 'singlePrimary';
+  plan.profile.devtools = 'networkBeforeCapture';
+  plan.profile.observe = 'cdpReadOnly';
+  zip['plan.json'] = strToU8(JSON.stringify(plan));
+  const bytes = zipSync(zip);
+  const legacy = ctx.repository.getNewArtifactPath(ctx.id, 'scripts/legacy.zip');
+  assert.equal(dirname(legacy), dirname(file.path));
+  await writeFile(legacy, bytes);
+  ctx.repository.registerArtifact({ ...file.artifact, id: 'a-legacy-script', relativePath: 'scripts/legacy.zip', bytes: bytes.length });
+  ctx.body.scriptArtifactId = 'a-legacy-script';
+  const done = await waitForTask(ctx.send, await start(ctx));
+  assert.equal(done.state, 'succeeded', JSON.stringify(done.error));
+  const manifest = await ctx.send('GET', '/api/v1/artifacts/' + done.result.captureArtifactId + '/content?projectId=' + ctx.id);
+  assert.equal(manifest.json().plan.profile.display, 'edgeMonitor');
+  assert.equal(manifest.json().plan.profile.devtools, 'optional');
+  assert.equal(manifest.json().plan.profile.observe, 'previewReadOnly');
+  await waitForTask(ctx.send, done.result.renderTaskId);
+});
+
+test('目标屏幕没有任务栏时保留具体错误且不开始采集', async (t) => {
+  const ctx = await setup(t, { mode: 'taskbar-hidden' });
+  const taskId = await start(ctx);
+  const done = await waitForTask(ctx.send, taskId);
+  assert.equal(done.error.code, 'TASKBAR_NOT_VISIBLE');
+  assert.match(done.error.message, /Edge 所在屏幕/);
+  assert.ok(!ctx.repository.listEvents(taskId).some(({ type }) => type === 'capture.started'));
 });
 
 test('语音先于 Worker，发布真实步骤、可读取的原片和完整采集清单，重试复用任务', async (t) => {
@@ -97,23 +214,50 @@ test('语音先于 Worker，发布真实步骤、可读取的原片和完整采�
   assert.equal(done.state, 'succeeded', JSON.stringify(done));
   assert.deepEqual(ctx.trace, ['speech', 'worker']);
   const { rawArtifactId, captureArtifactId } = done.result;
-  assert.equal(ctx.repository.getProject(ctx.id).stage, 'media');
-  assert.equal(ctx.repository.listTasks(ctx.id).filter(({ kind }) => kind === 'render').length, 0);
+  const renderTasks = ctx.repository.listTasks(ctx.id).filter(({ kind }) => kind === 'render');
+  assert.equal(renderTasks.length, 1);
+  assert.equal(done.result.renderTaskId, renderTasks[0].id);
+  assert.equal(renderTasks[0].requestId, 'media:' + captureArtifactId);
+  const rendered = await waitForTask(ctx.send, renderTasks[0].id);
+  assert.equal(rendered.state, 'succeeded', JSON.stringify(rendered));
+  assert.equal(rendered.result.captureArtifactId, captureArtifactId);
+  assert.equal(ctx.repository.getProject(ctx.id).stage, 'review');
   const manifestFile = await ctx.send('GET', '/api/v1/artifacts/' + captureArtifactId + '/content?projectId=' + ctx.id);
   const manifest = manifestFile.json();
   assert.equal(manifest.complete, true);
   assert.equal(manifest.rawArtifactId, rawArtifactId);
-  assert.equal(manifest.plan.profile.tts.voice, 'zh-CN-YunxiNeural');
+  assert.equal(manifest.plan.profile.tts.voice, 'zh-CN-XiaoxiaoNeural');
   assert.deepEqual(manifest.events.map(({ anchor, atMs }) => [anchor, atMs]), [['start', 10], ['verified', 100], ['end', 800]]);
   assert.equal(manifest.checks[0].actual, '测试值');
   assert.equal(manifest.audio[0].durationMs, 500);
   assert.equal(manifest.events[0].rects[0].target, 'result');
   assert.equal((await ctx.send('GET', '/api/v1/artifacts/' + rawArtifactId + '/content?projectId=' + ctx.id)).statusCode, 200);
   assert.ok(ctx.repository.listEvents(taskId).some(({ type }) => type === 'step.verified'));
+  assert.equal(ctx.repository.listEvents(taskId).find(({ type }) => type === 'task.succeeded').payload.renderTaskId, renderTasks[0].id);
+});
+
+test('自动后期失败仍保留成功录制及可读的原片与清单', async (t) => {
+  const ctx = await setup(t, { render: async () => { throw new Error('合成后期错误'); } });
+  const recording = await waitForTask(ctx.send, await start(ctx));
+  assert.equal(recording.state, 'succeeded');
+  const render = await waitForTask(ctx.send, recording.result.renderTaskId);
+  assert.equal(render.error.code, 'RENDER_FAILED');
+  assert.equal(ctx.repository.getProject(ctx.id).stage, 'media');
+  assert.equal(ctx.repository.getProject(ctx.id).currentVideoId, null);
+  for (const id of [recording.result.rawArtifactId, recording.result.captureArtifactId]) {
+    assert.equal((await ctx.send('GET', '/api/v1/artifacts/' + id + '/content?projectId=' + ctx.id)).statusCode, 200);
+  }
 });
 
 test('桌面互斥跨项目，已占用时仍先合成语音；取消确认后仅可下载部分原片', async (t) => {
-  const ctx = await setup(t, { mode: 'wait' });
+  const events = [];
+  const ctx = await setup(t, { mode: 'wait', acquireHostname: async () => {
+    events.push('acquire');
+    return async () => { events.push('restore'); };
+  } });
+  const endpoint = '/api/v1/recording-address';
+  const setting = await ctx.send('GET', endpoint);
+  assert.equal((await ctx.send('PUT', endpoint, { hostname: 'ops-demo.test' }, { 'if-match': setting.headers.etag })).statusCode, 200);
   const first = await start(ctx);
   await until(() => ctx.repository.listEvents(first).some(({ type }) => type === 'step.started'));
   const other = await ctx.send('POST', '/api/v1/projects', { title: '另一合成项目', brief: '桌面互斥测试' });
@@ -125,6 +269,7 @@ test('桌面互斥跨项目，已占用时仍先合成语音；取消确认后�
   assert.equal((await cancel()).statusCode, 202);
   const done = await waitForTask(ctx.send, first);
   assert.equal(done.state, 'cancelled');
+  assert.deepEqual(events, ['acquire', 'restore']);
   assert.equal((await cancel()).statusCode, 200);
   assert.equal(await readFile(join(ctx.root, 'worker.log'), 'utf8'), 'prepare\nstart\ncancel\n');
   assert.ok(!ctx.repository.listEvents(first).some(({ type }) => type === 'step.finished'));

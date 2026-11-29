@@ -13,11 +13,15 @@ import type {
 import type { TaskService, TaskState } from '../tasks.js';
 import { artifactAvailability, createArtifactService } from '../artifacts.js';
 import { invalidatePlan, PlanError, planObject } from '../plans.js';
-import { requirementsReady } from '../requirements.js';
 import { buildSystemSource } from '../system-source.js';
+import { isMediaTask } from '../media.js';
+import { applyScopeAnalysis, confirmedScope, sourceScope, validatedPreviewTargets } from '../scope.js';
+import type { ScopeItem } from '../store/repository.js';
 
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
 const supportedPurposes = new Set<AiPurpose>(['discuss', 'requirements', 'system', 'plan']);
+const canPublishSystem = (purpose: string | null | undefined) => purpose === 'discuss' || purpose === 'system';
+export const conversationInstruction = '依据项目描述、参考材料和本轮反馈，回答问题或生成可预览的系统。沿用用户在对话中已决定的内容。';
 
 export type HttpServiceError = Error & {
   code: string;
@@ -64,7 +68,10 @@ export function createProjectsService(
         id: `p-${randomUUID()}`, title, brief, stage: 'requirements', connectionId,
         currentSourceId: null, currentVideoId: null, createdAt: now, updatedAt: now,
       };
-      repository.saveProject(project);
+      repository.transaction((tx) => {
+        tx.saveProject(project);
+        if (input.scopeReview === true) tx.saveScope(project.id, { items: [], confirmedToken: null });
+      });
       return projectDto(repository, project, defaultConnection.id);
     },
 
@@ -116,7 +123,9 @@ export function createProjectsService(
       if (!conversation) throw httpError('VALIDATION_FAILED', 404, '找不到此项目的对话。');
       const afterId = query.get('afterId');
       const limit = parseLimit(query.get('limit'), 50, 200);
-      const items = repository.listMessages(conversation.id, afterId, limit);
+      const items = !afterId && query.get('recent') === 'true'
+        ? repository.listRecentMessages(conversation.id, limit)
+        : repository.listMessages(conversation.id, afterId, limit);
       return { conversationId, items, nextAfterId: items.at(-1)?.id ?? null };
     },
 
@@ -139,6 +148,7 @@ export function createProjectsService(
         purpose,
         text,
         connectionId: input.connectionId ?? null,
+        ...(input.scopeToken !== undefined ? { scopeToken: input.scopeToken } : {}),
       };
       const existing = repository.getTaskByRequest(projectId, requestId);
       if (existing) {
@@ -147,13 +157,17 @@ export function createProjectsService(
         }
         return acceptedTask(existing);
       }
-      if (repository.listTasks(projectId).some((task) => activeStates.has(task.state))) {
+      const projectTasks = repository.listTasks(projectId);
+      if (projectTasks.some((task) => activeStates.has(task.state))) {
         throw httpError('RESOURCE_BUSY', 409, '该项目已有任务正在执行。');
       }
       const requirements = repository.listRequirements(projectId);
-      if (purpose === 'system' && !requirementsReady(requirements)) {
-        throw httpError('REQUIREMENTS_UNCONFIRMED', 422, '请先在工作台确认全部制作条款。');
+      const scope = repository.getScope(projectId);
+      const scopeToken = confirmedScope(project, scope);
+      if (scope && purpose === 'system' && (!scopeToken || input.scopeToken !== scopeToken)) {
+        throw httpError('SCOPE_UNCONFIRMED', 409, '请先确认当前需求对应表，再生成演示系统。');
       }
+      const scopeItems = scope?.items.filter((item) => !item.excluded) ?? [];
       const now = new Date().toISOString();
       let conversation: ConversationRecord;
       if (input.conversationId !== undefined) {
@@ -162,6 +176,11 @@ export function createProjectsService(
         if (!found) throw httpError('VALIDATION_FAILED', 404, '找不到此项目的对话。');
         if (found.connectionId !== connectionId) throw httpError('REQUEST_CONFLICT', 409, '更换连接后需新建对话。');
         conversation = { ...found, updatedAt: now };
+        const previous = projectTasks.find((task) => task.conversationId === conversationId && task.kind === 'ai');
+        // 已确认停止的超时讨论从新的原生线程续做，保留工作台对话及其消息。
+        if (previous?.purpose === 'discuss' && previous.state === 'failed' && planObject(previous.error)?.code === 'TIMEOUT') {
+          conversation.nativeSessionRef = null;
+        }
       } else {
         conversation = {
           id: `c-${randomUUID()}`, projectId, connectionId, nativeSessionRef: null,
@@ -178,12 +197,20 @@ export function createProjectsService(
         runtime: null, result: null, error: null, waitingInput: null,
         requestId, request, createdAt: now, startedAt: null, endedAt: null,
       };
-      const messages = [...repository.listMessages(conversation.id), { ...message, taskId: task.id }];
-      const plan = purpose === 'plan' ? repository.getPlan(projectId) : null;
+      const messages = [...repository.listRecentMessages(conversation.id, 49), { ...message, taskId: task.id }];
+      const plan = purpose === 'plan' || (scope && purpose === 'system') ? repository.getPlan(projectId) : null;
       const context = await buildContext(adapters, project, conversation, messages);
-      context.requirements = requirements.filter(({ confirmed }) => confirmed)
+      context.requirements = (purpose === 'plan' ? requirements.filter(({ confirmed }) => confirmed) : requirements)
         .map(({ id, text, outcome, sourceRef }) => ({ id, text, outcome, sourceRef }));
+      if (scope) context.scopeReview = true;
+      if (scope && purpose === 'requirements') context.requirements = scopeItems;
+      if (scope && purpose === 'system') context.requirements = scopeItems;
       if (plan) context.currentPlan = plan.body;
+      if (scope && purpose === 'plan' && project.currentSourceId) {
+        const binding = sourceScope(repository, projectId);
+        if (binding.token) context.requirements = binding.items;
+        if (!Object.keys(planObject(plan?.body) ?? {}).length && binding.proposal) context.currentPlan = binding.proposal;
+      }
       const aiInput: AiInput = {
         taskId: task.id,
         projectId,
@@ -192,12 +219,14 @@ export function createProjectsService(
         messageId: message.id,
         context,
         nativeSessionRef: conversation.nativeSessionRef,
-        limits: { maxSteps: 30, timeoutMs: 260_000, maxOutputBytes: 1_048_576 },
+        limits: { maxSteps: 30, maxOutputBytes: 1_048_576 },
       };
-      if (purpose === 'requirements' && !aiInput.context.attachmentIndex?.length) {
+      if (!scope && purpose === 'requirements' && !aiInput.context.attachmentIndex?.length) {
         throw httpError('VALIDATION_FAILED', 422, '请先上传附件并等待提取成功。');
       }
       task.input = { messageId: message.id, purpose, text,
+        ...(scope ? { scopeReview: true } : {}),
+        ...(scope && purpose === 'system' ? { scopeToken, scopeItems } : {}),
         ...(purpose === 'system' ? { requirements: context.requirements } : {}) };
       const duplicate = repository.transaction((tx) => {
         const previous = tx.getTaskByRequest(projectId, requestId);
@@ -214,10 +243,13 @@ export function createProjectsService(
           throw httpError('RESOURCE_BUSY', 409, '该项目已有任务正在执行。');
         }
         const latestProject = tx.getProject(projectId)!;
-        if (purpose === 'system' && (latestProject.brief !== project.brief
+        if (JSON.stringify(tx.getScope(projectId)) !== JSON.stringify(scope)) {
+          throw httpError('EDIT_CONFLICT', 409, '需求对应表已变更，请重新发起任务。');
+        }
+        if (canPublishSystem(purpose) && (latestProject.brief !== project.brief
           || latestProject.currentSourceId !== project.currentSourceId
           || JSON.stringify(tx.listRequirements(projectId)) !== JSON.stringify(requirements))) {
-          throw httpError('EDIT_CONFLICT', 409, '制作范围或当前源码已变更，请重新发起生成。');
+          throw httpError('EDIT_CONFLICT', 409, '需求或当前源码已变更，请重新发送消息。');
         }
         if (plan && (latestProject.currentSourceId !== project.currentSourceId || tx.getPlan(projectId)?.editToken !== plan.editToken)) {
           throw httpError('PLAN_STALE', 409, '当前方案或源码已改变，请重新读取。');
@@ -294,7 +326,7 @@ export function createProjectsService(
       const latest = repository.getTask(taskId) ?? stored;
       // 模型返回后，系统任务仍可能处在源码构建和发布阶段。
       if (isTerminal(latest.state) || (isTerminal(summary.state)
-        && !(latest.purpose === 'system' && summary.state === 'succeeded'))) {
+        && !(canPublishSystem(latest.purpose) && summary.state === 'succeeded'))) {
         return { statusCode: 200, data: taskDto(repository, latest) };
       }
       if (latest.state === 'cancelling') return { statusCode: 202, data: taskDto(repository, latest) };
@@ -353,7 +385,7 @@ async function buildContext(
 ): Promise<AiInput['context']> {
   if (adapters.buildContext) return adapters.buildContext(project, conversation, messages);
   return {
-    instruction: '你是 AI Demo Studio 的需求讨论助手。依据项目描述和对话回答，不要声称已完成演示系统。',
+    instruction: conversationInstruction,
     brief: `${project.title}\n\n${project.brief}`,
     requirements: [],
     messages: messages.slice(-50).map(({ role, text }) => ({ role: role === 'assistant' ? 'assistant' : 'user', text })),
@@ -382,13 +414,18 @@ async function finishTask(
     if (state === 'succeeded' && result) {
       const assistant: MessageRecord = {
         id: `m-${randomUUID()}`, conversationId: conversation.id, taskId: task.id, role: 'assistant',
-        text: result.delivery?.kind === 'requirements'
-          ? [result.reply, '待人工确认的需求条目', ...result.delivery.items.map((item, index) =>
+        text: result.delivery?.kind === 'requirements' && planObject(task.input)?.scopeReview !== true
+          ? [result.reply, '附件需求摘要', ...result.delivery.items.map((item, index) =>
             [`${index + 1}. ${item.text}`, `预期结果：${item.outcome}`, item.sourceRef
               ? `出处：${item.sourceRef.artifactId} ${item.sourceRef.locator}\n${item.sourceRef.quote}` : '来源：项目描述或对话'].join('\n')
           )].join('\n\n') : result.reply,
         toolCallId: null, state: 'complete', createdAt: now,
       };
+      const taskInput = planObject(task.input);
+      const scoped = taskInput?.scopeReview === true;
+      const systemDelivery = result.delivery?.kind === 'system' ? result.delivery : null;
+      const generatedPlan = planObject(systemDelivery?.planDraft);
+      const planDraft = generatedPlan ? { ...generatedPlan, projectId: task.projectId } : null;
       const complete = (tx: StudioRepository, sourceArtifactId?: string) => {
         const completedAt = new Date().toISOString();
         const current = tx.getTask(task.id)!;
@@ -396,23 +433,41 @@ async function finishTask(
         tx.saveMessage({ ...userMessage, taskId: task.id, state: 'complete' });
         tx.saveMessage(assistant);
         tx.saveTask({ ...current, state: 'succeeded', phase: 'complete', waitingInput: null,
-          result: sourceArtifactId ? { reply: result.reply, sourceArtifactId } : result, endedAt: completedAt });
+          result: sourceArtifactId ? { reply: result.reply, sourceArtifactId, ...(scoped ? { planDraft } : {}) } : result, endedAt: completedAt });
         tx.appendEvent({ taskId: task.id, type: 'task.succeeded',
           payload: { messageId: assistant.id, ...(sourceArtifactId ? { sourceArtifactId } : {}) }, createdAt: completedAt });
       };
-      if (task.purpose !== 'system') {
-        repository.transaction((tx) => complete(tx));
-        return;
+      if (task.purpose !== 'system' && result.delivery?.kind !== 'system') {
+        try {
+          repository.transaction((tx) => {
+            if (scoped && task.purpose === 'requirements' && result.delivery?.kind === 'requirements') {
+              applyScopeAnalysis(tx, task.projectId, result.delivery.items);
+            }
+            complete(tx);
+          });
+          return;
+        } catch (error) {
+          failure = { code: 'OUTPUT_INVALID', message: error instanceof PlanError ? error.message : '无法保存需求分析结果。', retryable: true };
+          state = 'failed';
+        }
       }
-      try {
+      if (state === 'succeeded') try {
         if (repository.getTask(task.id)?.state === 'running') {
-          if (result.delivery?.kind !== 'system') throw new PlanError('OUTPUT_INVALID', '生成任务没有交付可发布的系统。');
+          if (!canPublishSystem(task.purpose) || result.delivery?.kind !== 'system') {
+            throw new PlanError('OUTPUT_INVALID', '本轮缺少可发布的系统交付。');
+          }
+          if (scoped && (task.purpose !== 'system' || typeof taskInput?.scopeToken !== 'string')) {
+            throw new PlanError('SCOPE_UNCONFIRMED', '请从已确认的需求表发起生成。');
+          }
           repository.transaction((tx) => {
             tx.saveTask({ ...tx.getTask(task.id)!, phase: 'build_system' });
             tx.appendEvent({ taskId: task.id, type: 'task.phase',
               payload: { phase: 'build_system', label: '正在构建源码包' }, createdAt: now });
           });
           const file = await buildSource(result.delivery);
+          if (scoped) file.metadata = { ...planObject(file.metadata), scopeToken: taskInput?.scopeToken,
+            previewTargets: validatedPreviewTargets(result.delivery.previewTargets,
+              taskInput?.scopeItems as ScopeItem[], result.delivery.project.controls) };
           if (repository.getTask(task.id)?.state === 'running') {
             const artifact = await artifacts.publishArtifact(task.id, file, (tx, entry) => complete(tx, entry.id));
             if (artifact.state === 'available') {
@@ -475,6 +530,7 @@ function projectDto(repository: StudioRepository, project: ProjectRecord, defaul
     currentConversationId: currentConversation(repository, project, defaultConnectionId),
     activeTasks: tasks.filter((task) => activeStates.has(task.state)).map((task) => task.id),
     latestRecordingTaskId: tasks.find((task) => task.kind === 'record')?.id ?? null,
+    latestRenderTaskId: tasks.find(isMediaTask)?.id ?? null,
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   };

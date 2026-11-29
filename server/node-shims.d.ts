@@ -27,9 +27,12 @@ declare module 'node:util' {
 }
 
 declare module 'node:fs' {
-  export function readFileSync(path: URL, encoding: 'utf8'): string;
+  export function readFileSync(path: URL | string, encoding: 'utf8'): string;
   export function renameSync(from: string, to: string): void;
-  export function lstatSync(path: string, options: { throwIfNoEntry: false }): { size: number; isFile(): boolean } | undefined;
+  export function unlinkSync(path: string): void;
+  export function writeFileSync(path: string, data: string, options: { flag: string }): void;
+  export function lstatSync(path: string, options: { throwIfNoEntry: false }): { size: number; isFile(): boolean; isDirectory(): boolean } | undefined;
+  export function readdirSync(path: string): string[];
   export function existsSync(path: string): boolean;
   export function mkdirSync(path: string, options?: { recursive?: boolean }): string | undefined;
   export function realpathSync(path: string): string;
@@ -52,6 +55,7 @@ declare module 'node:sqlite' {
 }
 
 declare module 'node:fs/promises' {
+  export function copyFile(from: string, to: string): Promise<void>;
   export function mkdir(path: string): Promise<void>;
   export function open(path: string, flags: string): Promise<{
     stat(): Promise<{ size: number }>;
@@ -65,8 +69,13 @@ declare module 'node:fs/promises' {
   export function rename(from: string, to: string): Promise<void>;
   export function realpath(path: string): Promise<string>;
   export function rm(path: string, options?: any): Promise<void>;
-  export function stat(path: string): Promise<{ size: number; isFile(): boolean }>;
+  export function rmdir(path: string): Promise<void>;
+  export function stat(path: string): Promise<{ size: number; isFile(): boolean; isDirectory(): boolean }>;
   export function writeFile(path: string, data: string | Uint8Array, options?: 'utf8' | { flag: string }): Promise<void>;
+}
+
+declare module 'node:dns/promises' {
+  export function lookup(hostname: string): Promise<{ address: string; family: number }>;
 }
 
 declare module 'node:os' {
@@ -91,6 +100,7 @@ declare const process: {
   readonly env: Record<string, string | undefined>;
   readonly execPath: string;
   readonly platform: string;
+  readonly pid: number;
   readonly argv: string[];
   stdout: { write(data: string): boolean };
   stderr: { write(data: string): boolean };

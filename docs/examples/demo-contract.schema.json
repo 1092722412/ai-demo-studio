@@ -111,6 +111,7 @@
         },
         "sourceRef": {
           "type": "string",
+          "description": "已核对的源码包内相对路径，可在路径后加 # 和源码原文片段。",
           "minLength": 1
         },
         "outcome": {
@@ -269,10 +270,10 @@
       "type": "object",
       "properties": {
         "display": {
-          "const": "singlePrimary"
+          "enum": ["edgeMonitor", "singlePrimary"]
         },
         "devtools": {
-          "const": "networkBeforeCapture"
+          "enum": ["optional", "networkBeforeCapture"]
         },
         "capture": {
           "const": "fullDesktopWithTaskbar"
@@ -281,7 +282,7 @@
           "const": "pyautogui"
         },
         "observe": {
-          "const": "cdpReadOnly"
+          "enum": ["previewReadOnly", "cdpReadOnly"]
         },
         "moveMs": {
           "type": "integer",
@@ -785,31 +786,5 @@
       ]
     }
   },
-  "allOf": [
-    {
-      "if": {
-        "properties": {
-          "source": {
-            "properties": {
-              "kind": {
-                "const": "generated"
-              }
-            }
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "features": {
-            "items": {
-              "required": [
-                "requirementId"
-              ]
-            }
-          }
-        }
-      }
-    }
-  ],
   "description": "工作台当前方案的交接格式。schemaVersion 用于区分解析格式。"
 }

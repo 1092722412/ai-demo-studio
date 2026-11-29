@@ -30,9 +30,19 @@ description: 根据技术规范、评分标准和已确认的实施计划，搭�
 
 ## 按录屏时的可用空间验收
 
-打开约定浏览器，在实际录屏缩放下分别检查正常窗口和 F12 Network 停靠后的窗口；拖动停靠分隔线，确认布局随可用宽度和高度重新排列。对每个需录制的页面检查首屏及操作后的结果状态：导航、必要条件、主按钮、关键结果和反馈在一屏内可见，操作全程无需横向或纵向滚动整页。长表可分页，图表随容器缩放；不得通过裁切溢出内容或把文字缩到难以阅读来通过验收。
+打开约定浏览器，在实际录屏缩放下分别检查正常窗口和 F12 Network 停靠后的窗口；拖动停靠分隔线，确认布局随可用宽度和高度重新排列。对每个需录制的页面检查首屏及操作后的结果状态：导航、必要条件、主按钮、关键结果和反馈在一屏内可见，操作全程无需横向或纵向滚动整页。业务表格按下节约定分页，图表随容器缩放；不得通过裁切溢出内容或把文字缩到难以阅读来通过验收。
 
-对约定不显示悬停路由的站内入口，逐个悬停检查浏览器左下角，再点击检查跳转。页内操作使用支持键盘触发的按钮；需要地址、复制或新标签功能的真正链接保留链接语义。
+## 工作台新生成版本的必用组件
+
+工作台在业务脚本之前加载固定的 `demo-ui.js` 和 `demo-ui.css`。在预览、录制和独立启动时都使用这两份文件。交付时通过下列约定接入，组件负责导航和分页行为，业务代码负责数据、行内容和主题。
+
+- **站内导航。** 侧栏菜单使用 `<nav>` 或 `role="navigation"`。视图切换入口编写为 `<button type="button" id="open-rules" data-studio-view="rules">规则管理</button>`，面板编写为 `<section id="rules" data-studio-panel>…</section>`。将同级面板及入口放在初始 HTML，使用稳定且唯一的 ID；面板按初始显示顺序排列。组件负责切换、选中态、地址片段和直接打开嵌套页面标识。禁止为站内视图切换使用带 href 的链接，或另写切换逻辑。展开菜单的按钮使用 `aria-expanded`。需要下载或真实外部地址的链接保留链接语义。录屏前在目标浏览器悬停检查左下角。
+- **业务数据表分页。** 管理列表与查询结果表（包括差异明细）都使用原生 `<table id="rule-list">` 和单个 `<tbody>`。初始化 `const pager = DemoUI.pagination(document.getElementById('rule-list'))`，默认每页 10 条，可用第二个参数 `{ pageSize: 10 }` 指定 5 到 50。把当前筛选结果渲染成互不重复的 `tr` 节点，用 `pager.setRows(rows)` 提交；查询、排序和数据修改后同样调用。表体由组件更新。没有记录或只有一页也显示分页栏。分页须在表格出现前完成挂载。固定字段的详情表用 `data-studio-static-table="detail"` 声明，并以 `<th scope="row">` 作为每行的字段名。
+- **样式。** `.studio-view-button`、`.studio-view-button[aria-current="page"]` 和 `.studio-pagination` 可在业务样式中调整。可设置 `--studio-control-accent`、`--studio-control-color`、`--studio-control-background`、`--studio-control-border`、`--studio-control-font-size`、`--studio-control-radius`、`--studio-control-gap`、`--studio-pagination-align` 及 `--studio-pagination-padding`。保持分页状态和控件可见，保留导航键盘焦点。
+
+查询前需要隐藏结果时，把表格和分页栏放在同一容器内隐藏。各视图的业务表格应在首屏初始化时挂载，即使实际记录要等用户查询才载入。
+
+工作台以临时数据和独立浏览器执行发布前检查。收到失败明细时，在当前生成任务中修正完整候选版本，并保持原有业务范围、适用的方案和稳定标识。
 
 ## 核验接口交互
 

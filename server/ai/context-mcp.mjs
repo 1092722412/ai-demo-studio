@@ -21,7 +21,7 @@ async function getContext() {
 server.setRequestHandler(ListToolsRequestSchema, () => ({
   tools: [{
     name: 'get_demo_brief',
-    description: '读取当前项目和活动 AI 任务的需求、确认条款与对话上下文。只读。',
+    description: '读取当前项目的需求、本轮消息、最近对话和可用材料。只读。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, {
@@ -54,7 +54,7 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   try {
     const context = await getContext();
     if (params.name === 'get_demo_brief') {
-      const planSchema = context.purpose === 'plan'
+      const planSchema = context.purpose === 'plan' || (context.scopeReview && context.purpose === 'system')
         ? JSON.parse(await readFile(new URL('../../docs/examples/demo-contract.schema.json', import.meta.url), 'utf8')) : undefined;
       return { content: [{ type: 'text', text: JSON.stringify({
         taskId: context.taskId,

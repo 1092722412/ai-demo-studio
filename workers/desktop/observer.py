@@ -1,8 +1,10 @@
 """观察 Edge 页面，校准窗口，并通过 PyAutoGUI 执行声明式输入。"""
 from collections import deque
+import json
 from math import isfinite
-import re
-from urllib.parse import urljoin, urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from capture import monotonic_ms
 from native import DesktopUnavailable
@@ -12,11 +14,13 @@ def map_rect(rect, viewport, css_viewport, screen):
     left, top, width, height = viewport
     css_width, css_height = css_viewport
     x, y, w, h = (rect[key] for key in ("x", "y", "width", "height"))
+    screen_left, screen_top, screen_width, screen_height = screen
     if (not all(isfinite(value) for value in (left, top, width, height, css_width, css_height, x, y, w, h))
             or min(width, height, css_width, css_height, w, h) <= 0
-            or min(left, top, x, y) < 0 or x + w > css_width or y + h > css_height
-            or left + width > screen[0] or top + height > screen[1]):
-        raise ValueError("目标或浏览器视口超出主屏")
+            or min(x, y) < 0 or x + w > css_width or y + h > css_height
+            or left < screen_left or top < screen_top
+            or left + width > screen_left + screen_width or top + height > screen_top + screen_height):
+        raise ValueError("目标或浏览器视口超出录制屏幕")
     sx, sy = width / css_width, height / css_height
     if abs(sx / sy - 1) > 0.02:
         raise ValueError("浏览器视口无法校准到物理坐标")
@@ -31,10 +35,6 @@ class StepError(RuntimeError):
     def __init__(self, checks=None):
         super().__init__("步骤定位、输入或检查失败")
         self.checks = checks
-
-
-def _css_literal(value):
-    return '"' + "".join(f"\\{ord(char):x} " for char in value) + '"'
 
 
 def _rectangle(control):
@@ -57,117 +57,172 @@ def _controls(root):
             pending.extend((child, depth + 1) for child in control.GetChildren())
 
 
-_ELEMENT_STATE = """(el) => {
-  const r = el.getBoundingClientRect();
-  const root = el.getRootNode();
-  const hit = root.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-  return {
-    hit: hit === el || (hit && el.contains(hit)),
-    focused: el.ownerDocument.hasFocus() && root.activeElement === el,
-    editable: (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && !el.readOnly && !el.disabled,
-    disabled: el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true',
-    checked: typeof el.checked === 'boolean' ? el.checked :
-      el.getAttribute('aria-checked') === 'true' ? true :
-      el.getAttribute('aria-checked') === 'false' ? false : null,
-    value: typeof el.value === 'string' ? el.value : null,
-    text: el.innerText ?? el.textContent ?? '',
-  };
-}"""
+class RecordingTab:
+    def __init__(self, native, automation, uia, control):
+        self.native = native
+        self.input = automation
+        self.uia = uia
+        self.control = control
+        self.hwnd = None
+        self.item = None
+        self.identity = None
+        self.confirmed = False
+
+    def _tabs(self):
+        root = self.uia.ControlFromHandle(self.hwnd)
+        return [item for item in _controls(root) if item.ControlTypeName == "TabItemControl"]
+
+    @staticmethod
+    def _selected(item):
+        pattern = item.GetSelectionItemPattern()
+        return pattern is not None and pattern.IsSelected
+
+    def open(self, url):
+        self.control.guard()
+        self.hwnd = self.native.foreground_edge()
+        if not self.hwnd:
+            raise DesktopUnavailable("请打开常用 Edge 并将目标窗口留在前台", "EDGE_FOCUS_UNAVAILABLE")
+        existing = self._tabs()
+        if len([item for item in existing if self._selected(item)]) != 1:
+            raise DesktopUnavailable("无法确认 Edge 当前标签", "RECORDING_TAB_INACTIVE")
+        previous = {tuple(item.GetRuntimeId()) for item in existing}
+        self.control.guard()
+        self.require_window()
+        self.native.open_edge_tab(self.hwnd, url)
+        deadline = monotonic_ms() + 3000
+        while monotonic_ms() < deadline:
+            self.control.guard()
+            self.require_window()
+            candidates = [item for item in self._tabs() if self._selected(item) and tuple(item.GetRuntimeId()) not in previous]
+            if len(candidates) == 1:
+                self.item = candidates[0]
+                self.identity = tuple(self.item.GetRuntimeId())
+                break
+            self.control.pause(65)
+        self.require_selected()
+
+    def confirm(self):
+        self.require_selected()
+        self.confirmed = True
+
+    def require_window(self):
+        if self.native.get_foreground() != self.hwnd:
+            raise DesktopUnavailable("录制窗口失焦", "EDGE_FOCUS_UNAVAILABLE")
+
+    def require_selected(self):
+        self.require_window()
+        try:
+            if self.item and tuple(self.item.GetRuntimeId()) == self.identity and self._selected(self.item):
+                return
+        except Exception as error:
+            raise DesktopUnavailable("无法确认录制标签", "RECORDING_TAB_INACTIVE") from error
+        raise DesktopUnavailable("录制标签已切换或关闭", "RECORDING_TAB_INACTIVE")
+
+    def close(self):
+        if not self.confirmed:
+            return
+        try:
+            self.require_selected()
+            self.input.hotkey("ctrl", "w")
+        except DesktopUnavailable:
+            # 用户切走后保留该标签，避免对用户当前所在标签发送关闭快捷键。
+            pass
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+class RecordingPage:
+    def __init__(self, target):
+        port = target["workerPort"]
+        self.endpoint = f"http://127.0.0.1:{port}/__studio_record/worker"
+        self.opener = build_opener(ProxyHandler({}), _NoRedirect())
+        self.keys = target["observer"]
+        self.marker = "录制 · "
+        self.url = target["url"] + "#__studio_record=" + self.keys["browser"]
+
+    def address(self, fragment):
+        return self.url + "&entry=" + quote(fragment, safe="")
+
+    def read(self, locator=None):
+        body = {"op": "status"} if locator is None else {"op": "read", "locator": locator}
+        request = Request(self.endpoint, json.dumps(body).encode(),
+                          {"Content-Type": "application/json", "X-Studio-Observer": self.keys["worker"]})
+        try:
+            with self.opener.open(request, timeout=0.8) as response:
+                result = json.loads(response.read(128 * 1024))
+        except HTTPError as error:
+            if error.code in (403, 404):
+                raise DesktopUnavailable("录制观察会话已关闭", "PAGE_UNAVAILABLE") from error
+            raise StepError() from error
+        except (OSError, URLError, ValueError) as error:
+            raise StepError() from error
+        if not isinstance(result, dict):
+            raise StepError()
+        if not isinstance(result.get("title"), str) or not result["title"].startswith(self.marker):
+            raise DesktopUnavailable("录制标签没有打开当前演示项目", "PAGE_UNAVAILABLE")
+        return result
 
 
 class EdgeObserver:
-    def __init__(self, page, native, automation, uia, control, target, plan):
+    def __init__(self, tab, page, native, automation, uia, control, plan):
+        self.tab = tab
         self.page = page
         self.native = native
         self.input = automation
         self.uia = uia
         self.control = control
-        self.target = target
         self.profile = plan["profile"]
         self.elements = {element["id"]: element for element in plan["elements"]}
         self.layers = plan["layers"]
-        self.hwnd = None
-        self.screen = native.screen()
+        self.hwnd = tab.hwnd
+        self.screen = None
         self.capture = None
 
-    def prepare(self, fragment):
-        self.control.guard()
-        self.page.goto(self.target["url"] + fragment, wait_until="load", timeout=8000)
-        self.control.guard()
-        self.page.bring_to_front()
-        deadline = monotonic_ms() + 3000
-        while not self.hwnd and monotonic_ms() < deadline:
-            self.hwnd = self.native.foreground_edge()
-            if not self.hwnd:
-                self.control.pause(50)
-        if not self.hwnd:
-            raise DesktopUnavailable("Edge 录制窗口无法取得焦点")
-        network = self._network(1500)
-        if network is None:
-            self.guard()
-            self.input.press("f12")
-            network = self._network(5000)
-        if network is None:
-            raise DesktopUnavailable("未找到唯一可用的 Network 标签")
-        if not network.GetSelectionItemPattern().IsSelected:
-            left, top, width, height = _rectangle(network)
-            x, y = round(left + width / 2), round(top + height / 2)
-            self.guard()
-            if not self.native.unobstructed(self.hwnd, x, y):
-                raise DesktopUnavailable("Network 标签被遮挡")
-            self.input.click(x, y)
-        deadline = monotonic_ms() + 3000
-        while monotonic_ms() < deadline:
-            self.guard()
-            network = self._network(500)
-            if network and network.GetSelectionItemPattern().IsSelected:
-                self.page.bring_to_front()
-                try:
-                    self._frame()
-                except StepError as error:
-                    raise DesktopUnavailable("业务 iframe 未通过录前检查") from error
-                self._viewport()
-                return
-            self.control.pause(50)
-        raise DesktopUnavailable("无法确认 DevTools 的 Network 已选中")
-
-    def _network(self, timeout):
-        deadline = monotonic_ms() + timeout
-        while monotonic_ms() < deadline:
-            self.guard()
-            root = self.uia.ControlFromHandle(self.hwnd)
-            candidates = [item for item in _controls(root) if item.ControlTypeName == "TabItemControl"
-                          and item.Name == "Network" and not item.IsOffscreen]
-            if len(candidates) == 1:
-                return candidates[0]
-            self.control.pause(100)
-        return None
+    def prepare(self):
+        self.screen = self.native.screen(self.hwnd)
+        deadline = monotonic_ms() + 5000
+        while True:
+            try:
+                page = self._read()
+                self.tab.confirm()
+                self._viewport(page)
+                break
+            except StepError:
+                failure = DesktopUnavailable("业务界面未通过录前检查", "FRAME_UNAVAILABLE")
+            except DesktopUnavailable as error:
+                if error.code != "VIEWPORT_UNAVAILABLE":
+                    raise
+                failure = error
+            if monotonic_ms() >= deadline:
+                raise failure
+            self.control.pause(100, self.guard)
 
     def guard(self):
         self.control.guard()
-        if self.native.get_foreground() != self.hwnd or self.native.screen() != self.screen:
-            raise DesktopUnavailable("录制窗口失焦或显示范围发生变化")
+        self.tab.require_selected()
+        if self.native.screen(self.hwnd) != self.screen:
+            raise DesktopUnavailable("录制窗口换屏或显示布局发生变化", "DISPLAY_CHANGED")
+        self.native.require_taskbar(self.screen)
         if self.capture is not None:
             self.capture.guard()
 
-    def _frame(self):
+    def _read(self, target=None, require_focus=True):
         self.guard()
-        if urlsplit(self.page.url)._replace(fragment="") != urlsplit(self.target["url"]):
-            raise DesktopUnavailable("目标页面已离开项目入口")
-        frame_path = self.target["framePath"]
-        if frame_path is None:
-            return self.page.main_frame
-        expected = urlsplit(urljoin(self.target["url"], frame_path))
-        frames = [frame for frame in self.page.frames if frame.parent_frame == self.page.main_frame
-                  and urlsplit(frame.url)._replace(fragment="") == expected]
-        if len(frames) != 1:
-            raise StepError()
-        return frames[0]
+        page = self.page.read(self.elements[target] if target is not None else None)
+        self.guard()
+        if require_focus and page.get("focused") is not True:
+            raise DesktopUnavailable("录制网页没有键盘焦点", "RECORDING_TAB_INACTIVE")
+        return page
 
-    def _viewport(self):
+    def _viewport(self, page):
         self.guard()
-        size = tuple(self.page.evaluate("() => [innerWidth, innerHeight]"))
-        title = self.page.title()
+        size = page.get("viewport")
+        title = page.get("title")
+        if not isinstance(size, list) or len(size) != 2 or any(type(value) is not int or value <= 0 for value in size):
+            raise DesktopUnavailable("无法读取 Edge 页面视口", "VIEWPORT_UNAVAILABLE")
         root = self.uia.ControlFromHandle(self.hwnd)
         candidates = []
         for item in _controls(root):
@@ -175,52 +230,26 @@ class EdgeObserver:
                 continue
             viewport = _rectangle(item)
             try:
-                map_rect({"x": 0, "y": 0, "width": size[0], "height": size[1]}, viewport, size, self.screen)
+                map_rect({"x": 0, "y": 0, "width": size[0], "height": size[1]}, viewport, size, self.screen.bounds)
             except ValueError:
                 continue
             candidates.append(viewport)
         if len(candidates) != 1:
-            raise DesktopUnavailable("无法用 Edge 文档视口校准物理坐标")
+            raise DesktopUnavailable("无法用 Edge 文档视口校准物理坐标", "VIEWPORT_UNAVAILABLE")
         return candidates[0], size
 
-    def _locator(self, frame, target):
-        element = self.elements[target]
-        kind, value = element["by"], element["value"]
-        if kind == "id":
-            return frame.locator("[id=" + _css_literal(value) + "]")
-        if kind == "testId":
-            return frame.get_by_test_id(value)
-        if kind == "label":
-            return frame.get_by_label(value, exact=True)
-        if kind == "text":
-            return frame.get_by_text(value, exact=True)
-        if kind == "roleText":
-            exact = r"^\s*" + r"\s+".join(re.escape(word) for word in value.split()) + r"\s*$"
-            return frame.get_by_role(element["role"]).filter(has_text=re.compile(exact))
-        return frame.get_by_role(element["role"], name=value, exact=True)
-
     def _position(self, target):
-        frame = self._frame()
-        locator = self._locator(frame, target)
-        if locator.count() != 1 or not locator.is_visible():
+        result = self._read(target)
+        if result.get("count") != 1 or not result.get("visible"):
             raise StepError()
-        state = locator.evaluate(_ELEMENT_STATE, timeout=800)
-        box = locator.bounding_box(timeout=800)
-        if not box or not state["hit"]:
+        state = result.get("state")
+        box = result.get("box")
+        if not isinstance(box, dict) or not isinstance(state, dict) or state.get("hit") is not True:
             raise StepError()
-        if frame != self.page.main_frame:
-            host = frame.frame_element()
-            try:
-                hit = host.evaluate("(el, p) => document.elementFromPoint(p[0], p[1]) === el",
-                                    [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2])
-            finally:
-                host.dispose()
-            if not hit:
-                raise StepError()
-        viewport, size = self._viewport()
+        viewport, size = self._viewport(result)
         try:
-            rect = map_rect(box, viewport, size, self.screen)
-        except ValueError as error:
+            rect = map_rect(box, viewport, size, self.screen.bounds)
+        except (ValueError, TypeError, KeyError) as error:
             raise StepError() from error
         if not self.native.unobstructed(self.hwnd, *_center(rect)):
             raise StepError()
@@ -241,7 +270,14 @@ class EdgeObserver:
     def rects(self, step_id, anchor):
         targets = dict.fromkeys(layer["target"] for layer in self.layers if layer["type"] == "box"
                                 and layer["stepId"] == step_id and layer["anchor"] == anchor)
-        return [{"target": target, "rectPx": self._position(target)[0]} for target in targets]
+        if not targets:
+            return []
+        left, top, _, _ = self.screen.bounds
+        result = []
+        for target in targets:
+            box, _ = self._position(target)
+            result.append({"target": target, "rectPx": {**box, "x": box["x"] - left, "y": box["y"] - top}})
+        return result
 
     def preflight(self, target):
         self._position(target)
@@ -249,19 +285,23 @@ class EdgeObserver:
     def action(self, action, timeout_ms=8000):
         op, target = action["op"], action["target"]
         if op == "observe":
-            self._locator(self._frame(), target).count()
+            self._read(target)
             return
         rect, state = self._position(target)
         if op == "refresh":
             started = monotonic_ms()
-            before = self.page.evaluate("() => performance.timeOrigin")
+            before = self._read()["document"]
             self.guard()
             self.input.press("f5")
-            self.page.wait_for_function("(before) => performance.timeOrigin !== before",
-                                        arg=before, timeout=max(1, timeout_ms - (monotonic_ms() - started))).dispose()
-            self.page.wait_for_load_state("load", timeout=max(1, timeout_ms - (monotonic_ms() - started)))
-            self._frame()
-            return
+            while monotonic_ms() - started < timeout_ms:
+                try:
+                    page = self._read(require_focus=False)
+                    if page["document"] != before and page.get("focused") is True:
+                        return
+                except StepError:
+                    pass
+                self.control.pause(50, self.guard)
+            raise StepError()
         if op == "press":
             if not state["focused"]:
                 raise StepError()
@@ -288,29 +328,40 @@ class EdgeObserver:
         self.input.hotkey("ctrl", "a")
         for char in action["text"]:
             self._assert_edit_focus(target)
-            self.input.write(char)
+            self.native.write_ascii(char)
+        expected = action["text"]
+        deadline = monotonic_ms() + 300
+        while True:
+            actual = self._assert_edit_focus(target)
+            if actual == expected:
+                break
+            if monotonic_ms() >= deadline:
+                raise StepError([{"target": target, "op": "value", "expected": expected, "actual": actual, "passed": False}])
+            self.control.pause(20, self.guard)
 
     def _assert_edit_focus(self, target):
-        locator = self._locator(self._frame(), target)
-        if locator.count() != 1:
+        result = self._read(target)
+        if result.get("count") != 1 or not isinstance(result.get("state"), dict):
             raise StepError()
-        state = locator.evaluate(_ELEMENT_STATE, timeout=800)
+        state = result["state"]
         if not state["focused"] or not state["editable"] or state["disabled"] or not state["hit"]:
             raise StepError()
         self.guard()
+        return state["value"]
 
     def check(self, check):
         op, expected = check["op"], check["expected"]
-        locator = self._locator(self._frame(), check["target"])
-        count = locator.count()
+        result = self._read(check["target"])
+        count = result.get("count")
+        if type(count) is not int or count < 0:
+            raise StepError()
         actual = None
         if op == "count":
             actual = count
         elif op == "visible" and count <= 1:
-            actual = bool(count and locator.is_visible())
+            actual = bool(count and result.get("visible"))
         elif count == 1:
-            state = locator.evaluate(_ELEMENT_STATE, timeout=800)
-            actual = state[{"checked": "checked", "value": "value", "contains": "text"}[op]]
+            actual = result.get("state", {}).get({"checked": "checked", "value": "value", "contains": "text"}[op])
         passed = (isinstance(actual, str) and expected in actual if op == "contains"
                   else type(actual) is type(expected) and actual == expected)
         return {**check, "actual": actual, "passed": passed}

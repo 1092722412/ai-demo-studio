@@ -3,7 +3,7 @@ import { rename, rm, stat, writeFile } from 'node:fs/promises';
 import { attachmentType, AttachmentError, createAttachmentExtractor, maxAttachmentBytes } from '../attachments.js';
 import type { ArtifactRecord, StudioRepository, TaskRecord } from '../store/repository.js';
 import { createSettingsService, resolveSpeech } from '../settings.js';
-import { renderSpeech, type SpeechRenderer } from '../speech.js';
+import { renderSpeech, SpeechRenderError, type SpeechRenderer } from '../speech.js';
 
 export function createArtifactJobs(repository: StudioRepository, renderer: SpeechRenderer = renderSpeech) {
   const extract = createAttachmentExtractor(repository);
@@ -74,11 +74,12 @@ export function createArtifactJobs(repository: StudioRepository, renderer: Speec
             }
           }
           finish(task, 'cancelled', { code: 'TASK_CANCELLED', message: '试听任务已停止。', retryable: false });
-        } catch {
+        } catch (error) {
           if (repository.getTask(taskId)?.state === 'cancelling') {
             finish(task, 'cancelled', { code: 'TASK_CANCELLED', message: '试听任务已停止。', retryable: false });
           } else {
-            finish(task, 'failed', { code: 'RENDER_FAILED', message: '语音合成失败，请检查 edge-tts、网络及所选音色。', retryable: true });
+            finish(task, 'failed', { code: 'RENDER_FAILED',
+              message: error instanceof SpeechRenderError ? error.message : '未能生成试听音频。', retryable: true });
           }
         } finally {
           await Promise.allSettled([rm(textPath, { force: true }), rm(temporary, { force: true }),

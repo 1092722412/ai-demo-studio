@@ -2,6 +2,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const mode = process.env.FAKE_CODEX_MODE || 'success';
+if (mode === 'standalone' && process.env.CODEX_APP_TOOLS_PIPE_PATH) process.exit(18);
 const traceFile = process.env.FAKE_CODEX_TRACE;
 const trace = (entry) => {
   if (traceFile) appendFileSync(traceFile, JSON.stringify(entry) + '\n', 'utf8');
@@ -11,6 +12,7 @@ const respond = (request, result) => send({ jsonrpc: '2.0', id: request.id, resu
 const notify = (method, params) => send({ jsonrpc: '2.0', method, params });
 
 let threadId = '';
+let threadCounter = 0;
 let turnId = '';
 let turnCounter = 0;
 const activeTurns = new Map();
@@ -20,9 +22,12 @@ async function finishTurn(status = 'completed', output) {
   const context = process.argv[2] ? JSON.parse(readFileSync(process.argv[2], 'utf8')) : null;
   if (status === 'completed') {
     if (context) trace({ event: 'context', purpose: context.purpose,
-      requirements: context.requirements, fileIndex: context.fileIndex });
+      requirements: context.requirements, fileIndex: context.fileIndex, messages: context.messages });
     await sendReceipts(context);
     const outputs = JSON.parse(process.env.FAKE_CODEX_OUTPUTS || '{}');
+    if (process.env.FAKE_CODEX_SCOPED_DELIVERY && context?.scopeReview && context.purpose === 'system') {
+      Object.assign(outputs.system, JSON.parse(readFileSync(process.env.FAKE_CODEX_SCOPED_DELIVERY, 'utf8')));
+    }
     output ??= outputs[context?.purpose] ? JSON.stringify(outputs[context.purpose])
       : process.env.FAKE_CODEX_OUTPUT || '{"reply":"已完成讨论。","project":null}';
     const chunks = output.match(/[\s\S]{1,11}/g) || [];
@@ -97,12 +102,20 @@ lines.on('line', (line) => {
   }
   if (message.method === 'initialized') return;
   if (message.method === 'thread/start') {
-    threadId = 'thread-new';
+    threadCounter += 1;
+    threadId = threadCounter === 1 ? 'thread-new' : `thread-new-${threadCounter}`;
     respond(message, { thread: { id: threadId } });
     notify('thread/started', { thread: { id: threadId } });
     return;
   }
   if (message.method === 'thread/resume') {
+    if (mode === 'writer-conflict' || mode === 'resume-error') {
+      const detail = mode === 'writer-conflict'
+        ? `thread ${message.params.threadId} already has an active writer`
+        : 'synthetic resume failure';
+      send({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: detail } });
+      return;
+    }
     threadId = message.params.threadId;
     respond(message, { thread: { id: threadId } });
     notify('thread/started', { thread: { id: threadId } });

@@ -9,6 +9,7 @@ export type Project = {
   currentConversationId: string | null;
   activeTasks: string[];
   latestRecordingTaskId: string | null;
+  latestRenderTaskId: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -51,19 +52,30 @@ export type TaskEvent = {
 export type SettingsValue = string | number | null;
 export type SettingsValues = Record<string, SettingsValue | Record<string, SettingsValue>>;
 export type Settings = { values: SettingsValues; effective: SettingsValues; sources: Record<string, string>; editToken: string };
+export type PresentationPresets = {
+  activeId: number | null;
+  presets: Array<{ id: number; profile: SettingsValues }>;
+  editToken: string;
+};
 export type ConnectionProbe = { available: boolean; capabilities: { purposes: string[] }; detail: string };
 export type Connection = { id: string; name: string; kind: string; model: string | null; enabled: boolean; lastProbe: (ConnectionProbe & { at: string }) | null };
 export type Attachment = { id: string; taskId: string | null; metadata?: { name?: string }; extractionState?: Task['state']; extractionError?: { message: string } };
-export type Requirement = {
+export type PlanDraft = Record<string, unknown>;
+export type ScopeRow = {
   id?: string;
   text: string;
+  system: string;
+  demonstration: string;
   outcome: string;
+  question: string;
+  excluded: boolean;
+  origin: 'analysis' | 'user';
   sourceRef: { artifactId: string; locator: string; quote: string } | null;
-  confirmed: boolean;
 };
-export type RequirementScope = { items: Array<Requirement & { id: string; sortOrder: number }>; editToken: string };
-export type PlanDraft = Record<string, unknown>;
+export type ProjectScope = { items: ScopeRow[]; editToken: string; enabled: boolean; confirmed: boolean;
+  publishedToken: string | null; previewTargets: Record<string, string> };
 export type Plan = {
+  proposal?: PlanDraft | null;
   projectId: string; draft: PlanDraft; state: 'draft' | 'ready' | 'needs_update';
   issues: Array<{ path: string; code: string; message: string }>; editToken: string;
   sourceArtifactId: string | null; updatedAt: string;
@@ -74,6 +86,15 @@ export type ScriptArtifact = {
 };
 export type CaptureArtifact = Pick<ScriptArtifact, 'id' | 'state' | 'createdAt'> & {
   metadata?: { captureArtifactId?: string };
+};
+export type MediaArtifact = CaptureArtifact & {
+  kind: string; taskId: string | null; current?: boolean;
+  metadata?: { subtype?: string; captureArtifactId?: string; rawArtifactId?: string; durationMs?: number };
+};
+export type Review = { id: string; decision: 'comment' | 'accepted' | 'changes_requested'; timeMs: number | null; comment: string };
+export type RenderStyle = {
+  subtitle?: Record<string, string | number>;
+  layerStyles?: Record<string, { color: string } | { position: string }>;
 };
 
 export class ApiError extends Error {
@@ -107,9 +128,16 @@ export const api = {
   listConnections: () => request<Connection[]>('/api/v1/connections'),
   probeConnection: (id: string) => request<ConnectionProbe>(`/api/v1/connections/${encodeURIComponent(id)}/probe`, json({})),
   readSettings: (id?: string) => request<Settings>(settingsPath(id)),
-  saveSettings: (id: string | undefined, values: SettingsValues, token: string) => request<Settings>(settingsPath(id), {
-    method: 'PUT', headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` }, body: JSON.stringify({ values }),
-  }),
+  readRecordingAddress: () => request<{ hostname: string | null; editToken: string }>('/api/v1/recording-address'),
+  saveRecordingAddress: (hostname: string, editToken: string) =>
+    request<{ hostname: string | null; editToken: string }>('/api/v1/recording-address', {
+      ...json({ hostname }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${editToken}"` },
+    }),
+  readPresentationPresets: () => request<PresentationPresets>('/api/v1/presentation-presets'),
+  savePresentationPreset: (id: number, values: SettingsValues | undefined, activate: boolean, token: string) =>
+    request<PresentationPresets>('/api/v1/presentation-presets', {
+      ...json({ id, values, activate }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
+    }),
   listAttachments: (id: string) => request<Attachment[]>(`/api/v1/projects/${encodeURIComponent(id)}/artifacts?kind=attachment`),
   uploadAttachment: (id: string, file: File) => {
     const body = new FormData();
@@ -125,6 +153,11 @@ export const api = {
   },
   listProjects: () => request<Project[]>('/api/v1/projects'),
   getProject: (id: string) => request<Project>(`/api/v1/projects/${encodeURIComponent(id)}`),
+  getScope: (id: string) => request<ProjectScope>(`/api/v1/projects/${encodeURIComponent(id)}/scope`),
+  saveScope: (id: string, items: ScopeRow[], confirm: boolean, token: string) =>
+    request<ProjectScope>(`/api/v1/projects/${encodeURIComponent(id)}/scope`, {
+      ...json({ items, confirm }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
+    }),
   getPlan: (id: string) => request<Plan>(`/api/v1/projects/${encodeURIComponent(id)}/plan`),
   savePlan: (id: string, draft: PlanDraft, editToken: string) =>
     request<Plan>(`/api/v1/projects/${encodeURIComponent(id)}/plan`, {
@@ -133,30 +166,38 @@ export const api = {
     }),
   previewSpeech: (id: string, text: string) =>
     request<{ taskId: string }>(`/api/v1/projects/${encodeURIComponent(id)}/speech-preview`, json({ text })),
-  generateScripts: (id: string, requestId: string) =>
-    request<{ taskId: string }>(`/api/v1/projects/${encodeURIComponent(id)}/scripts`, json({ requestId })),
+  generateScripts: (id: string, requestId: string, submission?: { draft: PlanDraft; editToken: string }) =>
+    request<{ taskId: string }>(`/api/v1/projects/${encodeURIComponent(id)}/scripts`, json({ requestId, ...submission })),
   listScripts: (id: string) => request<ScriptArtifact[]>(`/api/v1/projects/${encodeURIComponent(id)}/artifacts?kind=script`),
   startRecording: (id: string, body: { requestId: string; planToken: string; scriptArtifactId: string }) =>
     request<{ taskId: string }>(`/api/v1/projects/${encodeURIComponent(id)}/recordings`, json(body)),
   listCaptures: (id: string) => request<CaptureArtifact[]>(`/api/v1/projects/${encodeURIComponent(id)}/artifacts?kind=capture`),
+  listArtifacts: (id: string) => request<MediaArtifact[]>(`/api/v1/projects/${encodeURIComponent(id)}/artifacts`),
+  openDeliveryFolder: (id: string, artifactId?: string) => {
+    const item = artifactId ? `artifacts/${encodeURIComponent(artifactId)}` : 'plan';
+    return request<void>(`/api/v1/projects/${encodeURIComponent(id)}/${item}/open-folder`, json({}));
+  },
+  startRender: (id: string, body: { requestId: string } &
+    ({ captureArtifactId: string; settingsOverride?: RenderStyle } | { videoArtifactId: string })) =>
+    request<{ taskId: string }>(`/api/v1/projects/${encodeURIComponent(id)}/renders`, json(body)),
+  openMediaStudio: (id: string, videoArtifactId: string) =>
+    request<{ url: string }>(`/api/v1/projects/${encodeURIComponent(id)}/media-studio`, json({ videoArtifactId })),
+  listReviews: (id: string, videoArtifactId: string) =>
+    request<Review[]>(`/api/v1/projects/${encodeURIComponent(id)}/reviews?videoArtifactId=${encodeURIComponent(videoArtifactId)}`),
+  saveReview: (id: string, body: Omit<Review, 'id'> & { videoArtifactId: string }) =>
+    request<Review>(`/api/v1/projects/${encodeURIComponent(id)}/reviews`, json(body)),
   openPreview: (id: string) => request<{ previewUrl: string }>(
     `/api/v1/projects/${encodeURIComponent(id)}/preview`, { method: 'POST' },
   ),
-  createProject: (body: { title: string; brief: string }) => request<Project>('/api/v1/projects', json(body)),
+  createProject: (body: { title: string; brief: string; scopeReview?: boolean }) => request<Project>('/api/v1/projects', json(body)),
   patchProject: (id: string, body: { title?: string; brief?: string; connectionId?: string | null }) =>
     request<Project>(`/api/v1/projects/${encodeURIComponent(id)}`, json(body, 'PATCH')),
-  getRequirements: (id: string) =>
-    request<RequirementScope & { proposal: Requirement[] }>(`/api/v1/projects/${encodeURIComponent(id)}/requirements`),
-  saveRequirements: (id: string, items: Requirement[], editToken: string) =>
-    request<RequirementScope>(`/api/v1/projects/${encodeURIComponent(id)}/requirements`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json', 'If-Match': `"${editToken}"` },
-      body: JSON.stringify({ items: items.map((item, sortOrder) => ({ ...item, sortOrder })) }),
-    }),
   listMessages: (projectId: string, conversationId?: string | null) => {
-    const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
-    return request<{ conversationId?: string; items: Message[]; nextAfterId: string | null }>(`/api/v1/projects/${encodeURIComponent(projectId)}/messages${query}`);
+    const query = new URLSearchParams({ recent: 'true' });
+    if (conversationId) query.set('conversationId', conversationId);
+    return request<{ conversationId?: string; items: Message[]; nextAfterId: string | null }>(`/api/v1/projects/${encodeURIComponent(projectId)}/messages?${query}`);
   },
-  postMessage: (projectId: string, body: { requestId: string; conversationId?: string; purpose: 'discuss' | 'requirements' | 'system' | 'plan'; text: string }) =>
+  postMessage: (projectId: string, body: { requestId: string; conversationId?: string; purpose: 'discuss' | 'requirements' | 'system' | 'plan'; text: string; scopeToken?: string }) =>
     request<{ taskId: string; projectId: string; conversationId: string; state: Task['state']; requestId: string }>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/messages`, json(body),
     ),

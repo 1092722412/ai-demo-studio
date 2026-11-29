@@ -1,6 +1,6 @@
 # 当前架构与代码地图
 
-**设计与实现边界（2026-11-26）。** 唯一目标架构见 [03](03-技术架构.md)，产品范围见 [01](01-PRD.md)。按新项目初始化，不安排历史数据迁移或旧接口兼容。当前入口使用 `/api/v1`、SQLite Repository、TaskService 与 Codex app-server。工作台支持需求讨论、附件上传与整理、人工确认制作范围、系统生成及当前源码预览和下载。「录制与审片」支持方案编辑、讲解试听、脚本包下载、人工录制与原片交付。Windows 桌面链路待真实环境验收，后期和审片在第 7 项实施。
+**设计与实现边界（2026-11-27）。** 目标架构见 [03](03-技术架构.md)，产品范围见 [01](01-PRD.md)。当前入口使用 `/api/v1`、SQLite Repository、TaskService 与 Codex app-server。工作台从同一项目对话接受提问、系统生成和调整，支持材料摘要及当前源码预览。「录制与审片」提供方案编辑、讲解试听、脚本准备、人工录制、自动后期、审片和五类成果下载。真实桌面录制及成片效果的验收状态见 [开发状态](STATUS.md)。
 
 工作台是本地 Node.js Fastify 服务，提供 React 页面与 /api/v1 项目、对话、任务和 SSE 事件接口。Codex app-server 通过 stdio 子进程执行；任务与事件写入 SQLite。Fastify 负责路由、请求校验和注入测试；工作台不读取历史 job.json，也不提供 /api/jobs 兼容路由。
 
@@ -8,44 +8,61 @@
 
 | 要处理的任务 | 首先查看 | 关联入口或验证 |
 |---|---|---|
-| 工作台界面、需求表单、对话和统一活动 | `src/main.tsx`、`src/api.ts`、`src/useTaskEvents.ts` | `src/style.css`；[工作台设计](02-工作台设计.md) |
+| 工作台界面、需求三步导航、对话和统一活动 | `src/main.tsx`、`src/api.ts`、`src/useTaskEvents.ts` | `src/style.css` 定义项目菜单及各工作页的共享配色；[工作台设计](02-工作台设计.md) |
 | 项目/消息/任务 HTTP API、来源校验和 SSE | `server/http.ts`、`server/services/projects.ts`、`server/events.ts` | `test/http.test.mjs`、`test/events.test.mjs`、`test/conversation.test.mjs` |
 | 工作台启动、SQLite/TaskService 装配和静态资源 | `server/studio.mjs` 的 `createStudio` | `test/studio.test.mjs`；`npm start`、`启动工作台.cmd` |
 | Codex 启动、续聊、技能摘要与调用凭据核对 | `server/codex.mjs` 的 `generateWithCodex` | `server/mcp-brief.mjs` 注册 MCP 工具；[技能正文](../.agents/skills/bid-demo-system/SKILL.md) 随工程维护 |
 | 统一 AI 类型、Codex app-server 会话、事件、取消与任务状态 | `server/ai/contracts.ts`、`server/ai/codex-app-server.ts`、`server/ai/rpc-client.ts`、`server/tasks.ts` | `test/ai-adapter.test.mjs`、`test/task-service.test.mjs` 使用合成 app-server；HTTP 由 `studio.mjs` 装配 |
-| SQLite 表结构、空库初始化、事务与 Repository | `server/store/schema.ts`、`server/store/repository.ts`、`server/index.ts` | `test/store.test.mjs`；`npm run init:store` 在 `DEMO_STUDIO_DATA_DIR` 指定目录创建空库，不读取历史 `job.json` |
-| 全局和项目设置、试听 | `server/settings.ts`、`src/SettingsPanel.tsx`、`server/services/artifact-jobs.ts`、`server/speech.ts` | GET/PUT `/api/v1/settings` 和 `/api/v1/projects/:id/settings`，POST `/api/v1/projects/:id/speech-preview`。`test/settings.test.mjs` |
+| SQLite 表结构、项目目录、空库初始化与事务 | `server/store/schema.ts`、`server/store/repository.ts`、`server/index.ts` | `test/store.test.mjs`、`test/studio.test.mjs`；`npm run init:store` 在 `DEMO_STUDIO_DATA_DIR` 指定目录创建空库，不读取历史 `job.json` |
+| 表现方案与试听 | `server/settings.ts`、`src/PresentationSettings.tsx`、`public/voice-samples`、`server/services/artifact-jobs.ts` | GET/PUT `/api/v1/presentation-presets`；设置试听 GET `/voice-samples/:sample`，项目试听 POST `/api/v1/projects/:id/speech-preview`。`test/settings.test.mjs`、`test/studio.test.mjs` |
+| 录制标签的展示域名 | `server/recording-address.ts`、`scripts/recording-hosts.ps1`、`src/PresentationSettings.tsx` | GET/PUT `/api/v1/recording-address`，PUT 使用 If-Match。录制准备按需启动管理员辅助进程，保留原映射并临时配置 IPv4 回环。任务收尾或工作台退出时恢复。辅助进程意外退出后遗留的映射标记由下一次有授权的录制恢复。固定预览仅在活动观察会话内接受该域名与端口，Worker 仍直连回环。 |
 | 连接管理、探测及凭据 | `server/connections.ts`、`server/credentials.ts` | `/api/v1/connections` 的列出、创建、修改、探测及独立凭据删除。 `test/credentials.test.mjs` |
 | 上传、提取与需求来源 | `server/attachments.ts`、`server/services/artifact-jobs.ts`、`server/ai/context-mcp.mjs`、`server/ai/output-schemas.ts` | POST `/api/v1/projects/:id/attachments`，`read_attachment`，消息 `purpose=requirements`。 `test/attachments.test.mjs`、`test/ai-adapter.test.mjs` |
-| 人工确认制作范围 | `src/RequirementsPanel.tsx`、`server/requirements.ts`、`server/store/repository.ts` | GET/PUT `/api/v1/projects/:id/requirements`，PUT 要求 If-Match。 `test/system-publication.test.mjs` |
-| 系统生成与当前源码 | `server/services/projects.ts`、`server/system-source.ts`、`server/spec.mjs`、`server/artifacts.ts` | POST messages 的 `purpose=system`，构建阶段 `build_system`，成功事件含 `sourceArtifactId`。 `test/system-publication.test.mjs` |
+| 历史条款兼容 | `server/requirements.ts`、`server/store/repository.ts` | GET/PUT `/api/v1/projects/:id/requirements`，PUT 要求 If-Match。 `test/system-publication.test.mjs` |
+| 需求对应表与确认 | `src/ScopePanel.tsx`、`server/scope.ts`、`server/store/repository.ts` | 列表与详情负责编辑、确认和打开关联页面；底部按状态提供确认或生成。工作台新建项目启用 `project_scope`。GET/PUT `/api/v1/projects/:id/scope`，PUT 用 If-Match，确认固定当前内容令牌。已有项目可显式启用。 `test/system-publication.test.mjs` |
+| 对话、生成与当前源码 | `src/main.tsx`、`server/services/projects.ts`、`server/system-source.ts`、`server/spec.mjs`、`server/artifacts.ts` | 启用需求表时 `purpose=requirements` 写入待审条目，`purpose=system` 绑定已确认的 `scopeToken` 并同轮交付源码、预览目标和方案提案。未启用项目兼容历史对话发布路径。 `test/system-publication.test.mjs` |
 | 当前方案与 Codex 方案提案 | `server/plans.ts`、`server/ai/output-schemas.ts`、`server/ai/context-mcp.mjs` | GET/PUT `/api/v1/projects/:id/plan`，PUT 要求 If-Match。消息 `purpose=plan` 的提案在任务结果中返回。 `test/plans.test.mjs`、`test/ai-adapter.test.mjs` |
 | 录制准备与人工启动界面 | `src/HandoffPanel.tsx`、`src/main.tsx`、`src/api.ts`、`src/useTaskEvents.ts` | 「开始录制」提交当前 `planToken`、`scriptArtifactId` 和 `requestId`，任务 SSE 显示准备、采集和步骤进度。界面提供停止、原片播放和下载。 |
 | 正式录制和采集成果 | `server/recording.ts`、`server/recording-media.ts`、`server/recording-results.ts`、`server/workers.ts` | POST `/api/v1/projects/:id/recordings` 和通用任务取消接口。合成录制与 JSONL 协议见 `test/recording.test.mjs`。 |
-| Windows 桌面执行 | `workers/desktop/main.py`、`native.py`、`observer.py`、`capture.py` | Windows 会话命名互斥量，固定 Edge 实例，PyAutoGUI 输入，只读 Playwright 和 Win32/UI Automation，FFmpeg 采集。合成坐标与时序见 `workers/desktop/test_desktop.py`。 |
+| 媒体编译、渲染和工程包 | `server/media.ts`、`server/media-timeline.ts`、`server/media-project.ts`、`workers/media.mjs`、`template/media/index.html` | 完整采集后调度，或 POST `/api/v1/projects/:id/renders`。`test/media.test.mjs`、`test/recording.test.mjs`。 |
+| 录制与审片页签、审片和五类成果 | `src/HandoffPanel.tsx` 管理页签和任务反馈，`src/MediaPanel.tsx` 提供播放、审片、工程和下载，`server/reviews.ts` 保存审片记录 | GET/POST `/api/v1/projects/:id/reviews`，GET `/api/v1/projects/:id/plan?download=1`，其余文件走成果内容接口。`test/review.test.mjs`。 |
+| Windows 桌面执行 | `workers/desktop/main.py`、`native.py`、`observer.py`、`capture.py` | Windows 会话命名互斥量，复用常用 Edge，PyAutoGUI 输入，Win32/UI Automation 校验窗口、标签与视口，FFmpeg 采集。坐标与标签归属测试见 `workers/desktop/test_desktop.py` 和 `test_recording_tab.py`。 |
 | 脚本编译与下载 | `server/scripts.ts`、`template/automation/` | POST `/api/v1/projects/:id/scripts`，用 requestId 幂等并返回 taskId。ZIP 包可用 `python execute.py --check` 离线检查。 `test/scripts.test.mjs` |
-| 成果发布、可用性与内容读取 | `server/artifacts.ts`、`server/store/repository.ts`、`server/http.ts` | GET `/api/v1/projects/:id/artifacts` 和 `/api/v1/artifacts/:id/content?projectId=…`。视频支持单段 Range，下载加 `download=1`。 `test/artifacts.test.mjs` |
+| 成果发布、内容读取和打开目录 | `server/artifacts.ts`、`server/store/repository.ts`、`server/http.ts`、`server/delivery-location.ts` | 成果列表和内容读取沿用现有接口，视频支持单段 Range。项目下 POST `/artifacts/:artifactId/open-folder` 或 `/plan/open-folder`，请求体为 `{}`。路径由所属项目的成果记录解析；方案导出至项目的 `plan/demo-plan.json`，内容与当前已保存方案下载一致。 `test/artifacts.test.mjs` |
 | 输入限制、模型输出结构与页面标识 | `server/spec.mjs` 的 `parseBrief`、`parseGenerated` | `test/generated.test.mjs`；生成输出 Schema 与[拟定的录制契约](04-Demo-Contract.md) 用途不同 |
-| 当前源码预览 | `server/preview.ts`、`server/http.ts`、`src/main.tsx` 的 `SourcePreview` | 「打开预览」调用无请求体的 POST `/api/v1/projects/:id/preview`，成功返回 `data.previewUrl`。`test/preview.test.mjs`、`test/system-publication.test.mjs`。 |
+| 新版本发布前的生成校验 | `server/generation-check.mjs`、`template/check-demo-ui.js`、`server/tasks.ts` | 固定组件为 `template/demo-ui.js`、`demo-ui.css`，规则说明由 `shared/generation-rules.json` 提供。候选源码以临时目录、固定预览沙箱和独立无头 Edge 或 Chrome 检查，`DEMO_STUDIO_CHECK_BROWSER` 可指定浏览器；真实录制仍走人工启动。验证见 `test/generation-rules.test.mjs`、`test/system-publication.test.mjs`。 |
+| 当前源码预览 | `server/preview.ts`、`server/http.ts`、`src/main.tsx` 的 `SourcePreview` | 加载当前源码时调用无请求体的 POST `/api/v1/projects/:id/preview`，成功返回 `data.previewUrl`。录制观察由 `template/recording-bridge.mjs`、`recording-host.js`、`recording-dom.js` 提供。`test/preview.test.mjs`、`test/recording-bridge.test.mjs`、`test/system-publication.test.mjs`。 |
 | 生成系统的运行与数据访问 | `template/generated-server.mjs` 提供沙箱页面与样例、状态 API | 固定模板进入源码 ZIP 的 `server.mjs`。`template/server.mjs`、`demo.mjs`、HTML/CSS 提供旧格式固定录入页面。 |
+
+新生成 ZIP 以清单的 `studioUi: 1` 加载随包冻结的组件和默认样式。旧 ZIP 保持原有业务资源和启动方式。组件校验在 AI 任务内进行，失败明细进入同一 Codex 会话的修复轮次。候选版本只在校验通过后进入现有源码发布事务。
 | 工作台启动、构建、依赖版本 | `启动工作台.cmd`、`scripts/find-codex.ps1`、`package.json` | Windows 启动时先从 PATH 查找 Codex CLI，再从当前 OpenAI.Codex 应用包解析路径并设置 `DEMO_STUDIO_CODEX`；`package-lock.json` 锁定依赖，`tsconfig.json` 配置前端类型检查，`tsconfig.server.json` 配置 NodeNext 后端编译 |
 
 ## 状态与数据边界
 
-- **工作台与任务。** `server/studio.mjs` 启动本机 HTTP 服务并装配 `createHttpApp`、SQLite Repository、TaskService 和 Codex app-server。任务状态和事件会更新 SQLite；TaskService 进程内持有活动执行与取消句柄。新任务使用 `projects/<projectId>` 作为 AI 工作目录，适配器校验器和 MCP helper 从应用根目录加载。
-- **存储与事件。** `server/store/` 使用 Node 内置 `node:sqlite`，启用外键和 WAL。Repository 保存项目、条款、会话、消息、任务、事件、成果及 requestId 幂等键。SSE 按数据库游标续读，客户端按 seq 去重。启动时把中断的系统生成和脚本打包标为 interrupted，并按文件状态收尾待发布 ZIP。工作台持有独立的 `instance.sqlite` 排他事务，避免同一数据根被多实例同时处理。
+- **新建项目的附件。** `src/main.tsx` 的新建表单选择多个文件后，依次复用项目创建、附件上传及任务查询接口。每个提取任务进入终态后才上传下一个文件，全部成功后发送首轮对话。文件失败时已有项目与原件保留，并显示待处理文件和消息草稿。
+
+- **工作台与任务。** `server/studio.mjs` 启动本机 HTTP 服务并装配 `createHttpApp`、SQLite Repository、TaskService 和 Codex app-server。任务状态和事件会更新 SQLite；TaskService 进程内持有活动执行与取消句柄。新任务从 Repository 取得项目文件夹作为 AI 工作目录，适配器校验器和 MCP helper 从应用根目录加载。启动 app-server 时从子进程环境移除 `CODEX_APP_TOOLS_PIPE_PATH`，避免接入启动者的 Codex 桌面工具。AI 任务等待回复或人工输入期间没有固定总时限，连接请求与停止确认各有等待期限。失败且标记为 `TIMEOUT` 的旧讨论记录仍可在同一工作台对话续聊，由新 Codex 线程读取已保存的消息。
+- **Codex 会话恢复。** 原生线程恢复明确报告已有写入者时，适配器新建线程，通过项目上下文提供已保存的消息、方案和当前源码索引。任务成功后保存新线程引用。其他恢复错误按原错误流程处理。
+- **前端版本。** 本机进程启动时读取 `dist/index.html` 和页面引用的 JS、CSS。进程服务这一份资源，重新构建的前端随下次启动与后端路由一起加载。
+- **存储与事件。** `server/store/` 使用 Node 内置 `node:sqlite`，启用外键和 WAL。Repository 保存项目、条款、会话、消息、任务、事件、成果及 requestId 幂等键。SSE 按数据库游标续读，客户端按 seq 去重。启动时把中断的对话、系统生成和脚本打包标为 interrupted，并按文件状态收尾待发布 ZIP。工作台持有独立的 `instance.sqlite` 排他事务，避免同一数据根被多实例同时处理。
+- **项目目录。** `project_directory` 保存项目编号与目录名的映射。创建时按标题生成 Windows 兼容目录名，重名追加编号，之后编辑标题保留原目录路径。持有实例锁的启动流程将旧编号目录整体改名，活动任务或目录锁定会延至下次启动。成果保持项目内相对路径，预览、AI 工作目录和下载统一通过 Repository 解析。
 - **文件安全。** 成果文件按项目归属查询，读取时要求 projectId 并校验真实路径位于所属项目目录。HTTP 写请求校验本地 Host 和同源 Origin，JSON 上限 1 MiB，附件 multipart 单文件上限 20 MiB。文件名由服务生成，原名只用于材料展示。上传先持久化原件，提取成功后才列入 AI 材料索引。失败可下载原件、查看任务原因。PDF 使用 PDF.js 页码，DOCX 使用 Mammoth 原文段落，TXT、Markdown、JSON、CSV 按 UTF-8 原文行号。提取限制为 800 万 UTF-16 代码单元和 10 万个位置，PDF 最多 1 万页，DOCX ZIP 声明解包大小上限 64 MiB。无文字的扫描件提示提供可读文本。
-- **连接与配置。** 连接表只保存凭据引用，真实密钥通过标准输入交给 Windows 凭据管理器，接口返回配置状态。连接被活动任务引用时拒绝修改。当前只有 Codex 接入任务执行，其他连接可登记。连接列表显示当前进程最近一次 probe，Codex 检查走 app-server 初始化。生效配置按默认值、全局、项目逐叶合并，写入以 If-Match 判断冲突，null 删除该叶子，显示、采集和输入边界始终由服务注入。
-- **试听与材料任务。** 试听以任务开始时的配置快照执行，字体和音色服务的实际可用性由目标机检查。试听接口接收选中讲解的当前文本，生成音频成果，使用 edge-tts 和项目执行权，不申请桌面。可用 `DEMO_STUDIO_EDGE_TTS` 指定本机 edge-tts 可执行文件。界面使用任务事件报告进度，通过项目成果 URL 播放当前讲解的试听结果。材料整理按本轮实际读到的工具原文校验引用，正文和引用作为待确认草稿展示在对话中。
-- **方案与脚本。** 每项目一行当前方案。保存允许缺字段并返回 JSON Pointer 问题。Ajv 读取 04 的方案与交接 Schema，脚本服务另核对项目、人工确认条款、源码 ZIP 内的引用和准备策略。脚本固定编译时的有效设置、源码 ID 和方案 token。保存草稿、调整需求范围或替换当前源码后，旧脚本列表项标记 `stale`。源码引用可写 `路径#文本片段`，实际页面定位在录前验证。
-- **录制准备状态。** `HandoffPanel` 按项目挂载，工作台在当前页面会话中按项目保留未保存文本、编辑令牌和最近提案任务 ID。提案来自任务详情，经载入后进入本地草稿。PUT 成功才更新当前方案。409 后重新读取并展示服务端内容，用户可采用服务端版本，也可保留本地文本并显式更新保存基线。脚本列表使用服务端失效标记，并核对成果元数据的方案令牌及源码 ID 后展示当前下载。
+- **连接与配置。** 连接表只保存凭据引用，真实密钥通过标准输入交给 Windows 凭据管理器，接口返回配置状态。连接被活动任务引用时拒绝修改。当前只有 Codex 接入任务执行，其他连接可登记。连接列表显示当前进程最近一次 probe，Codex 检查走 app-server 初始化。表现方案共用一个设置行及 If-Match 编辑令牌。方案启用后，后续脚本、录制和项目试听使用该配置。首次启用前沿用旧全局和项目设置，录制页继续从项目 settings GET 读取生效值。显示、采集和输入边界始终由服务注入。默认值见 [技术架构](03-技术架构.md)。
+- **试听与材料任务。** 设置页按当前草稿音色播放随前端发布的固定 MP3。项目试听以任务开始时的配置快照与选中讲解的当前文本生成音频成果，使用项目执行权。项目试听和录前配音优先使用 `DEMO_STUDIO_EDGE_TTS` 指定的可执行文件，其次查找项目内 `.runtime/speech`，最后使用 PATH。材料整理按本轮实际读到的工具原文校验引用，正文和引用作为附件需求摘要展示在对话中。
+- **方案与脚本。** 每项目一行当前方案。页面调用 `POST /api/v1/projects/:id/scripts` 提交 `requestId`、当前 `draft` 和 `editToken`。服务直接校验和编译所提交的草稿，在成果发布事务中一起更新方案与脚本包。旧版 PUT plan 和仅带 `requestId` 的编译请求仍兼容。Ajv 读取 04 的方案与交接 Schema，脚本服务另核对源码 ZIP 引用、项目、条款及准备策略。脚本固定编译时的有效设置、源码 ID 和方案令牌。方案或源码更新后，旧脚本列表项标记 `stale`。源码引用可写 `路径#文本片段`，实际页面定位在录前验证。
+- **录制准备状态。** `HandoffPanel` 按项目挂载，工作台在当前页面会话中按项目保留草稿、编辑令牌、生成任务及最近提案任务 ID。提案来自任务详情，经载入后进入本地草稿。生成脚本包成功后清除已提交的本地编辑。编辑令牌冲突时重新读取服务端版本，用户可采用服务端内容或更新本地编辑基线。脚本列表使用服务端失效标记，并核对成果元数据的方案令牌及源码 ID 后展示当前下载。
 - **成果发布。** 服务索引 pending 后写入同目录临时文件。再次确认任务状态后，在事务内改名、更新索引和适用的当前指针，并写入事件。失败保留原指针，取消留下的文件标 partial，可显式下载。成果列表显示文件缺失和当前指针，正常源码只列当前项。
-- **人工确认与生成。** Codex 的整理结果以提案供用户载入。只有用户保存的条款进入 SQLite 制作范围。更新项目需求描述撤销全部确认，更新既有条款撤销对应确认。生成要求范围非空且全部确认，任务提交时再次核对确认范围和源码指针。
-- **源码发布。** 生成复用现有校验器和固定 Node 模板，按成果发布事务更新当前源码、使旧方案和脚本失效并写入成功终态。成功提交后关闭旧预览。Drizzle 的依赖状态及 SQLite 实测边界见 [开发状态](STATUS.md)。
-- **预览生命周期。** 按项目串行打开及回收会话，读取 `currentSourceId` 指向的可用源码并复用成果归属、真实路径和 ZIP 条目检查。模板按 ZIP 文件布局选择，生成格式加载页面与样例，旧格式加载 `spec.json`、`seed/records.json` 和内置录入页面。服务端代码来自固定模板。工作台 iframe 保留沙箱，生成页面在内层使用隔离来源，旧格式固定脚本保留其同源数据访问。服务监听 `127.0.0.1` 的临时端口，健康检查通过后返回地址，并复核启动期间的当前源码。重复打开复用会话。启动失败、源码替换和 Fastify 关闭时回收监听和 `projects/<projectId>/previews/session-*` 临时数据。预览读取项目和源码索引，试用写入限于会话内的 `.runtime`。
-- **录制启动与准备。** 同源工作台 POST 才创建 `record` 任务。服务复核条款确认、当前 ready 方案、源码及脚本 ZIP，保存有效方案、表现配置与准备策略快照。先以 edge-tts 合成各段，并读取 SRT 与 ffprobe 实长。之后尝试取得服务内桌面占用，再由 Python 获取当前 Windows 交互会话的命名互斥量。桌面忙若在语音准备后发现，由已接受任务报告 `RESOURCE_BUSY`。录制复用当前源码的本机预览会话，生成格式将业务观察限定在 `/demo` iframe，`seed` 和 `custom` 仅写该会话的状态文件。旧格式使用固定页面并保留演示数据。
-- **Worker 与收尾。** Node 通过 UTF-8 JSONL 发送 `prepare/start/cancel/ping`，核对命令确认、任务和进程序号后写入 SQLite 事件。Windows Worker 检查前台 Edge、单主屏、任务栏、Network 与物理坐标，采集确认首帧后才执行步骤。录制可由任务取消或 `Ctrl + Alt + Shift + F10` 停止。双向心跳失联后停止输入、封闭原片。Windows Job Object 约束 Edge 与 FFmpeg 的子进程生命周期。启动恢复检查旧 Worker PID 及其任务标记，排除 PID 复用。进程还存在且归属无法确认时保留占用，确认退出后标记 interrupted，允许人工发起新任务。
-- **采集交接。** 步骤、检查实测和时间锚点通过 `step.*` 事件持久化。原片按实际 PTS 对齐单调时钟，经 ffprobe、步骤顺序、时长、矩形及交接 Schema 核对后，原片和 `metadata.subtype=capture_manifest` 清单一起发布，项目进入 `media` 阶段。失败、停止或中断将已存在的原片标记为 `.partial`，仅供显式下载。第 7 项接入正常后期任务。交接字段见 [录制契约](04-Demo-Contract.md)。
+- **对话与生成。** 对话输入框发起 `discuss`，传入项目描述、最近消息和材料、源码索引。交付系统时进入构建，已有源码时须取得本轮源码读取记录。提交时复核需求和源码指针。历史条款可供参考，生成无需登记或确认条款。`recent=true` 返回最近消息，保留既有游标分页。
+- **源码发布。** 生成复用现有校验器和固定 Node 模板，按成果发布事务更新当前源码、使旧方案和脚本失效并写入成功终态。成功提交后关闭旧预览，前端按新的源码 ID 自动打开预览。Drizzle 的依赖状态及 SQLite 实测边界见 [开发状态](STATUS.md)。
+- **预览生命周期。** 按项目串行打开及回收会话，读取 `currentSourceId` 指向的可用源码并复用成果归属、真实路径和 ZIP 条目检查。模板按 ZIP 文件布局选择，生成格式加载页面与样例，旧格式加载 `spec.json`、`seed/records.json` 和内置录入页面。服务端代码来自固定模板。工作台 iframe 保留沙箱，生成页面在内层使用隔离来源，旧格式固定脚本保留其同源数据访问。服务监听 `127.0.0.1` 的临时端口，健康检查通过后返回地址，并复核启动期间的当前源码。重复打开复用会话。启动失败、源码替换和 Fastify 关闭时回收监听和 项目目录内的 `previews/session-*` 临时数据。预览读取项目和源码索引，试用写入限于会话内的 `.runtime`。
+- **录制启动与准备。** 同源工作台 POST 才创建 `record` 任务。服务复核当前 ready 方案、源码及脚本 ZIP，保存有效方案、表现配置与准备策略快照。先以 edge-tts 合成各段，并读取 SRT 与 ffprobe 实长。相邻字幕重叠不超过 100 毫秒时，将前一句结束时间对齐到后一句起点，再检查完整的字幕边界。之后尝试取得服务内桌面占用，再由 Python 获取当前 Windows 交互会话的命名互斥量。桌面忙若在语音准备后发现，由已接受任务报告 `RESOURCE_BUSY`。录制复用当前源码的本机预览会话，生成格式将业务观察限定在 `/demo` iframe，`seed` 和 `custom` 仅写该会话的状态文件。旧格式使用固定页面并保留演示数据。
+- **录制观察。** 固定预览模板为观察会话签发两个独立密钥并监听本机回环。自定义域名在 `127.0.0.1:80` 增开仅接受该域名的监听，复用当前预览的请求处理、状态文件与观察会话。Worker 通过独立的预览端口读取状态和声明式定位，浏览器侧校验预览同源。录制入口先传递片段中的浏览器密钥，确认当前会话后从地址栏移除密钥，并由标签的会话存储支持刷新。生成版顶层页使用专用消息端口读取沙箱业务 iframe 内的 DOM，旧版读取固定页面的 DOM。Windows 助手临时绑定域名与手动代理直连规则。观察会话撤销时关闭端口 80 的录制监听，再恢复 Windows 临时设置。工作台退出后 Windows 助手也会清理。端口不可用或域名未能加载时报告域名错误。Playwright/CDP 不进入采集阶段。
+- **Worker 与收尾。** Node 使用 UTF-8 JSONL 发送 `prepare/start/cancel/ping`，核对任务及进程序号并保存事件。Worker 优先使用前台 Edge，只有一个可用窗口时也可尝试切到该窗口。向该 Edge 窗口对应的可执行文件传递完整地址，使用 UI Automation 确认新选中标签，并通过录制观察会话确认页面身份后才可采集和自动关闭标签。以 `MonitorFromWindow` 锁定该窗口所在显示器，检查任务栏、网页焦点和视口。FFmpeg 使用该屏物理偏移和尺寸，标框使用原片相对坐标。切走标签、窗口失焦、跨屏、目标 DPI 或布局变化时停止。采集首帧后执行步骤。录制可由任务取消或 `Ctrl + Alt + Shift + F10` 停止。收尾时仅在已确认标签仍选中且窗口在前台时关闭它。Windows Job Object 约束 FFmpeg 的生命周期。启动恢复检查旧 Worker PID 及其任务标记，确认退出后释放占用。
+- **采集交接。** 步骤、检查实测和时间锚点通过 `step.*` 事件持久化。原片按实际 PTS 对齐单调时钟。录制成功事务发布原片和 `metadata.subtype=capture_manifest` 清单，确认录制结束，进入 `media` 阶段，并用 `media:<captureArtifactId>` 登记独立排队任务。部分原片仅可显式下载。完整交接字段见 [录制契约](04-Demo-Contract.md)。
+- **媒体输入与时间轴。** `renders.captureArtifactId` 指向采集清单的成果 ID。服务核对项目、成功录制、清单、原片及逐段音频的归属、状态和文件大小。编译使用采集内的方案与表现配置快照，从实测锚点计算绝对时刻。起步标框使用该锚点的矩形，显示至结果验证。结果旁白从验证锚点开始，同锚点片段顺序拼接。字幕须在对应音频内且无重叠，语音超窗报 `NEEDS_RERECORD`。手工重渲可覆盖字幕样式、实测标框颜色及卡片位置，复用当次讲解。
+- **渲染与发布。** 渲染只在本项目 `media/work-<taskId>` 暂存。固定 HTML 以相对路径引用等比完整桌面和讲解音频，通过可用实测矩形与上下安全带定位文字。工作台调用本机 HyperFrames，ffprobe 检查 H.264、AAC、时长和画幅。时间轴 JSON、工程 ZIP、RenderManifest JSON 和 MP4 经同一发布事务变为 available，更新当前成片并置为 `review`。工程 ZIP 流式写入，合计接近 4 GiB 时达到 ZIP 格式上限。失败、取消或迟到文件保留已发布原片和成片。启动时恢复已排队任务，标记遗留运行任务中断，处理待发布文件。HTML 字段和 CLI 参数来自 [HyperFrames HTML 参考](https://hyperframes.heygen.com/reference/html-schema) 与 [CLI 参考](https://hyperframes.heygen.com/packages/cli)。
+- **内嵌 HyperFrames Studio。** `POST /api/v1/projects/:id/media-studio` 按当前成片的 RenderManifest 和原始素材建立 `media/edit-<videoArtifactId>` 草稿。原片、旁白、字幕、标框和卡片按类型分轨。同一项目复用活动 Studio，切换该项目的成片工程时关停旧会话，工作台正常关闭时收回本机进程和端口。Studio 在独立的回环来源运行，转发层只允许发起请求的工作台嵌入 Studio 外壳，写入要求 Studio 自身同源。使用 `videoArtifactId` 发起 `POST /api/v1/projects/:id/renders` 时，服务先暂停草稿写入，再校验保存的固定片段和工程基线，将文字与时间快照保存到任务。新成片发布后收回本次草稿副本，失败或取消时草稿恢复可写。片段的源素材和旁白继续使用该次采集，发布沿用成片事务。
+- **审片与交付。** 评论和修改意见绑定成片 ID，时间点按成片毫秒校验。通过在事务中确认成片仍是项目的当前可用文件，并检查项目无活动写任务，再写入审片记录并置为 `delivered`。当前成片的修改意见可撤回通过。面板可定位评论时间点，并提供源码、已保存的方案、脚本包、原片、当前成片及 HyperFrames 工程入口。原片和成片均可用现有 Range 接口播放。
 
 ## 运行与验证
 
@@ -60,7 +77,10 @@
 | 启动工作台 | `npm start`，浏览器打开 `http://127.0.0.1:17860`。Windows 也可双击 `启动工作台.cmd`。 |
 | 回归或定向验证 | `npm test` 先编译 TypeScript 后端，再用 `--experimental-sqlite` 运行 Node 内置测试。工作台请求用进程内注入。预览用例另启动本机回环临时端口验证健康检查、模板响应和服务回收。定向命令为 `node --experimental-sqlite --test test/preview.test.mjs test/system-publication.test.mjs`。 |
 | 录制工程检查 | 编译服务端后运行 `node --experimental-sqlite --test test/recording.test.mjs`。运行 `python -B -m unittest discover -s workers/desktop` 检查合成坐标、时序、数据与取消。 |
-| 录制依赖 | 用户在 Windows 为所选 Python 安装 `python -m pip install -r workers/desktop/requirements.txt` 中的依赖，并准备 Edge、edge-tts、带 gdigrab/libx264 的 FFmpeg 和 ffprobe。可用 `DEMO_STUDIO_PYTHON`、`DEMO_STUDIO_EDGE_TTS`、`DEMO_STUDIO_FFMPEG`、`DEMO_STUDIO_FFPROBE` 指定本机可执行文件。 |
+| 语音依赖 | 在 Windows 从工作台根目录运行 `python -m venv .runtime/speech`，再运行 `.\.runtime\speech\Scripts\python.exe -m pip install edge-tts==7.3.1`。工作台自动使用项目内安装的工具，在线合成需要连接语音服务。 |
+| 录制依赖 | 在 Windows 安装 Edge 和语音依赖。可用 `python -m venv .runtime/desktop` 创建项目内环境，再运行 `.\.runtime\desktop\Scripts\python.exe -m pip install -r workers/desktop/requirements.txt`。把含 gdigrab/libx264 的 `ffmpeg.exe` 和 `ffprobe.exe` 放到 `.runtime/ffmpeg/bin`。工作台按环境变量指定路径、项目内路径、PATH 的顺序查找。覆盖变量为 `DEMO_STUDIO_PYTHON`、`DEMO_STUDIO_FFMPEG` 和 `DEMO_STUDIO_FFPROBE`。 |
+| 媒体工程检查 | 编译服务端后运行 `node --experimental-sqlite --test test/media.test.mjs test/review.test.mjs test/recording.test.mjs`。用合成文件、假桌面 Worker、假渲染器与假 probe 验证。 |
+| 后期依赖与工程重开 | 在 Windows 可运行 `npm install --prefix .runtime/hyperframes --save-exact hyperframes@0.9.103`。CLI 按 `DEMO_STUDIO_HYPERFRAMES`、根目录 `node_modules`、`.runtime/hyperframes` 顺序查找。工作台把本机 FFmpeg 和 ffprobe 路径交给 CLI。Windows 在无浏览器覆盖时优先使用已安装的 Chrome 或 Edge，并使用单个渲染 Worker。解压工程后可在工程根目录执行 HyperFrames 的 `preview` 或 `render`。 |
 | 验证独立交付物 | 在解压目录运行 `node server.mjs` 或双击 `启动演示.cmd`，新格式默认地址为 `http://127.0.0.1:18080`。 |
 
 工作台端口和数据根目录可用 `DEMO_STUDIO_PORT`、`DEMO_STUDIO_DATA_DIR` 覆盖。验证时将数据根目录指向临时目录。导出系统端口用 `DEMO_PORT` 调整。日常使用步骤见 [README](../README.md)。

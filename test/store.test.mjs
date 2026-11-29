@@ -87,6 +87,25 @@ test('空数据库可重复初始化；保存项目后关闭重开仍可读取�
   }
 });
 
+test('项目目录使用 Windows 兼容标题，重名时编号且标题编辑后保留已有路径', () => withStore(async ({ repository, dataRoot }) => {
+  for (const [id, title, name] of [
+    ['p-first', '设备巡检', '设备巡检'],
+    ['p-second', '设备巡检', '设备巡检 (2)'],
+    ['p-third', '设备:巡检?', '设备-巡检-'],
+    ['p-reserved', 'NUL.txt', '项目-NUL.txt'],
+    ['p-case', 'Inspection', 'Inspection'],
+    ['p-case-two', 'inspection', 'inspection (2)'],
+  ]) {
+    const saved = repository.saveProject({ ...project(id), title });
+    const root = repository.getProjectRoot(id);
+    assert.equal(root, join(dataRoot, 'projects', name));
+    await writeFile(join(root, 'marker.txt'), id);
+    repository.updateProject({ ...saved, title: '新标题' });
+    assert.equal(repository.getProjectRoot(id), root);
+    assert.equal(await readFile(join(root, 'marker.txt'), 'utf8'), id);
+  }
+}));
+
 test('活动写任务取得唯一项目执行权，讨论任务不占写任务锁', () => withStore(({ repository }) => {
   repository.saveProject(project());
   repository.saveTask(task({ id: 't-system', kind: 'ai', purpose: 'system', state: 'running' }));

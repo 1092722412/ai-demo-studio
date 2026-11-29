@@ -2,21 +2,22 @@ import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  Check, ChevronDown, CircleAlert, CircleCheck, Film, Layers3, LoaderCircle,
+  ChevronDown, CircleAlert, CircleCheck, Film, Layers3, LoaderCircle,
   MessageSquare, Monitor, Plus, ScanLine, Send, Settings, Sparkles, Square, X,
 } from 'lucide-react';
 import { api, isTaskActive } from './api';
-import type { Attachment, Message, Project, Task, TaskEvent } from './api';
+import type { Attachment, Message, Plan, Project, ProjectScope, Task, TaskEvent } from './api';
 import { SettingsPanel } from './SettingsPanel';
-import { RequirementsPanel } from './RequirementsPanel';
 import { HandoffPanel, handoffTaskName } from './HandoffPanel';
 import type { LocalPlanDraft } from './HandoffPanel';
 import { useTaskEvents } from './useTaskEvents';
+import { ScopePanel } from './ScopePanel';
 import './style.css';
 
-type Brief = { title: string; requirement: string };
-type Activity = { callId: string | null; label: string; status: 'running' | 'done' | 'failed' };
+type Activity = { callId: string | null; label: string; status: 'running' | 'done' | 'failed'; detail?: string };
 type View = 'build' | 'handoff' | 'settings';
+type BuildStep = 'input' | 'review' | 'preview';
+const buildSteps = [['input', '填写需求'], ['review', '确认范围'], ['preview', '系统预览']] as const;
 type WaitingInput = {
   requestId: string;
   description: string;
@@ -31,11 +32,9 @@ type WaitingInput = {
   }>;
 };
 
-const emptyBrief: Brief = { title: '', requirement: '' };
-const exampleBrief: Brief = {
-  title: '访客预约演示',
-  requirement: '填写访客姓名与来访事由。保存预约后立即显示在列表中，刷新页面确认仍可查询。首次打开时预约列表为空。',
-};
+const exampleBrief = '访客预约演示\n填写访客姓名与来访事由。保存预约后立即显示在列表中，刷新页面确认仍可查询。首次打开时预约列表为空。';
+const attachmentAccept = '.txt,.md,.markdown,.json,.csv,.pdf,.docx';
+const attachmentBrief = '请根据所附参考材料分析演示需求，起草需求对应表。';
 
 function updateAddress(projectId: string | null) {
   const url = new URL(location.href);
@@ -68,16 +67,18 @@ function Conversation({
   const [permissionChoice, setPermissionChoice] = useState('');
   const [permissionAnswers, setPermissionAnswers] = useState<Record<string, string>>({});
   const active = isTaskActive(task?.state);
-  useEffect(() => { if (log.current) log.current.scrollTop = log.current.scrollHeight; }, [messages.length]);
+  const latestMessageId = messages.at(-1)?.id;
+  useEffect(() => { if (log.current) log.current.scrollTop = log.current.scrollHeight; }, [latestMessageId]);
   return <div className="conversation">
-    <div className="panel-head"><h2><MessageSquare size={17} /> 需求讨论</h2></div>
+    <div className="panel-head"><h2><MessageSquare size={17} /> 项目对话</h2></div>
     <div ref={log} className="chat-log" role="log" aria-label="项目对话">
       {messages.map((item) => <article key={item.id} className={'chat-message ' + item.role}>
         <strong>{item.role === 'user' ? '你' : item.role === 'assistant' ? 'Codex' : '工具'}</strong>
         <p>{item.text}</p>
       </article>)}
       {active && task?.state !== 'waiting_input' && <article className="chat-message assistant streaming">
-        <strong>Codex</strong><p aria-live="polite">{activity.some((event) => event.label === '正在生成回复') ? '正在生成回复…' : '正在处理…'}</p>
+        <strong>Codex</strong><p aria-live="polite">{task?.phase === 'build_system' ? '正在构建源码包…'
+          : activity.some((event) => event.label === '正在生成回复') ? '正在生成回复…' : '正在处理…'}</p>
       </article>}
     </div>
     <details className="activity" open={activityOpen} onToggle={(event) => onActivityOpenChange(event.currentTarget.open)}>
@@ -85,19 +86,20 @@ function Conversation({
       <ul>{activity.length ? activity.map((event, index) => <li key={event.callId || `${event.label}-${index}`}>
         {event.status === 'running' ? <span className="activity-dot" aria-hidden="true" /> :
           event.status === 'done' ? <CircleCheck size={15} aria-hidden="true" /> : <CircleAlert size={15} aria-hidden="true" />}
-        <span>{event.label}</span><small>{event.status === 'running' ? '进行中' : event.status === 'done' ? '完成' : '失败'}</small>
+        <span>{event.label}{event.detail && <span className="activity-detail">{event.detail}</span>}</span>
+        <small>{event.status === 'running' ? '进行中' : event.status === 'done' ? '完成' : '失败'}</small>
       </li>) : <li className="activity-empty">暂无调用记录</li>}</ul>
     </details>
     <form className="chat-compose" onSubmit={onSend}>
-      <textarea aria-label="给 Codex 的消息" placeholder="继续讨论需求、操作流程或预期结果…" value={draft}
-        onChange={(event) => onDraftChange(event.target.value)} maxLength={6000} rows={2} disabled={active}
+      <textarea aria-label="给 Codex 的消息" placeholder="提出需求、修改意见或问题…" value={draft}
+        onChange={(event) => onDraftChange(event.target.value)} maxLength={6000} rows={2} disabled={active || submitting}
         onKeyDown={(event) => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault();
             event.currentTarget.form?.requestSubmit();
           }
         }} />
-      <button type="submit" className="button primary chat-send" disabled={active || !draft.trim()}>
+      <button type="submit" className="button primary chat-send" disabled={active || submitting || !draft.trim()}>
         {active ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <Send size={16} aria-hidden="true" />}
         {active ? task?.state === 'cancelling' ? '正在停止' : '处理中' : '发送'}
       </button>
@@ -139,65 +141,107 @@ function Conversation({
   </div>;
 }
 
-function SourcePreview({ projectId, sourceId }: { projectId: string; sourceId: string }) {
+function SourcePreview({ projectId, sourceId, autoOpen, blocked, target, requirement }: {
+  projectId: string; sourceId: string; autoOpen: boolean; blocked: boolean; target?: string; requirement?: string;
+}) {
   const [url, setUrl] = useState('');
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
 
-  async function open() {
+  useEffect(() => {
+    if (blocked || (!autoOpen && !attempt && !target)) return;
+    let alive = true;
     setOpening(true);
     setError('');
-    try {
-      const preview = await api.openPreview(projectId);
-      setUrl(preview.previewUrl);
-    } catch (reason) {
+    void api.openPreview(projectId).then(({ previewUrl }) => {
+      if (alive) setUrl(previewUrl);
+    }).catch((reason: unknown) => {
+      if (!alive) return;
       setUrl('');
       setError(errorMessage(reason));
-    } finally {
-      setOpening(false);
-    }
-  }
+    }).finally(() => {
+      if (alive) setOpening(false);
+    });
+    return () => { alive = false; };
+  }, [projectId, sourceId, autoOpen, blocked, attempt, target]);
+
+  const destination = url && target ? `${url}?focus=${encodeURIComponent(target)}` : url;
 
   return <>
     <div className="panel-head preview-head">
-      <h2 id="preview">系统源码</h2>
+      <h2 id="preview">系统预览</h2>
       <span className={url ? 'status ready' : 'status'}><i />{url ? '预览已启动' : '源码已登记'}</span>
       <div className="preview-actions">
-        <button className="button secondary" type="button" disabled={opening} onClick={() => void open()}>
-          {opening ? '正在打开…' : '打开预览'}
-        </button>
+        {!url && <button className="button secondary" type="button" disabled={opening || blocked}
+          onClick={() => setAttempt((value) => value + 1)}>{opening ? '正在打开…' : error ? '重试预览' : '打开预览'}</button>}
+        {destination && !blocked && <a className="button secondary" href={destination} target="_blank" rel="noreferrer">在新窗口打开</a>}
         <a className="button" href={
           `/api/v1/artifacts/${encodeURIComponent(sourceId)}/content?projectId=${encodeURIComponent(projectId)}&download=1`
         }>下载当前源码</a>
       </div>
     </div>
     {error && <p className="notice preview-error" role="alert">{error}</p>}
-    {url ? <div className="browser">
-      <iframe title="当前系统预览" src={url} sandbox="allow-scripts allow-forms allow-same-origin" referrerPolicy="no-referrer" />
+    {destination && !blocked ? <div className="browser">
+      <iframe title="当前系统预览" src={destination} sandbox="allow-scripts allow-forms allow-same-origin" referrerPolicy="no-referrer" />
     </div> : <div className="empty-stage">
       <div className="stage-icon">{opening ? <LoaderCircle className="spin" size={36} /> : <Monitor size={38} />}</div>
     </div>}
+    {requirement && <small className="handoff-body">对应需求：{requirement}</small>}
   </>;
 }
 
 function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
-  const [brief, setBrief] = useState<Brief>(emptyBrief);
+  const [requirementDraft, setRequirementDraft] = useState('');
+  const [initialFiles, setInitialFiles] = useState<File[]>([]);
+  const [attachmentProgress, setAttachmentProgress] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
+  const [publishedSourceId, setPublishedSourceId] = useState<string | null>(null);
   const [task, setTask] = useState<Task | null>(null);
   const [waitingInput, setWaitingInput] = useState<WaitingInput | null>(null);
   const [activity, setActivity] = useState<Activity[]>([]);
   const [activityOpen, setActivityOpen] = useState(false);
   const [draft, setDraft] = useState('');
   const [view, setView] = useState<View>('build');
+  const [buildStep, setBuildStep] = useState<BuildStep | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [planDrafts, setPlanDrafts] = useState<Record<string, LocalPlanDraft>>({});
   const [proposalIds, setProposalIds] = useState<Record<string, string>>({});
+  const [scopeData, setScopeData] = useState<{ id: string; scope: ProjectScope; plan: Plan | null } | null>(null);
+  const [selectedScopeId, setSelectedScopeId] = useState('');
+  const [previewScopeId, setPreviewScopeId] = useState('');
+  const [scopeDraft, setScopeDraft] = useState(false);
+  const [scopeJump, setScopeJump] = useState<{ id: string } | null>(null);
   const selectedToken = useRef(0);
   const taskRef = useRef<Task | null>(null);
+  const projectContext = useRef<HTMLDetailsElement>(null);
+
+  const scope = scopeData?.id === project?.id ? scopeData?.scope : undefined;
+  const mappedPlan = scopeData?.id === project?.id ? scopeData?.plan ?? null : null;
+  const chosenRequirement = scope?.items.find((item) => item.id === selectedScopeId);
+  const previewRequirement = scope?.items.find((item) => item.id === previewScopeId);
+  const projectId = project?.id;
+  const projectSource = project?.currentSourceId;
+  const projectUpdated = project?.updatedAt;
+  const analysisDone = task?.purpose === 'requirements' ? task.endedAt : null;
+
+  useEffect(() => {
+    if (!projectId || view !== 'build') return;
+    let alive = true;
+    void api.getScope(projectId).then(async (snapshot) => {
+      if (!alive) return;
+      setScopeData((previous) => ({ id: projectId, scope: snapshot, plan: previous?.id === projectId ? previous.plan : null }));
+      if (snapshot.enabled && projectSource) {
+        const plan = await api.getPlan(projectId);
+        if (alive) setScopeData((previous) => previous?.id === projectId ? { ...previous, plan } : previous);
+      }
+    }).catch((reason) => { if (alive) setError(errorMessage(reason)); });
+    return () => { alive = false; };
+  }, [projectId, projectSource, projectUpdated, view, analysisDone]);
   useEffect(() => { taskRef.current = task; }, [task]);
 
   const refreshMessages = useCallback(async (projectId: string, conversationId?: string | null) => {
@@ -240,7 +284,8 @@ function App() {
         const found = current.findIndex((item) => item.callId === callId);
         if (found < 0) return [...current, { callId, label: String(event.payload.summary ?? '工具调用'), status: event.payload.ok === false ? 'failed' : 'done' }];
         const next = [...current];
-        next[found] = { ...next[found], status: event.payload.ok === false ? 'failed' : 'done' };
+        next[found] = { ...next[found], status: event.payload.ok === false ? 'failed' : 'done',
+          ...(callId.startsWith('generation-check-') ? { detail: String(event.payload.summary ?? '') } : {}) };
         return next;
       });
     } else if (event.type === 'input.required') {
@@ -256,6 +301,7 @@ function App() {
       const label = String(event.payload.label ?? event.payload.phase ?? '任务进度');
       setActivity((current) => [...current, { callId: null, label, status: 'running' }]);
       if (event.payload.phase === 'cancelling' && currentTask) setTask({ ...currentTask, state: 'cancelling' });
+      if (event.payload.phase === 'build_system' && currentTask) setTask({ ...currentTask, phase: 'build_system' });
     } else if (['task.succeeded', 'task.failed', 'task.cancelled', 'task.interrupted'].includes(event.type)) {
       const state: Task['state'] = event.type === 'task.succeeded' ? 'succeeded'
         : event.type === 'task.cancelled' ? 'cancelled'
@@ -276,13 +322,16 @@ function App() {
       const showError = (reason: unknown) => {
         if (selection === selectedToken.current && taskRef.current?.taskId === event.taskId) setError(errorMessage(reason));
       };
-      if ((state === 'succeeded' && currentTask.kind === 'script') || currentTask.kind === 'record') {
+      if ((state === 'succeeded' && currentTask.kind === 'script') || currentTask.kind === 'record' || handoffTaskName(currentTask) === 'render') {
         void refreshProject(currentTask.projectId).catch(showError);
       }
       setActivity((current) => current.map((item) => item.status === 'running' ? { ...item, status: state === 'failed' || state === 'interrupted' ? 'failed' : 'done' } : item));
       if (state === 'succeeded' && currentTask?.conversationId) {
+        if (currentTask.purpose === 'requirements') setBuildStep('review');
         void refreshMessages(currentTask.projectId, currentTask.conversationId).catch(showError);
-        if (currentTask.purpose === 'system') {
+        if (typeof event.payload.sourceArtifactId === 'string') {
+          setPublishedSourceId(event.payload.sourceArtifactId);
+          setBuildStep('preview');
           void refreshProject(currentTask.projectId).catch(showError);
         }
       } else if (state === 'failed' || state === 'interrupted') {
@@ -295,6 +344,22 @@ function App() {
   }, [refreshMessages, refreshProject]);
 
   useTaskEvents(task && (!handoffTaskName(task) || isTaskActive(task.state)) ? task.taskId : null, onTaskEvent);
+
+  useEffect(() => {
+    if (task?.kind !== 'record' || task.state !== 'succeeded') return;
+    const renderId = (task.result as { renderTaskId?: string } | null)?.renderTaskId;
+    if (!renderId) return;
+    let alive = true;
+    const selection = selectedToken.current;
+    void api.getTask(renderId).then((render) => {
+      if (!alive || selection !== selectedToken.current || taskRef.current?.taskId !== task.taskId) return;
+      taskRef.current = render;
+      setTask(render);
+      setActivity([]);
+      if (render.endedAt) return refreshProject(render.projectId);
+    }).catch((reason) => { if (alive && selection === selectedToken.current) setError(errorMessage(reason)); });
+    return () => { alive = false; };
+  }, [task, refreshProject]);
 
   useEffect(() => {
     let alive = true;
@@ -313,6 +378,11 @@ function App() {
       return;
     }
     const token = ++selectedToken.current;
+    setSelectedScopeId('');
+    setPreviewScopeId('');
+    setScopeDraft(false);
+    setBuildStep(null);
+    setScopeJump(null);
     setProject(null);
     setView('build');
     setMenuOpen(false);
@@ -323,12 +393,15 @@ function App() {
     setWaitingInput(null);
     setActivity([]);
     setMessages([]);
+    setPublishedSourceId(null);
+    setInitialFiles([]);
+    setAttachmentProgress('');
     setDraft('');
     try {
       const selected = await api.getProject(projectId);
       if (token !== selectedToken.current) return;
       setProject(selected);
-      setBrief({ title: selected.title, requirement: selected.brief });
+      setRequirementDraft(selected.brief);
       updateAddress(selected.id);
       await refreshMessages(selected.id, selected.currentConversationId);
       if (selected.activeTasks[0]) {
@@ -339,7 +412,8 @@ function App() {
           }
           taskRef.current = activeTask;
           setTask(activeTask);
-          if (activeTask.kind === 'record') setView('handoff');
+          if (activeTask.kind === 'record' || handoffTaskName(activeTask) === 'render') setView('handoff');
+          if (activeTask.endedAt && handoffTaskName(activeTask) === 'render') await refreshProject(projectId);
         }
       }
     } catch (reason) {
@@ -351,15 +425,23 @@ function App() {
 
   function newProject() {
     selectedToken.current++;
+    setSelectedScopeId('');
+    setPreviewScopeId('');
+    setScopeDraft(false);
+    setBuildStep(null);
+    setScopeJump(null);
     taskRef.current = null;
     setSubmitting(false);
     setProject(null);
     setMessages([]);
+    setPublishedSourceId(null);
+    setInitialFiles([]);
+    setAttachmentProgress('');
     setTask(null);
     setWaitingInput(null);
     setActivity([]);
     setDraft('');
-    setBrief(emptyBrief);
+    setRequirementDraft('');
     setError('');
     setMenuOpen(false);
     setView('build');
@@ -367,7 +449,7 @@ function App() {
   }
 
   async function submitMessage(text: string, currentProject: Project, conversationId?: string | null,
-    purpose: 'discuss' | 'requirements' | 'system' = 'discuss') {
+    purpose: 'discuss' | 'requirements' | 'system' = 'discuss', scopeToken?: string) {
     const selection = selectedToken.current;
     const requestId = crypto.randomUUID();
     setSubmitting(true);
@@ -379,6 +461,7 @@ function App() {
         ...(conversationId ? { conversationId } : {}),
         purpose,
         text,
+        ...(scopeToken ? { scopeToken } : {}),
       });
       const updatedProject = { ...currentProject, currentConversationId: accepted.conversationId };
       if (selection !== selectedToken.current) return;
@@ -390,6 +473,7 @@ function App() {
       taskRef.current = nextTask;
       setTask(nextTask);
       setActivity([{ callId: null, label: '已发送给 Codex', status: 'running' }]);
+      return true;
     } catch (reason) {
       if (selection !== selectedToken.current) return;
       setError(errorMessage(reason));
@@ -413,6 +497,7 @@ function App() {
       if (selection !== selectedToken.current || next.projectId !== projectId) return;
       taskRef.current = next;
       setTask(next);
+      if (next.endedAt && handoffTaskName(next) === 'render') await refreshProject(next.projectId);
       if (next.conversationId) {
         void refreshMessages(next.projectId, next.conversationId).catch((reason) => {
           if (selection === selectedToken.current && taskRef.current?.taskId === taskId) setError(errorMessage(reason));
@@ -453,21 +538,70 @@ function App() {
 
   async function startDiscussion(event: FormEvent) {
     event.preventDefault();
-    if (submitting || isTaskActive(task?.state) || !brief.title.trim() || !brief.requirement.trim()) return;
+    const requirement = requirementDraft.trim();
+    if (submitting || isTaskActive(task?.state) || (!requirement && !initialFiles.length)) return;
     const selection = selectedToken.current;
+    const files = initialFiles;
+    const firstLine = requirement.split(/[\r\n]/, 1)[0]?.trim();
+    const firstFileName = files[0]?.name.replace(/\.[^.]+$/, '').trim();
+    const title = Array.from(firstLine || firstFileName || '演示项目').slice(0, 32).join('');
+    const projectBrief = requirement || attachmentBrief;
+    const firstMessage = files.length && requirement ? `请结合已上传的参考材料。\n\n${requirement}` : projectBrief;
     setSubmitting(true);
     setError('');
+    setBuildStep('input');
     try {
-      const created = await api.createProject({ title: brief.title.trim(), brief: brief.requirement.trim() });
+      const created = await api.createProject({ title, brief: projectBrief, scopeReview: true });
       if (selection !== selectedToken.current) return;
+      setRequirementDraft(projectBrief);
+      setInitialFiles([]);
       setProject(created);
       setProjects((items) => [created, ...items.filter((item) => item.id !== created.id)]);
       updateAddress(created.id);
-      await submitMessage(brief.requirement.trim(), created);
+      if (files.length) {
+        setDraft(firstMessage);
+        const failures: string[] = [];
+        for (const [index, file] of files.entries()) {
+          setAttachmentProgress(`正在上传并提取 ${index + 1}/${files.length} · ${file.name}`);
+          let accepted: Awaited<ReturnType<typeof api.uploadAttachment>>;
+          try {
+            accepted = await api.uploadAttachment(created.id, file);
+          } catch (reason) {
+            if (selection !== selectedToken.current) return;
+            failures.push(`${file.name}（${errorMessage(reason)}）`);
+            continue;
+          }
+          if (selection !== selectedToken.current) return;
+          let extraction = await api.getTask(accepted.taskId);
+          if (selection !== selectedToken.current) return;
+          taskRef.current = extraction;
+          setTask(extraction);
+          while (isTaskActive(extraction.state)) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            if (selection !== selectedToken.current) return;
+            extraction = await api.getTask(accepted.taskId);
+            if (selection !== selectedToken.current) return;
+          }
+          taskRef.current = null;
+          setTask(null);
+          if (extraction.state !== 'succeeded') {
+            failures.push(`${file.name}（${extraction.error?.message ?? '附件提取未完成。'}）`);
+            if (extraction.state === 'cancelled') break;
+          }
+        }
+        if (failures.length) {
+          setError(`附件未处理完成。请检查 ${failures.join('、')}，补传后可发送保留的对话草稿。`);
+          return;
+        }
+      }
+      if (await submitMessage(firstMessage, created, undefined, 'requirements') && files.length && selection === selectedToken.current) setDraft('');
     } catch (reason) {
       if (selection === selectedToken.current) setError(errorMessage(reason));
     } finally {
-      if (selection === selectedToken.current) setSubmitting(false);
+      if (selection === selectedToken.current) {
+        setAttachmentProgress('');
+        setSubmitting(false);
+      }
     }
   }
 
@@ -519,11 +653,12 @@ function App() {
     const selection = selectedToken.current;
     setSubmitting(true);
     try {
-      const updated = await api.patchProject(project.id, { title: brief.title, brief: brief.requirement });
+      const updated = await api.patchProject(project.id, { brief: requirementDraft });
       if (selection !== selectedToken.current) return;
+      setRequirementDraft(updated.brief);
       setProject(updated);
       setProjects((items) => [updated, ...items.filter((item) => item.id !== updated.id)]);
-      setError('需求已保存。');
+      setError('');
     } catch (reason) {
       if (selection === selectedToken.current) setError(errorMessage(reason));
     } finally {
@@ -531,9 +666,56 @@ function App() {
     }
   }
 
+  async function analyzeProject(current: Project) {
+    if (scopeDraft || submitting || isTaskActive(task?.state)) return;
+    const selection = selectedToken.current;
+    setError('');
+    setSubmitting(true);
+    setBuildStep('input');
+    try {
+      if (requirementDraft !== current.brief) {
+        current = await api.patchProject(current.id, { brief: requirementDraft });
+        if (selection !== selectedToken.current) return;
+        setProject(current);
+        setRequirementDraft(current.brief);
+      }
+      await submitMessage('请根据项目描述、参考材料和对话分析演示需求，补充需求对应表。',
+        current, current.currentConversationId, 'requirements');
+    } catch (reason) {
+      if (selection === selectedToken.current) setError(errorMessage(reason));
+    } finally {
+      if (selection === selectedToken.current) setSubmitting(false);
+    }
+  }
+
+  async function generateSystem(token: string) {
+    if (!project) return;
+    const selection = selectedToken.current;
+    setPreviewScopeId('');
+    setBuildStep('preview');
+    const sent = await submitMessage(draft.trim() || '请按已确认的需求对应表生成演示系统和录制方案初稿。',
+      project, project.currentConversationId, 'system', token);
+    if (sent && selection === selectedToken.current) setDraft('');
+  }
+
+  function showPreview(requirementId: string) {
+    if (requirementId) setSelectedScopeId(requirementId);
+    setPreviewScopeId(requirementId);
+    setBuildStep('preview');
+  }
+
   const active = isTaskActive(task?.state);
-  const changed = Boolean(project && (brief.title !== project.title || brief.requirement !== project.brief));
-  const activeSteps = !project ? 0 : project.stage !== 'requirements' || task?.purpose === 'system' && active ? 2 : 1;
+  const changed = Boolean(project && requirementDraft !== project.brief);
+  const scoped = scope?.enabled === true;
+  const modernBuild = !project || scope?.enabled !== false;
+  const inputWorking = submitting || Boolean(attachmentProgress) || (active && task?.purpose === 'requirements');
+  const step = !project ? 'input' : buildStep ?? (active && task?.purpose === 'requirements' ? 'input'
+    : active && task?.purpose === 'system' ? 'preview'
+    : projectSource && (!scoped || scope?.confirmed) ? 'preview' : 'review');
+  const generating = step === 'preview' && (submitting || (active && task?.purpose === 'system'));
+  const stalePreview = Boolean(projectSource && scoped && (changed || scopeDraft || !scope?.confirmed || scope?.publishedToken !== scope?.editToken));
+  const matchingTarget = !stalePreview && scope?.confirmed ? scope.previewTargets[previewScopeId] : undefined;
+  const canOpenPreview = Boolean(projectSource || step === 'preview');
 
   return <div className="studio">
     <aside className="sidebar">
@@ -541,10 +723,10 @@ function App() {
       <div className="project-switch">
         <button className="project-button" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen}
           onKeyDown={(event) => { if (event.key === 'Escape') setMenuOpen(false); }}>
-          <span>{project?.title || '新建需求讨论'}</span><ChevronDown size={16} />
+          <span>{project?.title || '新建项目'}</span><ChevronDown size={16} />
         </button>
         {menuOpen && <div className="projects">
-          <button onClick={newProject}><Plus size={15} /> 新建讨论</button>
+          <button onClick={newProject}><Plus size={15} /> 新建项目</button>
           {projects.map((item) => <button key={item.id} onClick={() => void selectProject(item.id)}>
             <span>{item.title}</span><small>{item.stage === 'requirements' ? '需求阶段' : item.stage}</small>
           </button>)}
@@ -563,82 +745,136 @@ function App() {
 
     <main className="workspace">
       <header className="page-header">
-        <h1>{view === 'build' ? '需求讨论与预览' : view === 'settings' ? '设置' : '录制与审片'}</h1>
+        <h1>{view === 'build' ? '需求与预览' : view === 'settings' ? '设置' : '录制与审片'}</h1>
         <span className="agent"><span />本机 Codex</span>
       </header>
-      {view === 'build' ? <>
-        <ol className="steps" aria-label="演示系统准备流程">
-          {['描述需求', '讨论确认', '生成系统'].map((label, index) =>
-            <li key={label} className={index === activeSteps ? 'current' : index < activeSteps ? 'done' : ''}
-              aria-current={index === activeSteps ? 'step' : undefined}>
-              <span className="step-dot">{index < activeSteps ? <Check size={15} /> : index + 1}</span>{label}
-            </li>)}
-        </ol>
+      <div className="build-view" hidden={view !== 'build'}>
         {(error || task?.error?.message) && <div className="notice" role="alert"><CircleAlert size={18} />{error || task?.error?.message}</div>}
-        <div className="build-grid">
-          <section className="panel requirements" aria-label={project ? '项目需求讨论' : '演示需求'}>
-            {project ? <>
-              <Conversation messages={messages} task={task} activity={activity} waitingInput={waitingInput} submitting={submitting} activityOpen={activityOpen}
-                onActivityOpenChange={setActivityOpen} draft={draft} onDraftChange={setDraft}
-                onSend={sendMessage} onCancel={() => void cancelTask()} onRespondInput={(value) => void respondInput(value)} />
-              <Attachments key={project.id} projectId={project.id} task={task} busy={submitting || active}
-                onUpload={(file) => void uploadAttachment(file, project)}
-                onOrganize={() => void submitMessage('请读取本项目已提取的材料，整理需要演示的条目、预期结果及原文出处，供人工确认。', project, project.currentConversationId, 'requirements')} />
-              <RequirementsPanel key={JSON.stringify([project.id, project.brief])} project={project}
-                proposalTask={task?.purpose === 'requirements' && task.state === 'succeeded' ? task.taskId : undefined}
-                busy={submitting || active || changed}
-                onSaved={() => void refreshProject(project.id).catch((reason) => setError(errorMessage(reason)))}
-                onGenerate={() => void submitMessage('请按已确认的制作范围生成系统。', project, project.currentConversationId, 'system')} />
-              <details className="brief-details">
-                <summary>演示需求</summary>
-                <form id="brief" onSubmit={saveBrief}>
-                  <label htmlFor="title">演示标题</label>
-                  <input id="title" value={brief.title} maxLength={80} required disabled={active}
-                    onChange={(event) => setBrief({ ...brief, title: event.target.value })} />
-                  <label htmlFor="requirement">演示需求</label>
-                  <textarea id="requirement" value={brief.requirement} maxLength={12000} required disabled={active}
-                    onChange={(event) => setBrief({ ...brief, requirement: event.target.value })} />
-                  <div className="form-row"><button type="submit" className="text-button" disabled={!changed || submitting || active}>保存需求</button></div>
-                </form>
-              </details>
-            </> : <>
-              <div className="panel-head"><h2>演示需求</h2>
-                <button className="text-button" type="button" onClick={() => setBrief(exampleBrief)}>使用示例</button>
-              </div>
-              <form id="brief" onSubmit={startDiscussion}>
-                <label htmlFor="title">演示标题</label>
-                <input id="title" value={brief.title} maxLength={80} required placeholder="例如：访客预约演示"
-                  onChange={(event) => setBrief({ ...brief, title: event.target.value })} />
+        <nav className="scope-progress" aria-label="生成进度">
+          {buildSteps.map(([id, label], index) => {
+            const done = id === 'input' ? Boolean(project && (scope?.items.length || projectSource))
+              : id === 'review' && Boolean(scope?.confirmed && !scopeDraft && !changed);
+            return <button key={id} type="button" aria-current={id === step ? 'step' : undefined}
+              disabled={(!project && id !== 'input') || (id === 'preview' && !canOpenPreview) || (id !== step && (inputWorking || generating))}
+              onClick={() => setBuildStep(id)}><span aria-hidden="true">{done ? '✓' : index + 1}</span>{label}</button>;
+          })}
+        </nav>
+        <section className="panel requirements demand-input" hidden={step !== 'input'} aria-labelledby="demand-heading">
+          <div className="demand-content">
+            <h2 id="demand-heading">{inputWorking ? '正在整理需求' : '这次要演示什么？'}</h2>
+            <p>{attachmentProgress || (inputWorking ? '正在准备需求条目和需要你确认的问题。'
+              : '填写文字、添加参考材料，或两者一起提供。')}</p>
+            {inputWorking ? <progress aria-label="正在整理需求" /> : <form id="brief" onSubmit={(event) => {
+              if (!project) void startDiscussion(event);
+              else if (scoped) { event.preventDefault(); void analyzeProject(project); }
+              else void saveBrief(event);
+            }}>
+              <div className="form-row">
                 <label htmlFor="requirement">演示需求</label>
-                <textarea id="requirement" value={brief.requirement} maxLength={6000} required
-                  placeholder="描述要展示的功能、怎么操作，以及操作后应看到的结果。"
-                  onChange={(event) => setBrief({ ...brief, requirement: event.target.value })} />
-              </form>
-            </>}
-          </section>
-          <section className="panel stage" aria-labelledby="preview">
-            {project?.currentSourceId ? <SourcePreview key={project.id + '/' + project.currentSourceId}
-              projectId={project.id} sourceId={project.currentSourceId} /> : <>
-              <div className="panel-head preview-head">
-                <h2 id="preview">系统源码</h2>
-                {project && <span className="status"><i />尚未生成</span>}
+                {!project && <button className="text-button" type="button" onClick={() => setRequirementDraft(exampleBrief)}>填入示例</button>}
               </div>
-              <div className="empty-stage">
-                <div className="stage-icon">{active ? <LoaderCircle className="spin" size={36} /> : <Monitor size={38} />}</div>
-                {active ? <strong>{task?.state === 'cancelling' ? '正在停止任务' : task?.purpose === 'system' ? '正在生成系统'
-                  : task?.kind === 'build' ? '正在提取附件' : '正在处理需求'}</strong>
-                  : <span>确认制作范围后可生成并预览系统。</span>}
-              </div>
-            </>}
-          </section>
+              <textarea id="requirement" value={requirementDraft} maxLength={project ? 12000 : 6000}
+                disabled={active} placeholder="例如：展示如何填写访客预约、保存并查询预约记录。"
+                onChange={(event) => setRequirementDraft(event.target.value)} />
+              {project ? <div className="demand-attachment">
+                <div><strong>参考材料</strong><small>在项目材料中添加或查看附件。</small></div>
+                <button type="button" className="button secondary" onClick={() => {
+                  if (!projectContext.current) return;
+                  projectContext.current.open = true;
+                  const materials = projectContext.current.querySelector<HTMLDetailsElement>('.brief-details');
+                  if (materials) materials.open = true;
+                  materials?.scrollIntoView({ block: 'nearest' });
+                  materials?.querySelector('summary')?.focus();
+                }}>查看材料</button>
+              </div> : <>
+                <div className="demand-attachment">
+                  <div><strong>参考材料</strong><small id="initial-attachment-formats">PDF、DOCX、TXT、Markdown、JSON、CSV · 单个文件最大 20 MiB</small></div>
+                  <label className="button secondary file-pick">添加材料
+                    <input id="initial-attachments" type="file" multiple accept={attachmentAccept}
+                      aria-describedby="initial-attachment-formats" onChange={(event) => {
+                        const picked = Array.from(event.currentTarget.files ?? []);
+                        event.currentTarget.value = '';
+                        const oversized = picked.filter((file) => file.size > 20 * 1024 * 1024);
+                        setError(oversized.length ? `文件超过 20 MiB：${oversized.map((file) => file.name).join('、')}` : '');
+                        setInitialFiles((previous) => [...previous, ...picked.filter((file) => file.size <= 20 * 1024 * 1024 &&
+                          !previous.some((item) => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified))]);
+                      }} />
+                  </label>
+                </div>
+                {initialFiles.length > 0 && <ul className="initial-files" aria-label="已选择的参考材料">{initialFiles.map((file, index) =>
+                  <li key={index}><span>{file.name}</span>
+                    <button className="text-button" type="button" aria-label={`移除 ${file.name}`}
+                      onClick={() => setInitialFiles((files) => files.filter((_, position) => position !== index))}>移除</button>
+                  </li>)}</ul>}
+              </>}
+            </form>}
+          </div>
+          <footer className="workbench-footer">
+            <small role="status">{inputWorking ? '分析完成后会进入确认范围。' : scopeDraft ? '请先到确认范围保存需求草稿。'
+              : project && !scoped ? '保存后，可以开启需求确认或在项目对话中继续。' : '生成系统前，你可以逐项确认演示范围。'}</small>
+            {inputWorking ? active && <button type="button" className="button primary" disabled={task?.state === 'cancelling'}
+              onClick={() => void cancelTask()}>{task?.state === 'cancelling' ? '正在停止' : '停止任务'}</button>
+              : <button type="submit" form="brief" className="button primary"
+                disabled={active || scopeDraft || (!requirementDraft.trim() && !initialFiles.length) || Boolean(project && !scoped && !changed)}>
+                {project ? scoped ? scope.items.length ? '重新分析需求' : '分析需求' : '保存需求' : '分析需求'}</button>}
+          </footer>
+        </section>
+        <div hidden={step !== 'review'}>
+          {project && scope ? <ScopePanel key={project.id} projectId={project.id} scope={scope} plan={mappedPlan}
+            busy={active || submitting} briefChanged={changed} hasSource={Boolean(projectSource)} selectedId={selectedScopeId}
+            onSelect={setSelectedScopeId} onPreview={showPreview} onDraftChange={setScopeDraft} onSaved={(next) => {
+              setScopeData((previous) => ({ id: project.id, scope: next, plan: previous?.id === project.id ? previous.plan : null }));
+              void refreshProject(project.id).catch((reason) => setError(errorMessage(reason)));
+            }}
+            onAnalyze={() => void analyzeProject(project)} onGenerate={(token) => void generateSystem(token)}
+            onSteps={(id) => { setSelectedScopeId(id); setScopeJump({ id }); setView('handoff'); }} />
+            : <section className="panel empty-stage" role="status">{error ? '需求范围暂时无法加载。' : '正在读取需求范围…'}</section>}
+          {changed && <p className="draft-note">填写的需求有未保存修改。<button type="button" className="text-button"
+            onClick={() => setBuildStep('input')}>返回填写需求</button></p>}
         </div>
-        <footer className="dock">
-          {changed && <span className="draft-note">有未保存的需求修改</span>}
-          {!project && <button type="submit" form="brief" className="button primary" disabled={submitting || !brief.title.trim() || !brief.requirement.trim()}>
-            {submitting ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />} {submitting ? '提交中' : '开始讨论'}
-          </button>}
-        </footer>
-      </> : view === 'settings' ? <SettingsPanel project={project} busy={active || submitting} onProjectChange={(updated) => {
+        {step === 'preview' && project && view === 'build' && <section className="panel stage" aria-labelledby="preview">
+          {(stalePreview || (generating && projectSource)) && <p className="preview-version" role="status">
+            {generating ? '正在生成新内容，可以继续查看上一版。'
+              : '当前展示上一版。确认最新需求范围后，才能更新演示系统。'}</p>}
+          {projectSource ? <SourcePreview key={project.id + '/' + projectSource} projectId={project.id} sourceId={projectSource}
+            autoOpen={scoped || publishedSourceId === projectSource}
+            target={matchingTarget}
+            requirement={matchingTarget ? previewRequirement?.text : undefined}
+            blocked={task?.kind === 'record' && active
+              || Boolean(project.latestRecordingTaskId && project.activeTasks.includes(project.latestRecordingTaskId))} /> : <>
+            <div className="panel-head"><h2 id="preview">系统预览</h2></div>
+            <div className="empty-stage">
+              <div className="stage-icon">{generating ? <LoaderCircle className="spin" size={34} /> : <Monitor size={34} />}</div>
+              <strong>{generating ? '正在生成系统与录制方案初稿' : '系统预览尚未就绪'}</strong>
+              <span>{generating ? '完成后，可在这里试用演示系统。' : '可以按已确认的范围重新生成。'}</span>
+            </div>
+          </>}
+          <footer className="workbench-footer">
+            <button type="button" className="text-button" disabled={generating}
+              onClick={() => setBuildStep('review')}>查看需求范围</button>
+            {generating ? active && <button type="button" className="button primary" disabled={task?.state === 'cancelling'}
+              onClick={() => void cancelTask()}>{task?.state === 'cancelling' ? '正在停止' : '停止任务'}</button>
+              : projectSource ? <button type="button" className="button primary"
+                onClick={() => { setScopeJump({ id: '' }); setView('handoff'); }}>{stalePreview ? '查看上一版录制方案' : '查看录制方案'}</button>
+              : scope?.confirmed && !scopeDraft && !changed && <button type="button" className="button primary"
+                onClick={() => void generateSystem(scope.editToken)}>重新生成</button>}
+          </footer>
+        </section>}
+        {project && <details key={project.id} ref={projectContext} className="panel requirements project-context"
+          open={waitingInput || attachmentProgress || (error && draft) || scope?.enabled === false ? true : undefined}>
+          <summary>项目对话与材料</summary>
+          <Conversation messages={messages} task={task} activity={activity} waitingInput={waitingInput} submitting={submitting} activityOpen={activityOpen}
+            onActivityOpenChange={setActivityOpen} draft={draft} onDraftChange={setDraft}
+            onSend={sendMessage} onCancel={() => void cancelTask()} onRespondInput={(value) => void respondInput(value)} />
+          <Attachments key={project.id} projectId={project.id} task={task} busy={submitting || active}
+            onUpload={(file) => void uploadAttachment(file, project)}
+            onOrganize={() => {
+              if (scopeDraft) { setBuildStep('review'); return; }
+              void analyzeProject(project);
+            }} />
+        </details>}
+      </div>
+      {view === 'build' ? null : view === 'settings' ? <SettingsPanel project={project} busy={active || submitting} onProjectChange={(updated) => {
         if (updated.id !== project?.id) return;
         setProject(updated);
         setProjects((items) => items.map((item) => item.id === updated.id ? updated : item));
@@ -652,7 +888,9 @@ function App() {
         proposalId={proposalIds[project.id]} rememberProposal={(projectId, taskId) =>
           setProposalIds((current) => ({ ...current, [projectId]: taskId }))}
         taskProgress={activity.at(-1)?.label} taskError={error}
-        startTask={startHandoff} openSettings={() => setView('settings')}
+        scopeJump={scopeJump} scopeTitle={scopeJump?.id ? chosenRequirement?.text : undefined}
+        onReturnScope={() => { setBuildStep('review'); setView('build'); requestAnimationFrame(() => document.getElementById('scope-heading')?.scrollIntoView({ block: 'nearest' })); }}
+        startTask={startHandoff} onReviewed={() => refreshProject(project.id)}
         taskControls={<>
           {waitingInput && task?.purpose === 'plan' && <button type="button" className="text-button"
             onClick={() => setView('build')}>前往需求讨论处理人工输入</button>}
@@ -673,12 +911,12 @@ function Attachments({ projectId, task, busy, onUpload, onOrganize }: {
     void api.listAttachments(projectId).then((attachments) => { if (alive) setItems(attachments); })
       .catch((reason) => { if (alive) setError(errorMessage(reason)); });
     return () => { alive = false; };
-  }, [projectId, task?.taskId, task?.state]);
+  }, [projectId, task?.taskId, task?.state, busy]);
   return <details className="brief-details">
     <summary>参考材料{items.length ? `（${items.length}）` : ''}</summary>
     <div className="handoff-body settings-body">
       {error && <p role="alert">{error}</p>}
-      <label>上传参考文件<input type="file" accept=".txt,.md,.markdown,.json,.csv,.pdf,.docx" disabled={busy} onChange={(event) => {
+      <label>上传参考文件<input type="file" accept={attachmentAccept} disabled={busy} onChange={(event) => {
         const file = event.currentTarget.files?.[0];
         event.currentTarget.value = '';
         if (file) onUpload(file);
