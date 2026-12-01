@@ -1,3 +1,5 @@
+import type { DemoUiPreset, DemoUiSnapshot } from '../shared/demo-ui-presets.mjs';
+
 export type Project = {
   id: string;
   title: string;
@@ -5,6 +7,7 @@ export type Project = {
   stage: string;
   connectionId: string | null;
   currentSourceId: string | null;
+  sourceUiPreset?: DemoUiSnapshot | null;
   currentVideoId: string | null;
   currentConversationId: string | null;
   activeTasks: string[];
@@ -25,6 +28,7 @@ export type Message = {
 };
 
 export type Task = {
+  uiPreset?: DemoUiSnapshot | null;
   taskId: string;
   projectId: string;
   conversationId: string | null;
@@ -52,6 +56,7 @@ export type TaskEvent = {
 export type SettingsValue = string | number | null;
 export type SettingsValues = Record<string, SettingsValue | Record<string, SettingsValue>>;
 export type Settings = { values: SettingsValues; effective: SettingsValues; sources: Record<string, string>; editToken: string };
+export type SavedDemoUiPreset = DemoUiPreset & { editToken: string };
 export type PresentationPresets = {
   activeId: number | null;
   presets: Array<{ id: number; profile: SettingsValues }>;
@@ -68,16 +73,21 @@ export type ScopeRow = {
   demonstration: string;
   outcome: string;
   question: string;
+  recommendation?: string;
   excluded: boolean;
   origin: 'analysis' | 'user';
   sourceRef: { artifactId: string; locator: string; quote: string } | null;
 };
+export type ScopeAnswer = { id: string; answer: string };
 export type ProjectScope = { items: ScopeRow[]; editToken: string; enabled: boolean; confirmed: boolean;
   publishedToken: string | null; previewTargets: Record<string, string> };
+export type PlanIssue = { path: string; code: string; message: string };
 export type Plan = {
   proposal?: PlanDraft | null;
+  proposalIssues?: PlanIssue[];
+  reviewedProposal?: { draft: PlanDraft | null; reply: string; issues: PlanIssue[] };
   projectId: string; draft: PlanDraft; state: 'draft' | 'ready' | 'needs_update';
-  issues: Array<{ path: string; code: string; message: string }>; editToken: string;
+  issues: PlanIssue[]; editToken: string;
   sourceArtifactId: string | null; updatedAt: string;
 };
 export type ScriptArtifact = {
@@ -128,6 +138,10 @@ export const api = {
   listConnections: () => request<Connection[]>('/api/v1/connections'),
   probeConnection: (id: string) => request<ConnectionProbe>(`/api/v1/connections/${encodeURIComponent(id)}/probe`, json({})),
   readSettings: (id?: string) => request<Settings>(settingsPath(id)),
+  readDemoUiPreset: () => request<SavedDemoUiPreset>('/api/v1/demo-ui-preset'),
+  saveDemoUiPreset: (preset: DemoUiPreset, token: string) => request<SavedDemoUiPreset>('/api/v1/demo-ui-preset', {
+    ...json(preset, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
+  }),
   readRecordingAddress: () => request<{ hostname: string | null; editToken: string }>('/api/v1/recording-address'),
   saveRecordingAddress: (hostname: string, editToken: string) =>
     request<{ hostname: string | null; editToken: string }>('/api/v1/recording-address', {
@@ -190,6 +204,7 @@ export const api = {
     `/api/v1/projects/${encodeURIComponent(id)}/preview`, { method: 'POST' },
   ),
   createProject: (body: { title: string; brief: string; scopeReview?: boolean }) => request<Project>('/api/v1/projects', json(body)),
+  deleteProject: (id: string) => request<void>(`/api/v1/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   patchProject: (id: string, body: { title?: string; brief?: string; connectionId?: string | null }) =>
     request<Project>(`/api/v1/projects/${encodeURIComponent(id)}`, json(body, 'PATCH')),
   listMessages: (projectId: string, conversationId?: string | null) => {
@@ -197,7 +212,7 @@ export const api = {
     if (conversationId) query.set('conversationId', conversationId);
     return request<{ conversationId?: string; items: Message[]; nextAfterId: string | null }>(`/api/v1/projects/${encodeURIComponent(projectId)}/messages?${query}`);
   },
-  postMessage: (projectId: string, body: { requestId: string; conversationId?: string; purpose: 'discuss' | 'requirements' | 'system' | 'plan'; text: string; scopeToken?: string }) =>
+  postMessage: (projectId: string, body: { requestId: string; conversationId?: string; purpose: 'discuss' | 'requirements' | 'system' | 'plan'; text: string; scopeToken?: string; scopeAnswers?: ScopeAnswer[] }) =>
     request<{ taskId: string; projectId: string; conversationId: string; state: Task['state']; requestId: string }>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/messages`, json(body),
     ),

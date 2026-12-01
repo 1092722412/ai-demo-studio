@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { STORE_SCHEMA_SQL } from './schema.js';
@@ -34,6 +35,7 @@ export type ScopeItem = {
   sourceRef: RequirementRecord['sourceRef'];
   origin: 'analysis' | 'user';
   question: string;
+  recommendation?: string;
   excluded: boolean;
 };
 
@@ -173,6 +175,7 @@ export type StudioRepository = {
   listProjects(): ProjectRecord[];
   migrateProjectDirectories(): number;
   updateProject(project: ProjectRecord): ProjectRecord;
+  deleteProject(projectId: string): Promise<void>;
   getConnection(connectionId: string): ConnectionRecord | null;
   saveConnection(connection: ConnectionRecord): ConnectionRecord;
   listConnections(): ConnectionRecord[];
@@ -369,6 +372,31 @@ class SqliteStudioRepository implements StudioRepository {
     );
     if (Number(result.changes) !== 1) throw new StoreError('VALIDATION_FAILED', '找不到此项目。');
     return project;
+  }
+
+  async deleteProject(projectId: string): Promise<void> {
+    this.assertOpen();
+    validateId(projectId, '项目');
+    const project = this.getProject(projectId);
+    if (!project) throw new StoreError('VALIDATION_FAILED', '找不到此项目。');
+    const projectRoot = this.getProjectRoot(projectId);
+    const projectsRoot = realpathSync(join(this.dataRoot, 'projects'));
+    if (relative(projectsRoot, realpathSync(projectRoot)).startsWith('..' + sep)) {
+      throw new StoreError('VALIDATION_FAILED', '项目目录超出项目数据根目录。');
+    }
+    const tombstone = join(projectsRoot, `.deleting-${projectId}-${randomUUID()}`);
+    renameSync(projectRoot, tombstone);
+    try {
+      this.transaction(() => {
+        this.database.prepare('DELETE FROM settings WHERE scope = ?').run(`project:${projectId}`);
+        const result = this.database.prepare('DELETE FROM project WHERE id = ?').run(projectId);
+        if (Number(result.changes) !== 1) throw new StoreError('VALIDATION_FAILED', '找不到此项目。');
+      });
+    } catch (error) {
+      renameSync(tombstone, projectRoot);
+      throw error;
+    }
+    await rm(tombstone, { recursive: true, force: true, maxRetries: 3 });
   }
 
   getConnection(connectionId: string): ConnectionRecord | null {

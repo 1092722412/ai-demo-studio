@@ -39,6 +39,9 @@ export async function createGeneratedServer({ sourceDir = root, dataDir = join(r
   const title = escape(metadata.title);
   const ui = metadata.studioUi === 1 ? await Promise.all(['demo-ui.js', 'demo-ui.css']
     .map((file) => readFile(join(sourceDir, file), 'utf8'))) : null;
+  const uiPreset = metadata.uiPreset;
+  const demoStyle = ui && uiPreset?.version === 1 && typeof uiPreset.styleId === 'string' && /^[a-z-]{1,40}$/.test(uiPreset.styleId)
+    ? ' data-demo-style="' + uiPreset.styleId + '"' : '';
   const token = randomUUID();
   await mkdir(dataDir, { recursive: true });
   const stateFile = join(dataDir, 'state.json');
@@ -103,9 +106,10 @@ export async function createGeneratedServer({ sourceDir = root, dataDir = join(r
         const uiAssets = ui ? '<link rel="stylesheet" href="/demo-ui.css">' : '';
         const uiScript = ui ? '<script defer src="/demo-ui.js"></script>' : '';
         const checker = verification ? '<script defer src="/__studio_check.js"></script>' : '';
+        const style = '<link rel="stylesheet" href="/style.css">';
         const document = '<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="demo-token" content="' +
-          token + '"><title>' + title + '</title>' + uiAssets + '<link rel="stylesheet" href="/style.css">' + observer + checker + uiScript +
-          '<script defer src="/app.js"></script></head><body>' + body + '</body></html>';
+          token + '"><title>' + title + '</title>' + (demoStyle ? style + uiAssets : uiAssets + style) + observer + checker + uiScript +
+          '<script defer src="/app.js"></script></head><body' + demoStyle + '>' + body + '</body></html>';
         return send(res, 200, 'text/html', document);
       }
       if (req.method === 'GET' && path === '/style.css') return send(res, 200, 'text/css', css);

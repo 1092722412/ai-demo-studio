@@ -23,12 +23,13 @@ export const planOutputSchema = {
   properties: { reply: { type: 'string' }, draftJson: { type: ['string', 'null'] } },
 };
 
-const scopedFields = ['system', 'demonstration', 'question'] as const;
+const scopedFields = ['system', 'demonstration', 'question', 'recommendation'] as const;
 const requirementItem = requirementsOutputSchema.properties.items.items;
 export const scopedRequirementsOutputSchema = { ...requirementsOutputSchema, properties: {
   ...requirementsOutputSchema.properties, items: { type: 'array', items: { ...requirementItem,
-    required: [...requirementItem.required, ...scopedFields],
-    properties: { ...requirementItem.properties, system: { type: 'string' }, demonstration: { type: 'string' }, question: { type: 'string' } },
+    required: [...requirementItem.required, ...scopedFields, 'id'],
+    properties: { ...requirementItem.properties, id: { type: ['string', 'null'] }, system: { type: 'string' }, demonstration: { type: 'string' },
+      question: { type: 'string' }, recommendation: { type: 'string' } },
   } },
 } };
 
@@ -57,7 +58,8 @@ export function mapRequirementsOutput(value: unknown, sources: readonly SourceRe
   const output = exact(value, ['reply', 'items']);
   if (typeof output.reply !== 'string' || !/[\u3400-\u9fff]/.test(output.reply) || !Array.isArray(output.items)) invalid();
   const items: RequirementsDelivery['items'] = output.items.map((value) => {
-    const item = exact(value, ['text', 'outcome', 'sourceRef', ...(scoped ? scopedFields : [])]);
+    const item = exact(value, ['text', 'outcome', 'sourceRef', ...(scoped ? [...scopedFields, 'id'] : [])]);
+    if (scoped && item.id !== null && (typeof item.id !== 'string' || !item.id.trim())) invalid();
     if (typeof item.text !== 'string' || !item.text.trim() || typeof item.outcome !== 'string' || (!scoped && !item.outcome.trim())) invalid();
     if (scoped && scopedFields.some((field) => typeof item[field] !== 'string')) invalid();
     let sourceRef: SourceRef | null = null;
@@ -69,8 +71,10 @@ export function mapRequirementsOutput(value: unknown, sources: readonly SourceRe
       }
       sourceRef = { artifactId, locator, quote };
     }
-    return { text: item.text.trim(), outcome: item.outcome.trim(), sourceRef, confirmed: false,
-      ...(scoped ? { system: String(item.system).trim(), demonstration: String(item.demonstration).trim(), question: String(item.question).trim() } : {}) };
+    return { ...(scoped && typeof item.id === 'string' ? { id: item.id } : {}),
+      text: item.text.trim(), outcome: item.outcome.trim(), sourceRef, confirmed: false,
+      ...(scoped ? { system: String(item.system).trim(), demonstration: String(item.demonstration).trim(),
+        question: String(item.question).trim(), recommendation: String(item.recommendation).trim() } : {}) };
   });
   const delivery: RequirementsDelivery = { kind: 'requirements', items };
   return { reply: output.reply.trim(), delivery };

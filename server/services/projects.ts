@@ -15,8 +15,10 @@ import { artifactAvailability, createArtifactService } from '../artifacts.js';
 import { invalidatePlan, PlanError, planObject } from '../plans.js';
 import { buildSystemSource } from '../system-source.js';
 import { isMediaTask } from '../media.js';
-import { applyScopeAnalysis, confirmedScope, sourceScope, validatedPreviewTargets } from '../scope.js';
+import { applyScopeAnalysis, confirmedScope, scopeToken as scopeEditToken, sourceScope, validatedPreviewTargets } from '../scope.js';
 import type { ScopeItem } from '../store/repository.js';
+import { resolveDemoUiSnapshot } from '../demo-ui-presets.js';
+import { parseDemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
 
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
 const supportedPurposes = new Set<AiPurpose>(['discuss', 'requirements', 'system', 'plan']);
@@ -46,7 +48,7 @@ export function createProjectsService(
   repository: StudioRepository,
   tasks: TaskService,
   adapters: ProjectAdapterContext = {},
-  retirePreview?: (projectId: string) => Promise<void>,
+  retirePreview?: (projectId: string, force?: boolean) => Promise<void>,
 ) {
   const defaultConnection: ResolvedConnection = adapters.defaultConnection ?? {
     id: 'codex-local', kind: 'codex', provider: 'codex', model: '',
@@ -83,6 +85,19 @@ export function createProjectsService(
       const project = repository.getProject(projectId);
       if (!project) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
       return projectDto(repository, project, defaultConnection.id);
+    },
+
+    async deleteProject(projectId: string) {
+      const current = repository.getProject(projectId);
+      if (!current) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
+      if (repository.listTasks(projectId).some((task) => activeStates.has(task.state))) {
+        throw httpError('RESOURCE_BUSY', 409, '项目有任务正在执行，暂时不能删除。');
+      }
+      await retirePreview?.(projectId, true);
+      if (repository.listTasks(projectId).some((task) => activeStates.has(task.state))) {
+        throw httpError('RESOURCE_BUSY', 409, '项目有任务正在执行，暂时不能删除。');
+      }
+      await repository.deleteProject(projectId);
     },
 
     updateProject(projectId: string, body: unknown) {
@@ -139,6 +154,9 @@ export function createProjectsService(
       }
       const purpose = input.purpose as AiPurpose;
       const text = requiredText(input.text, 'text', 12_000);
+      const scopeItemId = input.scopeItemId === undefined ? undefined : requiredId(input.scopeItemId, 'scopeItemId', 128);
+      const scopeAnswers = parseScopeAnswers(input.scopeAnswers);
+      const scopeItemIds = scopeAnswers?.map(({ id }) => id) ?? (scopeItemId ? [scopeItemId] : []);
       const connectionId = optionalId(input.connectionId, 'connectionId') ?? project.connectionId ?? defaultConnection.id;
       const connection = repository.getConnection(connectionId);
       if (!connection?.enabled || connection.kind !== 'codex_app_server') throw httpError('CONNECTION_UNAVAILABLE', 503, '所选连接不可用。');
@@ -148,6 +166,8 @@ export function createProjectsService(
         purpose,
         text,
         connectionId: input.connectionId ?? null,
+        ...(scopeItemId ? { scopeItemId } : {}),
+        ...(scopeAnswers ? { scopeAnswers } : {}),
         ...(input.scopeToken !== undefined ? { scopeToken: input.scopeToken } : {}),
       };
       const existing = repository.getTaskByRequest(projectId, requestId);
@@ -168,6 +188,18 @@ export function createProjectsService(
         throw httpError('SCOPE_UNCONFIRMED', 409, '请先确认当前需求对应表，再生成演示系统。');
       }
       const scopeItems = scope?.items.filter((item) => !item.excluded) ?? [];
+      if (scopeItemId && (purpose !== 'requirements' || !scopeItems.some((item) => item.id === scopeItemId))) {
+        throw httpError('VALIDATION_FAILED', 422, '待更正的需求条目不存在或已排除。', 'scopeItemId');
+      }
+      if (scopeAnswers) {
+        if (scopeItemId || purpose !== 'requirements' || !scope || scopeItemIds.some((id) => !scopeItems.some((item) =>
+          item.id === id && (item.question || !item.system || !item.demonstration || !item.outcome)))) {
+          throw httpError('VALIDATION_FAILED', 422, '本批补充必须对应当前项目的待确认条目。', 'scopeAnswers');
+        }
+        if (input.scopeToken !== scopeEditToken(project, scope.items)) {
+          throw httpError('EDIT_CONFLICT', 409, '需求表已更新，请刷新后核对待确认项。', 'scopeToken');
+        }
+      }
       const now = new Date().toISOString();
       let conversation: ConversationRecord;
       if (input.conversationId !== undefined) {
@@ -189,7 +221,8 @@ export function createProjectsService(
       }
       const message: MessageRecord = {
         id: `m-${randomUUID()}`, conversationId: conversation.id, taskId: null,
-        role: 'user', text, toolCallId: null, state: 'pending', createdAt: now,
+        role: 'user', text: scopeAnswers ? [text, ...scopeAnswers.map(({ id, answer }) => `需求编号 ${id}\n${answer}`)].join('\n\n') : text,
+        toolCallId: null, state: 'pending', createdAt: now,
       };
       const task: TaskRecord = {
         id: `t-${randomUUID()}`, projectId, conversationId: conversation.id, connectionId,
@@ -216,6 +249,7 @@ export function createProjectsService(
         projectId,
         conversationId: conversation.id,
         purpose,
+        ...(scopeItemIds.length ? { scopeItemIds } : {}),
         messageId: message.id,
         context,
         nativeSessionRef: conversation.nativeSessionRef,
@@ -225,6 +259,8 @@ export function createProjectsService(
         throw httpError('VALIDATION_FAILED', 422, '请先上传附件并等待提取成功。');
       }
       task.input = { messageId: message.id, purpose, text,
+        ...(purpose === 'plan' ? { sourceArtifactId: project.currentSourceId, planEditToken: plan?.editToken } : {}),
+        ...(scopeItemIds.length ? { scopeItemIds } : {}),
         ...(scope ? { scopeReview: true } : {}),
         ...(scope && purpose === 'system' ? { scopeToken, scopeItems } : {}),
         ...(purpose === 'system' ? { requirements: context.requirements } : {}) };
@@ -243,7 +279,7 @@ export function createProjectsService(
           throw httpError('RESOURCE_BUSY', 409, '该项目已有任务正在执行。');
         }
         const latestProject = tx.getProject(projectId)!;
-        if (JSON.stringify(tx.getScope(projectId)) !== JSON.stringify(scope)) {
+        if (JSON.stringify(tx.getScope(projectId)) !== JSON.stringify(scope) || (scopeAnswers && latestProject.brief !== project.brief)) {
           throw httpError('EDIT_CONFLICT', 409, '需求对应表已变更，请重新发起任务。');
         }
         if (canPublishSystem(purpose) && (latestProject.brief !== project.brief
@@ -253,6 +289,11 @@ export function createProjectsService(
         }
         if (plan && (latestProject.currentSourceId !== project.currentSourceId || tx.getPlan(projectId)?.editToken !== plan.editToken)) {
           throw httpError('PLAN_STALE', 409, '当前方案或源码已改变，请重新读取。');
+        }
+        if (canPublishSystem(purpose) && !(scope && purpose === 'discuss')) {
+          const uiPreset = resolveDemoUiSnapshot(tx, latestProject);
+          context.uiPreset = uiPreset;
+          task.input = { ...planObject(task.input), uiPreset };
         }
         const updatedProject = { ...latestProject, updatedAt: now };
         tx.updateProject(updatedProject);
@@ -433,13 +474,21 @@ async function finishTask(
         tx.saveMessage({ ...userMessage, taskId: task.id, state: 'complete' });
         tx.saveMessage(assistant);
         tx.saveTask({ ...current, state: 'succeeded', phase: 'complete', waitingInput: null,
-          result: sourceArtifactId ? { reply: result.reply, sourceArtifactId, ...(scoped ? { planDraft } : {}) } : result, endedAt: completedAt });
+          result: sourceArtifactId ? { reply: result.reply, sourceArtifactId,
+            ...(scoped ? { planDraft, planIssues: result.planIssues } : {}) } : result, endedAt: completedAt });
         tx.appendEvent({ taskId: task.id, type: 'task.succeeded',
           payload: { messageId: assistant.id, ...(sourceArtifactId ? { sourceArtifactId } : {}) }, createdAt: completedAt });
       };
       if (task.purpose !== 'system' && result.delivery?.kind !== 'system') {
         try {
           repository.transaction((tx) => {
+            const targetIds = Array.isArray(taskInput?.scopeItemIds) ? taskInput.scopeItemIds : [];
+            if (targetIds.length) {
+              const edits = result.delivery?.kind === 'requirements' ? result.delivery.items : [];
+              if (edits.length !== targetIds.length || targetIds.some((id) => !edits.some((item) => item.id === id))) {
+                throw new PlanError('OUTPUT_INVALID', 'AI 未完整返回本批条目。需求表已保留，可重试提交。');
+              }
+            }
             if (scoped && task.purpose === 'requirements' && result.delivery?.kind === 'requirements') {
               applyScopeAnalysis(tx, task.projectId, result.delivery.items);
             }
@@ -464,7 +513,7 @@ async function finishTask(
             tx.appendEvent({ taskId: task.id, type: 'task.phase',
               payload: { phase: 'build_system', label: '正在构建源码包' }, createdAt: now });
           });
-          const file = await buildSource(result.delivery);
+          const file = await buildSource(result.delivery, parseDemoUiSnapshot(taskInput?.uiPreset));
           if (scoped) file.metadata = { ...planObject(file.metadata), scopeToken: taskInput?.scopeToken,
             previewTargets: validatedPreviewTargets(result.delivery.previewTargets,
               taskInput?.scopeItems as ScopeItem[], result.delivery.project.controls) };
@@ -526,6 +575,7 @@ function projectDto(repository: StudioRepository, project: ProjectRecord, defaul
     stage: project.stage,
     connectionId: project.connectionId,
     currentSourceId: project.currentSourceId,
+    sourceUiPreset: project.currentSourceId ? resolveDemoUiSnapshot(repository, project) : null,
     currentVideoId: project.currentVideoId,
     currentConversationId: currentConversation(repository, project, defaultConnectionId),
     activeTasks: tasks.filter((task) => activeStates.has(task.state)).map((task) => task.id),
@@ -555,6 +605,7 @@ function taskDto(repository: StudioRepository, task: TaskRecord) {
     purpose: task.purpose ?? null,
     state: task.state,
     phase: task.phase,
+    uiPreset: parseDemoUiSnapshot(planObject(task.input)?.uiPreset),
     result: task.result,
     error: task.error,
     lastSeq: repository.getLastEventSeq(task.id),
@@ -618,6 +669,21 @@ function statusForCode(code: string): number {
   if (code === 'CONNECTION_UNAVAILABLE' || code === 'WORKER_LOST') return 503;
   if (['RESOURCE_BUSY', 'EDIT_CONFLICT', 'REQUEST_CONFLICT', 'PLAN_STALE'].includes(code)) return 409;
   return 422;
+}
+
+function parseScopeAnswers(value: unknown) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.length || value.length > 200) {
+    throw httpError('VALIDATION_FAILED', 422, '请选择 1 到 200 个待确认条目。', 'scopeAnswers');
+  }
+  const answers = value.map((entry) => {
+    const row = asRecord(entry);
+    return { id: requiredId(row.id, 'scopeAnswers.id', 128), answer: requiredText(row.answer, 'scopeAnswers.answer', 2_000) };
+  });
+  if (new Set(answers.map(({ id }) => id)).size !== answers.length) {
+    throw httpError('VALIDATION_FAILED', 422, '同一条目只能提交一次补充。', 'scopeAnswers');
+  }
+  return answers;
 }
 
 function requiredText(value: unknown, field: string, max: number): string {

@@ -67,6 +67,7 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
         requirements: context.requirements,
         messages: context.messages,
         currentPlan: context.currentPlan,
+        uiPreset: context.uiPreset,
         planSchema,
         availableSourceFiles: context.fileIndex.map(({ artifactId, path, bytes }) => ({ artifactId, path, bytes })),
         attachments: (context.attachmentIndex ?? []).map(({ artifactId, name, bytes }) => ({ artifactId, name, bytes })),

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { join, sep } from 'node:path';
 import test from 'node:test';
-import { strToU8, zipSync } from 'fflate';
+import { strToU8, unzipSync, zipSync } from 'fflate';
 import { createArtifactService } from '../dist-server/artifacts.js';
 import { createPreviewService } from '../dist-server/preview.js';
+import { buildSystemSource } from '../dist-server/system-source.js';
 import { fixture, runningTask } from '../test-support/plan-fixture.mjs';
 
 function generated(title) {
@@ -36,6 +39,38 @@ async function openPreview(request) {
   assert.match(previewUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
   return previewUrl;
 }
+
+test('冻结的风格在工作台预览与解压独立启动时使用同一资源', { timeout: 15000 }, async (t) => {
+  const { id, repository, request, root } = await fixture(t);
+  const project = { title: '合成风格交付', body: '<div data-demo-shell><main id="workspace">演示</main></div>',
+    css: 'main { display: block; }', script: 'document.title = "完成";', seedJson: '{}', stateJson: '{}',
+    controls: [{ id: 'workspace', label: '演示' }], acceptance: [{ operation: '打开', result: '显示演示' }] };
+  const preset = { version: 1, paletteId: 'mint', styleId: 'list-detail' };
+  const zip = await buildSystemSource({ kind: 'system', project, skill: { name: 'bid-demo-system', digest: 'a'.repeat(64) } }, preset);
+  await createArtifactService(repository).publishArtifact(runningTask(repository, id, 't-style-preview').id, zip);
+  const previewUrl = await openPreview(request);
+  const unpacked = join(root, 'standalone');
+  await mkdir(join(unpacked, 'seed'), { recursive: true });
+  for (const [name, bytes] of Object.entries(unzipSync(zip.bytes))) await writeFile(join(unpacked, name), bytes);
+  const child = spawn(process.execPath, ['server.mjs'], { cwd: unpacked, env: { ...process.env, DEMO_PORT: '0' }, windowsHide: true });
+  const closed = once(child, 'close');
+  try {
+    const [output] = await Promise.race([once(child.stdout, 'data'), closed.then(() => { throw new Error('独立服务提前退出。'); })]);
+    const standaloneUrl = String(output).match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+    assert.ok(standaloneUrl, String(output));
+    for (const url of [previewUrl, standaloneUrl]) {
+      const document = await fetch(url + '/demo', { headers: { 'sec-fetch-dest': 'iframe' } });
+      assert.match(await document.text(), /<body data-demo-style="list-detail">/);
+      const css = await (await fetch(url + '/demo-ui.css')).text();
+      assert.equal(css, await readFile(join(unpacked, 'demo-ui.css'), 'utf8'));
+      assert.match(css, /--demo-accent: #0d6b52/);
+      assert.equal(await (await fetch(url + '/demo-ui.js')).text(), await readFile(join(unpacked, 'demo-ui.js'), 'utf8'));
+    }
+  } finally {
+    child.kill();
+    await closed;
+  }
+});
 
 test('并发打开同一源码共用健康预览，项目与方案保持原状', async (t) => {
   const setup = await fixture(t);

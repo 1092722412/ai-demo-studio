@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AiTaskError } from '../dist-server/ai/contracts.js';
 import { TaskService } from '../dist-server/tasks.js';
+import { validatePlan } from '../dist-server/plans.js';
+import { makePlan } from '../test-support/plan-fixture.mjs';
 
 const input = (taskId) => ({ taskId, projectId: 'project-1', limits: { maxSteps: 30, maxOutputBytes: 1_048_576 } });
 const result = { reply: '已完成。', nativeSessionRef: 'thread-1', delivery: null };
@@ -22,6 +24,45 @@ function runtime() {
     projectRoot: process.cwd(),
     tools: { call: async () => ({ ok: false }) },
   };
+}
+
+for (const purpose of ['plan', 'system']) {
+  test(`${purpose} 检查动态控件，使用同一会话修正一轮并记录交付状态`, async () => {
+    const draft = makePlan();
+    draft.elements[0].availableWhen = '查询有结果';
+    draft.steps[0].actions[0].op = 'click';
+    const fixed = structuredClone(draft);
+    fixed.steps.unshift({ ...fixed.steps[0], id: 'prepare', actions: [{ op: 'observe', target: 'result' }],
+      checks: [{ op: 'visible', target: 'result', expected: true }] });
+    const calls = [];
+    const resultFor = (value, title) => ({ ...result, delivery: purpose === 'plan' ? { kind: 'plan', draft: value }
+      : { kind: 'system', project: { title }, planDraft: value, previewTargets: { a: title } } });
+    const service = new TaskService({
+      adapter: { execute: async (request) => {
+        calls.push(request);
+        return calls.length === 1 ? resultFor(draft, '已检查的源码')
+          : resultFor(purpose === 'plan' ? fixed : draft, '修正时的另一份源码');
+      } },
+      createRuntime: runtime,
+      checkPlan: (_input, value) => validatePlan(value),
+    });
+    const task = { ...input('plan-' + purpose), purpose, context: { scopeReview: true } };
+    await service.startAi(task);
+    assert.equal((await service.wait(task.taskId)).state, 'succeeded');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].nativeSessionRef, result.nativeSessionRef);
+    assert.deepEqual(calls[1].context.currentPlan, draft);
+    assert.match(calls[1].context.planFeedback[0], /第 1 步.*result/);
+    const delivery = service.getResult(task.taskId);
+    if (purpose === 'plan') {
+      assert.deepEqual(delivery.planIssues, []);
+      assert.deepEqual(delivery.delivery.draft, fixed);
+    } else {
+      assert.deepEqual(delivery.planIssues.map(({ code }) => code), ['TARGET_CONDITION_UNVERIFIED']);
+      assert.deepEqual(delivery.delivery.project, { title: '已检查的源码' });
+      assert.deepEqual(delivery.delivery.previewTargets, { a: '已检查的源码' });
+    }
+  });
 }
 
 test('任务超过旧版总时限仍可完成', async (t) => {

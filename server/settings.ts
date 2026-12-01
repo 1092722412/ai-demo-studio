@@ -1,5 +1,7 @@
 import type { StudioRepository } from './store/repository.js';
 import { normalizeRecordingHostname, recordingAddressScope, savedRecordingHostname } from './recording-address.js';
+import { parseDemoUiPreset } from '../shared/demo-ui-presets.mjs';
+import { demoUiPresetScope, savedDemoUiPreset } from './demo-ui-presets.js';
 
 const defaults = {
   moveMs: 650, preClickMs: 300,
@@ -71,6 +73,10 @@ export function createSettingsService(repository: StudioRepository) {
     const { values, editToken } = repository.ensureSettings(recordingAddressScope);
     return { hostname: savedRecordingHostname(values), editToken };
   }
+  function readDemoUiPreset() {
+    const { values, editToken } = repository.ensureSettings(demoUiPresetScope);
+    return { ...savedDemoUiPreset(values), editToken };
+  }
   function readPresets() {
     const { values, editToken } = repository.ensureSettings(presetScope);
     const record = values as PresetRecord;
@@ -87,6 +93,15 @@ export function createSettingsService(repository: StudioRepository) {
   }
 
   return {
+    readDemoUiPreset,
+    writeDemoUiPreset(values: Record<string, unknown>, ifMatch: string | null) {
+      if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);
+      const preset = parseDemoUiPreset(values);
+      if (!preset || Object.keys(values).length !== 2) invalid('paletteId / styleId');
+      repository.ensureSettings(demoUiPresetScope);
+      saveValues(demoUiPresetScope, preset, ifMatch);
+      return readDemoUiPreset();
+    },
     readRecordingAddress,
     saveRecordingAddress(hostname: unknown, ifMatch: string | null) {
       if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);

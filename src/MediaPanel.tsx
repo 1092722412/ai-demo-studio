@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { Download, Film, FileText, FolderArchive, FolderOpen, Play, SlidersHorizontal, Video } from 'lucide-react';
 import { api, ApiError, artifactContentUrl } from './api';
+import { demoUiPresetLabel } from '../shared/demo-ui-presets.mjs';
 import type { CaptureArtifact, MediaArtifact, Project, RenderStyle, Review, Task } from './api';
 
 type Props = {
@@ -107,6 +108,7 @@ export function MediaPanel({
       <ul className="delivery-links">{deliveries.map(({ title, label, pending, artifactId, url, Icon }) => <li className="panel" key={title}>
         <Icon size={21} aria-hidden="true" />
         <strong>{title}</strong>
+        {artifactId && artifactId === source?.id && project.sourceUiPreset && <small>已发布风格　{demoUiPresetLabel(project.sourceUiPreset)}</small>}
         {url ? <DeliveryActions key={url} title={title} label={label} url={url} projectId={id} artifactId={artifactId} />
           : <small>{loading ? '读取中…' : pending}</small>}
       </li>)}</ul>

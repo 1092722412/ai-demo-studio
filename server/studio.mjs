@@ -9,6 +9,7 @@ import { CodexAppServerManager } from '../dist-server/ai/codex-app-server.js';
 import { initializeStore } from '../dist-server/store/repository.js';
 import { TaskService } from '../dist-server/tasks.js';
 import { resolveConnection } from '../dist-server/connections.js';
+import { currentProfile, validatePlan } from '../dist-server/plans.js';
 import { recoverScriptPublications } from '../dist-server/scripts.js';
 import { recoverZipPublications } from '../dist-server/artifacts.js';
 import { conversationInstruction } from '../dist-server/services/projects.js';
@@ -78,8 +79,16 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
 
   const tasks = new TaskService({
     adapter,
-    async checkSystem(delivery, signal) {
-      const issues = await systemGenerationCheck(delivery.project, signal);
+    checkPlan(input, draft) {
+      const projectId = input.projectId;
+      const issues = validatePlan({ ...draft, profile: currentProfile(repository, projectId) });
+      if (typeof draft.projectId === 'string' && draft.projectId !== projectId) {
+        issues.push({ path: '/projectId', code: 'REFERENCE_MISSING', message: '方案项目编号应与当前项目一致。' });
+      }
+      return issues;
+    },
+    async checkSystem(delivery, signal, uiPreset) {
+      const issues = await systemGenerationCheck(delivery.project, signal, uiPreset);
       return issues.map(({ rule, page, element, reason }) => {
         const title = generationRules.find(({ id }) => id === rule)?.title || '生成校验';
         return `${title}（${[page, element].filter(Boolean).join(' / ')}）${reason}`;

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ClipboardList, FolderDown, MonitorPlay, Video } from 'lucide-react';
 import { api, ApiError, artifactContentUrl, isTaskActive } from './api';
-import type { CaptureArtifact, Plan, PlanDraft, Project, ScriptArtifact, Settings, Task } from './api';
+import type { CaptureArtifact, Plan, PlanDraft, PlanIssue, Project, ScriptArtifact, Settings, Task } from './api';
 import { MediaPanel } from './MediaPanel';
 import { stepsForScope } from './ScopePanel';
 
@@ -111,6 +111,7 @@ export function HandoffPanel({
   const visibleTab = selectedTab ?? defaultTab;
   const scriptCompleted = taskKind === 'script' && task?.state === 'succeeded' ? task.taskId : undefined;
   const recordingCompleted = taskKind === 'record' && task?.endedAt ? task.taskId : undefined;
+  const reviewCompleted = taskKind === 'plan' && task?.state === 'succeeded' ? task.taskId : undefined;
   const latestProposalId = proposalId ?? (taskKind === 'plan' ? task?.taskId : undefined);
   const proposalActive = task?.taskId === latestProposalId && isTaskActive(task?.state);
   const submittedScriptId = local?.scriptTaskId;
@@ -141,7 +142,7 @@ export function HandoffPanel({
       if (version === readVersion.current) setLoading(false);
     });
     return () => { readVersion.current++; };
-  }, [id, hidden, updatedAt, currentSourceId, scriptCompleted, recordingCompleted, refresh]);
+  }, [id, hidden, updatedAt, currentSourceId, scriptCompleted, recordingCompleted, reviewCompleted, refresh]);
 
   useEffect(() => {
     if (hidden || !project.latestRecordingTaskId || taskKind === 'record') return;
@@ -196,7 +197,9 @@ export function HandoffPanel({
   const selectedLine = lines.find(({ index }) => index === lineIndex)?.record;
   const selectedText = text(selectedLine?.text);
   const proposalResult = object(proposalTask?.taskId === latestProposalId ? proposalTask?.result : null);
-  const proposal = object(object(proposalResult?.delivery)?.draft);
+  const reviewed = plan?.reviewedProposal;
+  const legacyProposal = !Array.isArray(proposalResult?.planIssues) ? object(object(proposalResult?.delivery)?.draft) : null;
+  const proposal = reviewed?.draft ?? legacyProposal;
   const audioId = speech && speech.taskId === results.speech?.taskId && speech.index === lineIndex
     && speech.lineId === text(selectedLine?.id) && speech.value === selectedText
     ? text(object(results.speech.result)?.artifactId) : '';
@@ -352,14 +355,17 @@ export function HandoffPanel({
         {proposalError && <p role="alert">无法读取提案。{proposalError} 请刷新状态重试。</p>}
         {proposalTask?.taskId === latestProposalId && proposalTask?.error && taskKind !== 'plan' &&
           <p role="alert">{proposalTask.error.message}</p>}
-        {proposal && <div className="handoff-compare">
-          <p>{text(proposalResult?.reply) || 'Codex 已生成方案提案。'}</p>
-          <button type="button" className="text-button" disabled={!plan || pending} onClick={() => {
+        {(reviewed || proposal) && <div className="handoff-compare">
+          {reviewed && <ProposalCheck issues={reviewed.issues} draft={reviewed.draft} />}
+          {!reviewed?.issues.length && <p>{reviewed?.reply || text(proposalResult?.reply) || 'Codex 已生成方案提案。'}</p>}
+          {proposal && <button type="button" className="text-button" disabled={!plan || pending} onClick={() => {
             edit(format(proposal));
             setLineIndex(-1);
             setSpeech(null);
-          }}>{local ? '用提案替换本地草稿' : '载入提案到草稿'}</button>
+            setSelectedStep(null);
+          }}>{local ? '用提案替换本地草稿' : '载入提案到草稿'}</button>}
         </div>}
+        {plan?.proposalIssues && <ProposalCheck issues={plan.proposalIssues} draft={generatedDraft} generated />}
         {stale && <p className="draft-note">请根据当前制作范围和源码核对方案，再生成脚本包。</p>}
         {stale && generatedDraft && <details className="handoff-editor">
           <summary>查看本次生成的方案提案</summary>
@@ -490,6 +496,23 @@ function RecordingFailureDetails({ error }: { error: Task['error'] | undefined }
       {check.target} 预期 {display(check.expected)}，实测 {display(check.actual)}。
     </li>)}</ul>}
   </>;
+}
+
+function ProposalCheck({ issues, draft, generated }: { issues: PlanIssue[]; draft: PlanDraft | null; generated?: boolean }) {
+  const label = generated ? '系统附带方案' : '核对提案';
+  if (!issues.length) return <p role="status">{label}已通过交付检查</p>;
+  const steps = records(draft?.steps);
+  return <details open>
+    <summary>{label}待修 · {issues.length} 项</summary>
+    <ul>{issues.map(({ path, code, message }) => {
+      const location = /^\/steps\/(\d+)(?:\/actions\/(\d+)\/target)?(?:\/|$)/.exec(path);
+      const step = steps.find(({ index }) => index === Number(location?.[1]))?.record;
+      const action = records(step?.actions).find(({ index }) => index === Number(location?.[2]))?.record;
+      return <li key={`${path}:${code}:${message}`}>
+        {step && `第 ${Number(location?.[1]) + 1} 步${action?.target ? ` · ${text(action.target)}` : ''}：`}{message} <code>{path}</code>
+      </li>;
+    })}</ul>
+  </details>;
 }
 
 function FieldPath({ path, openPlanStep }: { path: string; openPlanStep?: (targetId: string) => void }) {

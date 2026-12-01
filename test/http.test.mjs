@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -69,6 +69,26 @@ test('Fastify enforces the 1 MiB JSON body limit', async () => withApp(async ({ 
   assert.equal(response.json().error.code, 'VALIDATION_FAILED');
 }));
 
+test('项目菜单可发送无请求体的删除请求，同源检查仍生效', async () => withApp(async ({ app, repository }) => {
+  const project = await createProject(app, '待删除合成项目');
+  const other = await createProject(app, '保留合成项目');
+  const root = repository.getProjectRoot(project.id);
+  await writeFile(repository.getNewArtifactPath(project.id, 'source/sample.txt'), '合成文件');
+  const keptFile = repository.getNewArtifactPath(other.id, 'source/sample.txt');
+  await writeFile(keptFile, '保留文件');
+  const url = `/api/v1/projects/${project.id}`;
+  const host = '127.0.0.1:17860';
+  // 模拟项目菜单的 fetch，不经过自动补齐 JSON 请求头的测试助手。
+  const remove = (origin) => app.inject({ method: 'DELETE', url, headers: { host, origin } });
+  assert.equal((await remove('https://example.invalid')).statusCode, 403);
+  await access(root);
+  assert.equal((await remove(`http://${host}`)).statusCode, 204);
+  assert.equal(repository.getProject(project.id), null);
+  assert.equal(repository.getSettings(`project:${project.id}`), null);
+  await assert.rejects(access(root), { code: 'ENOENT' });
+  assert.equal(await readFile(keptFile, 'utf8'), '保留文件');
+}));
+
 async function waitFor(predicate) {
   const end = Date.now() + 1_000;
   while (Date.now() < end) {
@@ -77,6 +97,50 @@ async function waitFor(predicate) {
   }
   assert.equal(predicate(), true, '状态在限定时间内没有完成');
 }
+
+test('一批补充只发起一次分析，按原编号更新条目并保留未提交的项', async () => {
+  let calls = 0;
+  await withApp(async ({ app, repository }) => {
+    const project = (await injectHttp(app, post('/api/v1/projects', { title: '批量补充', brief: '合成需求', scopeReview: true }))).json().data;
+    const base = `/api/v1/projects/${project.id}`;
+    const read = async () => (await injectHttp(app, { url: base + '/scope' })).json().data;
+    const items = ['r-first', 'r-second', 'r-third'].map((id, index) => ({
+      id, text: `需求 ${index + 1}`, system: '现有功能', demonstration: '操作', outcome: '结果', question: '如何处理？',
+      recommendation: '建议内容', excluded: false, origin: 'analysis', sourceRef: null,
+    }));
+    repository.saveScope(project.id, { items, confirmedToken: null });
+    const before = await read();
+    const payload = { purpose: 'requirements', text: '批量更新需求表', scopeToken: before.editToken, requestId: 'batch',
+      scopeAnswers: [{ id: items[0].id, answer: '采纳建议' }, { id: items[1].id, answer: '自定义回复' }] };
+    const send = (body) => injectHttp(app, post(base + '/messages', body));
+    assert.equal((await send({ ...payload, scopeToken: 'old' })).statusCode, 409);
+    const accepted = await send(payload);
+    assert.equal(accepted.statusCode, 202, accepted.body);
+    const { taskId } = accepted.json().data;
+    await waitFor(() => repository.getTask(taskId)?.state === 'succeeded');
+    assert.equal((await send(payload)).json().data.taskId, taskId);
+    assert.equal(calls, 1);
+    const after = await read();
+    assert.deepEqual(after.items.map(({ id, system, question }) => [id, system, question]), [
+      ['r-first', '整理后的功能 1', ''], ['r-second', '整理后的功能 2', ''], ['r-third', '现有功能', '如何处理？'],
+    ]);
+    const failed = await send({ ...payload, requestId: 'incomplete', scopeToken: after.editToken,
+      scopeAnswers: [{ id: 'r-third', answer: '补充第三项' }] });
+    assert.equal(failed.statusCode, 202, failed.body);
+    const failedId = failed.json().data.taskId;
+    await waitFor(() => repository.getTask(failedId)?.state === 'failed');
+    assert.equal(repository.getTask(failedId).error.code, 'OUTPUT_INVALID');
+    assert.deepEqual((await read()).items, after.items);
+  }, async (input) => {
+    calls++;
+    if (calls > 1) return { ...result, delivery: { kind: 'requirements', items: [] } };
+    assert.deepEqual(input.scopeItemIds, ['r-first', 'r-second']);
+    assert.match(input.context.messages.at(-1).text, /采纳建议[\s\S]+自定义回复/);
+    return { ...result, delivery: { kind: 'requirements', items: input.scopeItemIds.map((id, index) => ({
+      id, text: `需求 ${index + 1}`, system: `整理后的功能 ${index + 1}`, demonstration: '操作', outcome: '结果', question: '', recommendation: '',
+    })) } };
+  });
+});
 
 test('消息重复提交复用同一任务；相同 requestId 的不同载荷返回冲突', async () => withApp(async ({ app, repository, tasks }) => {
   const project = await createProject(app);

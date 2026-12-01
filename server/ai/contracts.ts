@@ -1,3 +1,6 @@
+import type { DemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
+import type { Issue } from '../plans.js';
+
 export type AiPurpose = 'discuss' | 'requirements' | 'system' | 'plan';
 
 export type AiCapabilities = {
@@ -18,13 +21,17 @@ export type ContextBundle = {
     outcome: string;
     system?: string;
     demonstration?: string;
+    question?: string;
+    recommendation?: string;
     sourceRef: { artifactId: string; locator: string; quote: string } | null;
   }>;
   messages: Array<{ role: 'user' | 'assistant'; text: string }>;
   fileIndex: Array<{ artifactId: string; path: string; bytes: number }>;
   currentPlan?: unknown;
   scopeReview?: boolean;
+  uiPreset?: DemoUiSnapshot | null;
   generationFeedback?: string[];
+  planFeedback?: string[];
   attachmentIndex?: Array<{ artifactId: string; path: string; mime: string; bytes: number; name: string }>;
   skill: { name: string; text: string; digest: string };
   toolNames: string[];
@@ -44,6 +51,7 @@ export type AiInput = {
   projectId: string;
   conversationId: string;
   purpose: AiPurpose;
+  scopeItemIds?: string[];
   messageId: string;
   context: ContextBundle;
   nativeSessionRef: string | null;
@@ -106,6 +114,7 @@ export type RequirementsDelivery = {
     system?: string;
     demonstration?: string;
     question?: string;
+    recommendation?: string;
     confirmed: false;
   }>;
 };
@@ -117,6 +126,7 @@ export type AiResult = {
   reply: string;
   nativeSessionRef: string;
   delivery: AiDelivery;
+  planIssues?: Issue[];
 };
 
 export type AiErrorCode =

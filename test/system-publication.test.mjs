@@ -50,7 +50,7 @@ async function setup(t, { mode = 'success', output = generated, denyPublication 
         system: { reply: '已整理系统交付。', project: output },
         discuss: { reply: output ? '已按本轮需求更新系统。' : '当前列表可查询。', project: output },
         requirements: { reply: '已提议制作范围。', items: [{ text: item.text, outcome: item.outcome, sourceRef: null,
-          ...(scoped ? { system: '查询页', demonstration: '打开结果', question: '' } : {}) }] },
+          ...(scoped ? { id: null, system: '查询页', demonstration: '打开结果', question: '', recommendation: '' } : {}) }] },
         plan: { reply: '已整理方案草稿。', draftJson: JSON.stringify(plan) },
       }),
     } }),
@@ -102,6 +102,43 @@ async function setup(t, { mode = 'success', output = generated, denyPublication 
     setPlan: (draft) => { plan = draft; }, setScopedDelivery: (draft, targets) =>
       writeFile(scopedDelivery, JSON.stringify({ planDraftJson: JSON.stringify(draft), previewTargetsJson: JSON.stringify(targets) })) };
 }
+
+test('首次生成固定已保存组合，修复及后续对话沿用已发布组合', async (t) => {
+  const selected = { paletteId: 'mint', styleId: 'list-detail' };
+  const next = { paletteId: 'dark', styleId: 'compact-workbench' };
+  const frozen = { version: 1, ...selected };
+  const checked = [];
+  const presetPath = '/api/v1/demo-ui-preset';
+  const { id, start, done, send, repository, readTrace } = await setup(t, {
+    async systemGenerationCheck(_project, _signal, preset) {
+      checked.push(preset);
+      if (checked.length !== 1) return [];
+      const settings = await send('GET', presetPath);
+      assert.equal((await send('PUT', presetPath, next, { 'if-match': settings.headers.etag })).statusCode, 200);
+      return [{ rule: 'pagination', page: '', element: 'sample', reason: '合成修复反馈。' }];
+    },
+  });
+  const initial = await send('GET', presetPath);
+  assert.equal(initial.statusCode, 200, initial.body);
+  assert.equal((await send('PUT', presetPath, selected, { 'if-match': initial.headers.etag })).statusCode, 200);
+  const firstResponse = await start();
+  const first = await done(firstResponse);
+  assert.equal(first.state, 'succeeded');
+  assert.equal((await start()).json().data.taskId, firstResponse.json().data.taskId);
+  assert.equal((await done(await start('discuss'))).state, 'succeeded');
+  assert.deepEqual(checked, [frozen, frozen, frozen]);
+  const { currentSourceId } = repository.getProject(id);
+  const source = repository.getArtifactPath(id, currentSourceId);
+  assert.deepEqual(source.artifact.metadata.uiPreset, frozen);
+  const archive = unzipSync(await readFile(source.path));
+  assert.deepEqual(JSON.parse(strFromU8(archive['manifest.json'])).uiPreset, frozen);
+  assert.match(strFromU8(archive['demo-ui.css']), /--demo-accent:\s*#0d6b52/);
+  const { id: nextId } = (await send('POST', '/api/v1/projects', { title: '另一个项目', brief: '合成输入' })).json().data;
+  const nextRun = await send('POST', `/api/v1/projects/${nextId}/messages`, { purpose: 'system', requestId: 'next', text: '生成系统' });
+  assert.equal((await done(nextRun)).state, 'succeeded');
+  assert.deepEqual(checked.at(-1), { version: 1, ...next });
+  assert.ok(JSON.stringify(await readTrace()).includes('list-detail'));
+});
 
 test('生成校验不通过时将明细交回同一 Codex 对话，通过后才替换旧源码', async (t) => {
   let calls = 0;
@@ -258,6 +295,25 @@ test('文字分析、确认、同轮方案交付及脚本覆盖校验相互衔�
   assert.equal(after.state, 'needs_update');
   assert.deepEqual(after.draft, draft);
   assert.deepEqual(after.proposal, revision);
+});
+
+test('核对方案仍有动态目标问题时，刷新后仍能读取原编号草稿及完整问题', async (t) => {
+  const { id, request, start, done, seedSource, setPlan, readTrace } = await setup(t);
+  await seedSource();
+  const draft = makePlan(id);
+  draft.elements[0].availableWhen = '查询后出现';
+  draft.steps[0].actions = [{ op: 'click', target: 'result' }, { op: 'click', target: 'result' }];
+  setPlan(draft);
+  const reviewed = await done(await start('plan', 'review-dynamic'));
+  assert.equal(reviewed.state, 'succeeded', JSON.stringify(reviewed.error));
+  const response = (await request('GET', '/plan')).json().data;
+  assert.deepEqual(response.draft, {});
+  assert.deepEqual(response.reviewedProposal.draft, draft);
+  assert.deepEqual(response.reviewedProposal.issues.map(({ path }) => path), ['/steps/0/actions/0/target', '/steps/0/actions/1/target']);
+  const turns = (await readTrace()).filter(({ event }) => event === 'turn-start-request');
+  assert.equal(turns.length, 2);
+  assert.ok(turns[0].threadId);
+  assert.equal(turns[0].threadId, turns[1].threadId);
 });
 
 test('旧条款接口保留提案、编辑令牌和方案失效规则', async (t) => {

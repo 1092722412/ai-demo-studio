@@ -1,12 +1,14 @@
 import {
   AiTaskError,
   type AiAdapter,
+  type ContextBundle,
   type AiEvent,
   type AiInput,
   type AiResult,
   type AiRuntime,
   type SystemDelivery,
 } from './ai/contracts.js';
+import { planObject, type Issue } from './plans.js';
 
 export type TaskState = 'queued' | 'running' | 'waiting_input' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 
@@ -22,7 +24,8 @@ export type TaskRuntimeDependencies = Omit<AiRuntime, 'signal' | 'emit' | 'await
 export type TaskServiceOptions = {
   adapter: AiAdapter;
   createRuntime(input: AiInput): TaskRuntimeDependencies | Promise<TaskRuntimeDependencies>;
-  checkSystem?(delivery: SystemDelivery, signal: AbortSignal): Promise<string[]>;
+  checkSystem?(delivery: SystemDelivery, signal: AbortSignal, preset: ContextBundle['uiPreset']): Promise<string[]>;
+  checkPlan?(input: AiInput, draft: Record<string, unknown>): Issue[];
   onEvent?(taskId: string, event: AiEvent): void | Promise<void>;
   maxEventBytes?: number;
 };
@@ -133,7 +136,8 @@ export class TaskService {
         },
         awaitPermission: (event) => this.awaitPermission(run, event),
       };
-      const result = await this.runWithSystemChecks(input, runtime);
+      const systemResult = await this.runWithSystemChecks(input, runtime);
+      const result = await this.runWithPlanCheck(input, runtime, systemResult);
       if (run.controller.signal.aborted) {
         this.finishError(run, new AiTaskError('TASK_CANCELLED', 'AI 任务已取消。'));
         return;
@@ -174,7 +178,7 @@ export class TaskService {
       await runtime.emit({ type: 'tool.started', callId, name: 'generation_check', label });
       let issues: string[];
       try {
-        issues = await checkSystem(result.delivery, runtime.signal);
+        issues = await checkSystem(result.delivery, runtime.signal, input.context.uiPreset);
       } catch (error) {
         runtime.signal.throwIfAborted();
         const summary = error instanceof Error ? error.message : '生成校验环境未能运行。';
@@ -197,6 +201,46 @@ export class TaskService {
       }
     }
     return result;
+  }
+
+  private async runWithPlanCheck(input: AiInput, runtime: AiRuntime, initial: AiResult): Promise<AiResult> {
+    const { adapter, checkPlan } = this.options;
+    const system = input.purpose === 'system' && input.context.scopeReview && initial.delivery?.kind === 'system'
+      ? initial.delivery : null;
+    if (!checkPlan || (!system && input.purpose !== 'plan')) return initial;
+
+    const draftFrom = (result: AiResult) => system
+      ? (result.delivery?.kind === 'system' ? result.delivery.planDraft : null)
+      : (result.delivery?.kind === 'plan' ? result.delivery.draft : null);
+    const inspect = async (draft: Record<string, unknown> | null | undefined, repair: boolean) => {
+      runtime.signal.throwIfAborted();
+      const callId = repair ? 'plan-check-2' : 'plan-check-1';
+      await runtime.emit({ type: 'tool.started', callId, name: 'plan_check', label: repair ? '复查修正后的方案' : '检查演示方案' });
+      const issues = draft ? checkPlan(input, draft) : [{ path: '/', code: 'PLAN_MISSING', message: 'AI 未交付方案草稿。' }];
+      await runtime.emit({ type: 'tool.finished', callId, ok: !issues.length,
+        summary: issues.length ? `发现 ${issues.length} 项方案问题` : '方案交付检查通过' });
+      return issues;
+    };
+
+    const original = draftFrom(initial);
+    const issues = await inspect(original, false);
+    if (!issues.length) return { ...initial, planIssues: issues };
+    try {
+      const repaired = await adapter.execute({
+        ...input, nativeSessionRef: initial.nativeSessionRef,
+        context: { ...input.context, currentPlan: original ?? input.context.currentPlan,
+          planFeedback: issues.map((issue) => describePlanIssue(issue, original)) },
+      }, runtime);
+      const draft = draftFrom(repaired);
+      if (!draft) return { ...initial, nativeSessionRef: repaired.nativeSessionRef, planIssues: issues };
+      const remaining = await inspect(draft, true);
+      return { ...(system ? initial : repaired), nativeSessionRef: repaired.nativeSessionRef, planIssues: remaining,
+        delivery: system ? { ...system, planDraft: draft } : { kind: 'plan', draft } };
+    } catch (error) {
+      runtime.signal.throwIfAborted();
+      if (error instanceof AiTaskError && !error.confirmedStopped) throw error;
+      return { ...initial, planIssues: issues };
+    }
   }
 
   private awaitPermission(
@@ -246,6 +290,15 @@ export class TaskService {
     if (!run) throw new AiTaskError('VALIDATION_FAILED', '找不到此 AI 任务。');
     return run;
   }
+}
+
+function describePlanIssue(issue: Issue, draft: Record<string, unknown> | null | undefined): string {
+  const location = /^\/steps\/(\d+)(?:\/actions\/(\d+)\/target)?(?:\/|$)/.exec(issue.path);
+  if (!location) return `${issue.path} ${issue.message}`;
+  const step = planObject(Array.isArray(draft?.steps) ? draft.steps[Number(location[1])] : null);
+  const action = planObject(Array.isArray(step?.actions) ? step.actions[Number(location[2])] : null);
+  const target = typeof action?.target === 'string' ? ` · 目标 ${action.target}` : '';
+  return `第 ${Number(location[1]) + 1} 步${target}（${issue.path}）${issue.message}`;
 }
 
 function isTerminal(state: TaskState): boolean {

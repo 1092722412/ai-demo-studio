@@ -48,6 +48,15 @@ a { color: var(--accent); }
 .projects button { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; width: 100%; text-align: left; border: 0; border-radius: 6px; padding: 8px; background: none; }
 .projects button:hover { background: var(--shade); }
 .projects small { width: 100%; color: var(--muted); }
+.project-menu-row { display: flex; align-items: center; gap: 2px; }
+.project-menu-row > button:first-child { min-width: 0; flex: 1; }
+.project-menu-row > .project-delete { width: 34px; min-width: 34px; justify-content: center; color: var(--danger, #a33); }
+.project-delete-dialog { width: min(420px, calc(100% - 32px)); padding: 22px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink); box-shadow: 0 16px 48px #142c3c33; }
+.project-delete-dialog::backdrop { background: #142c3c66; }
+.project-delete-dialog p { overflow-wrap: anywhere; }
+.project-delete-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.button.project-delete-confirm { background: var(--danger); border-color: var(--danger); color: white; }
+.scope-recommendation { margin: 6px 0; padding: 8px 10px; border-radius: 6px; background: var(--shade); color: var(--ink); }
 .sidebar nav { display: grid; gap: 6px; }
 .nav-item { display: flex; gap: 12px; align-items: center; text-align: left; padding: 10px 12px; min-height: 44px; border: 1px solid transparent; border-radius: 8px; background: transparent; white-space: nowrap; }
 .nav-item:hover { background: var(--shade); }
@@ -165,6 +174,12 @@ h2 { margin: 0; font-size: 18px; }
 .scope-question label { width: 100%; }
 .scope-detail textarea, .plan-step-details :is(input, textarea, select) { width: 100%; border-radius: 6px; padding: 6px 8px; border: 1px solid var(--field-line); background: var(--surface); color: var(--ink); }
 .scope-detail textarea, .plan-step-details textarea { resize: vertical; }
+.scope-view-filters { margin: 0 16px 10px; }
+.scope-batch { display: grid; gap: 10px; padding: 0 16px 14px; }
+.scope-batch-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.scope-batch .scope-question { margin: 0; overflow-wrap: anywhere; }
+.scope-batch h3 { margin: 0; color: var(--ink); }
+.scope-batch textarea { width: 100%; resize: vertical; border-radius: 6px; padding: 6px 8px; border: 1px solid var(--field-line); background: var(--surface); color: var(--ink); }
 .preview-version { margin: 0; padding: 9px 16px; border-bottom: 1px solid var(--warning-line); background: var(--warning-soft); color: var(--warning); border-radius: 11px 11px 0 0; }
 .project-context summary { padding: 10px 16px; cursor: pointer; color: var(--accent); }
 .project-context[open] > summary { border-bottom: 1px solid var(--line); }
@@ -247,30 +262,31 @@ h2 { margin: 0; font-size: 18px; }
 .settings-connection > button { margin-left: 12px; }
 .settings-body a { color: inherit; }
 .settings-body select { width: min(100%, 340px); }
+.settings-hub { display: grid; gap: 14px; min-width: 0; }
+.settings-hub-intro { display: grid; gap: 4px; padding: 2px 2px 0; }
+.settings-hub-intro h2 { margin: 0; font-size: 21px; }
+.settings-hub-intro p { margin: 0; color: var(--muted); font-size: 13px; }
+.settings-hub-tabs {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+  padding: 6px; border: 1px solid var(--line); border-radius: 11px; background: var(--track);
+}
+.settings-hub-tabs button {
+  display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 62px; padding: 9px 12px;
+  text-align: left; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer;
+}
+.settings-hub-tabs button > svg { flex: none; color: var(--accent); }
+.settings-hub-tabs button > span { display: grid; gap: 3px; min-width: 0; }
+.settings-hub-tabs strong { color: var(--ink); font-size: 14px; }
+.settings-hub-tabs small { color: var(--muted); font-size: 12px; line-height: 1.35; }
+.settings-hub-tabs button:hover { background: var(--surface); }
+.settings-hub-tabs button[aria-selected="true"] { border-color: var(--accent-line); background: var(--surface); box-shadow: 0 1px 3px #172b3a12; }
+.settings-hub-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.settings-hub [role="tabpanel"][hidden] { display: none; }
+.settings-connection-panel { margin: 0; }
 .recording-address-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 9px 12px; }
 .recording-address-row .button { min-height: 37px; }
 .recording-address-form p { margin: 8px 0 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .recording-address-form code { padding: 2px 4px; border-radius: 4px; background: var(--track); color: var(--ink); }
-.generation-rules { container-type: inline-size; }
-.generation-rule-grid {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
-  padding: 0 clamp(14px, 2.2vw, 30px) clamp(14px, 2.2vw, 30px);
-}
-.generation-rule { min-width: 0; border: 1px solid var(--line); border-radius: 10px; overflow: clip; }
-.generation-rule-heading {
-  display: flex; align-items: center; gap: 9px; padding: 13px 16px;
-  color: var(--accent); background: var(--subtle); border-bottom: 1px solid var(--line);
-}
-.generation-rule-heading svg { flex: none; }
-.generation-rule-heading h3 { margin: 0; color: var(--ink); font-size: 15px; }
-.generation-rule dl { margin: 0; padding: 3px 16px; }
-.generation-rule dl > div { display: grid; grid-template-columns: 4.5em minmax(0, 1fr); gap: 8px; padding: 9px 0; }
-.generation-rule dl > div + div { border-top: 1px solid var(--line); }
-.generation-rule dt { color: var(--muted); font-size: 13px; font-weight: 600; }
-.generation-rule dd { margin: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.55; }
-@container (max-width: 740px) {
-  .generation-rule-grid { grid-template-columns: minmax(0, 1fr); }
-}
 .presentation-settings { overflow: clip; }
 .presentation-heading { display: flex; align-items: center; gap: 14px; padding: 20px clamp(14px, 2.2vw, 30px) 16px; }
 .presentation-heading h2 { font-size: 22px; }
@@ -386,6 +402,8 @@ h2 { margin: 0; font-size: 18px; }
   .presentation-scene, .presentation-progress { width: min(100%, 530px); }
 }
 @media (max-width: 560px) {
+  .settings-hub-tabs { grid-template-columns: 1fr; gap: 4px; }
+  .settings-hub-tabs button { min-height: 52px; }
   .presentation-heading { flex-wrap: wrap; }
   .presentation-active { grid-auto-flow: column; align-items: center; justify-content: start; gap: 8px; margin-left: 0; }
   .presentation-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }

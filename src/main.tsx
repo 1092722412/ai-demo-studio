@@ -3,10 +3,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   ChevronDown, CircleAlert, CircleCheck, Film, Layers3, LoaderCircle,
-  MessageSquare, Monitor, Plus, ScanLine, Send, Settings, Sparkles, Square, X,
+  MessageSquare, Monitor, Plus, ScanLine, Send, Settings, Sparkles, Square, Trash2, X,
 } from 'lucide-react';
 import { api, isTaskActive } from './api';
-import type { Attachment, Message, Plan, Project, ProjectScope, Task, TaskEvent } from './api';
+import { demoUiPresetLabel } from '../shared/demo-ui-presets.mjs';
+import type { Attachment, Message, Plan, Project, ProjectScope, ScopeAnswer, Task, TaskEvent } from './api';
 import { SettingsPanel } from './SettingsPanel';
 import { HandoffPanel, handoffTaskName } from './HandoffPanel';
 import type { LocalPlanDraft } from './HandoffPanel';
@@ -141,8 +142,8 @@ function Conversation({
   </div>;
 }
 
-function SourcePreview({ projectId, sourceId, autoOpen, blocked, target, requirement }: {
-  projectId: string; sourceId: string; autoOpen: boolean; blocked: boolean; target?: string; requirement?: string;
+function SourcePreview({ projectId, sourceId, autoOpen, blocked, target, requirement, styleLabel }: {
+  projectId: string; sourceId: string; autoOpen: boolean; blocked: boolean; target?: string; requirement?: string; styleLabel?: string;
 }) {
   const [url, setUrl] = useState('');
   const [opening, setOpening] = useState(false);
@@ -171,6 +172,7 @@ function SourcePreview({ projectId, sourceId, autoOpen, blocked, target, require
   return <>
     <div className="panel-head preview-head">
       <h2 id="preview">系统预览</h2>
+      {styleLabel && <small>已发布风格　{styleLabel}</small>}
       <span className={url ? 'status ready' : 'status'}><i />{url ? '预览已启动' : '源码已登记'}</span>
       <div className="preview-actions">
         {!url && <button className="button secondary" type="button" disabled={opening || blocked}
@@ -207,6 +209,10 @@ function App() {
   const [view, setView] = useState<View>('build');
   const [buildStep, setBuildStep] = useState<BuildStep | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [projectToDelete, setProjectToDelete] = useState<Project | null>(null);
+  const [deletingProject, setDeletingProject] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+  const deleteDialog = useRef<HTMLDialogElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [planDrafts, setPlanDrafts] = useState<Record<string, LocalPlanDraft>>({});
@@ -228,6 +234,12 @@ function App() {
   const projectSource = project?.currentSourceId;
   const projectUpdated = project?.updatedAt;
   const analysisDone = task?.purpose === 'requirements' ? task.endedAt : null;
+
+  useEffect(() => {
+    const dialog = deleteDialog.current;
+    if (projectToDelete && dialog && !dialog.open) dialog.showModal();
+    if (!projectToDelete && dialog?.open) dialog.close();
+  }, [projectToDelete]);
 
   useEffect(() => {
     if (!projectId || view !== 'build') return;
@@ -448,8 +460,25 @@ function App() {
     updateAddress(null);
   }
 
+  async function deleteProject(item: Project) {
+    if (deletingProject) return;
+    setDeletingProject(true);
+    setDeleteError('');
+    try {
+      await api.deleteProject(item.id);
+      setProjects((current) => current.filter(({ id }) => id !== item.id));
+      setProjectToDelete(null);
+      setMenuOpen(false);
+      if (project?.id === item.id) newProject();
+    } catch (reason) {
+      setDeleteError(errorMessage(reason));
+    } finally {
+      setDeletingProject(false);
+    }
+  }
+
   async function submitMessage(text: string, currentProject: Project, conversationId?: string | null,
-    purpose: 'discuss' | 'requirements' | 'system' = 'discuss', scopeToken?: string) {
+    purpose: 'discuss' | 'requirements' | 'system' = 'discuss', scopeToken?: string, scopeAnswers?: ScopeAnswer[]): Promise<boolean> {
     const selection = selectedToken.current;
     const requestId = crypto.randomUUID();
     setSubmitting(true);
@@ -462,22 +491,24 @@ function App() {
         purpose,
         text,
         ...(scopeToken ? { scopeToken } : {}),
+        ...(scopeAnswers ? { scopeAnswers } : {}),
       });
       const updatedProject = { ...currentProject, currentConversationId: accepted.conversationId };
-      if (selection !== selectedToken.current) return;
+      if (selection !== selectedToken.current) return false;
       setProject(updatedProject);
       setProjects((items) => [updatedProject, ...items.filter((item) => item.id !== updatedProject.id)]);
       await refreshMessages(currentProject.id, accepted.conversationId);
       const nextTask = await api.getTask(accepted.taskId);
-      if (selection !== selectedToken.current) return;
+      if (selection !== selectedToken.current) return false;
       taskRef.current = nextTask;
       setTask(nextTask);
       setActivity([{ callId: null, label: '已发送给 Codex', status: 'running' }]);
       return true;
     } catch (reason) {
-      if (selection !== selectedToken.current) return;
+      if (selection !== selectedToken.current) return false;
       setError(errorMessage(reason));
       setActivity((items) => items.map((item) => item.status === 'running' ? { ...item, status: 'failed' } : item));
+      return false;
     } finally {
       if (selection === selectedToken.current) setSubmitting(false);
     }
@@ -671,7 +702,7 @@ function App() {
     const selection = selectedToken.current;
     setError('');
     setSubmitting(true);
-    setBuildStep('input');
+    if (scope?.enabled !== true) setBuildStep('input');
     try {
       if (requirementDraft !== current.brief) {
         current = await api.patchProject(current.id, { brief: requirementDraft });
@@ -679,13 +710,18 @@ function App() {
         setProject(current);
         setRequirementDraft(current.brief);
       }
-      await submitMessage('请根据项目描述、参考材料和对话分析演示需求，补充需求对应表。',
+      await submitMessage('请重新分析项目描述、参考材料、对话以及当前需求对应表。只返回新增或确需修正的条目，修正已有条目时保留原条目 ID，并按最新信息补全待确认项。',
         current, current.currentConversationId, 'requirements');
     } catch (reason) {
       if (selection === selectedToken.current) setError(errorMessage(reason));
     } finally {
       if (selection === selectedToken.current) setSubmitting(false);
     }
+  }
+
+  function answerScopeQuestions(answers: ScopeAnswer[]) {
+    if (!project || !scope || scopeDraft || submitting || isTaskActive(task?.state)) return;
+    void submitMessage('请根据本批补充信息更新需求表。', project, project.currentConversationId, 'requirements', scope.editToken, answers);
   }
 
   async function generateSystem(token: string) {
@@ -727,9 +763,13 @@ function App() {
         </button>
         {menuOpen && <div className="projects">
           <button onClick={newProject}><Plus size={15} /> 新建项目</button>
-          {projects.map((item) => <button key={item.id} onClick={() => void selectProject(item.id)}>
-            <span>{item.title}</span><small>{item.stage === 'requirements' ? '需求阶段' : item.stage}</small>
-          </button>)}
+          {projects.map((item) => <div className="project-menu-row" key={item.id}>
+            <button onClick={() => void selectProject(item.id)}>
+              <span>{item.title}</span><small>{item.stage === 'requirements' ? '需求阶段' : item.stage}</small>
+            </button>
+            <button className="project-delete" aria-label={`删除项目 ${item.title}`} title="删除项目"
+              onClick={() => { setDeleteError(''); setProjectToDelete(item); }}><Trash2 size={15} /></button>
+          </div>)}
         </div>}
       </div>
       <nav aria-label="工作台">
@@ -742,6 +782,24 @@ function App() {
       </nav>
       <div className="local"><i />本地工作台</div>
     </aside>
+
+    <dialog ref={deleteDialog} className="project-delete-dialog" aria-labelledby="project-delete-title"
+      aria-describedby="project-delete-description" onCancel={(event) => {
+        event.preventDefault();
+        if (!deletingProject) setProjectToDelete(null);
+      }}>
+      <h2 id="project-delete-title">删除项目</h2>
+      <p id="project-delete-description">将永久删除「{projectToDelete?.title}」及其全部项目文件。此操作无法撤销。</p>
+      {deleteError && <p className="notice" role="alert">{deleteError}</p>}
+      <div className="project-delete-actions">
+        <button type="button" className="button secondary" disabled={deletingProject}
+          onClick={() => setProjectToDelete(null)}>取消</button>
+        <button type="button" className="button project-delete-confirm" disabled={deletingProject || !projectToDelete}
+          onClick={() => { if (projectToDelete) void deleteProject(projectToDelete); }}>
+          {deletingProject ? '正在删除…' : '删除项目'}
+        </button>
+      </div>
+    </dialog>
 
     <main className="workspace">
       <header className="page-header">
@@ -821,12 +879,15 @@ function App() {
         </section>
         <div hidden={step !== 'review'}>
           {project && scope ? <ScopePanel key={project.id} projectId={project.id} scope={scope} plan={mappedPlan}
-            busy={active || submitting} briefChanged={changed} hasSource={Boolean(projectSource)} selectedId={selectedScopeId}
+            busy={active || submitting}
+            analysisStatus={task?.purpose === 'requirements' && task.state === 'succeeded'
+              ? '本轮需求分析已完成；如果表格未变化，表示没有发现需要新增或更正的条目。' : undefined}
+            briefChanged={changed} hasSource={Boolean(projectSource)} selectedId={selectedScopeId}
             onSelect={setSelectedScopeId} onPreview={showPreview} onDraftChange={setScopeDraft} onSaved={(next) => {
               setScopeData((previous) => ({ id: project.id, scope: next, plan: previous?.id === project.id ? previous.plan : null }));
               void refreshProject(project.id).catch((reason) => setError(errorMessage(reason)));
             }}
-            onAnalyze={() => void analyzeProject(project)} onGenerate={(token) => void generateSystem(token)}
+            onAnalyze={() => void analyzeProject(project)} onAnswers={answerScopeQuestions} onGenerate={(token) => void generateSystem(token)}
             onSteps={(id) => { setSelectedScopeId(id); setScopeJump({ id }); setView('handoff'); }} />
             : <section className="panel empty-stage" role="status">{error ? '需求范围暂时无法加载。' : '正在读取需求范围…'}</section>}
           {changed && <p className="draft-note">填写的需求有未保存修改。<button type="button" className="text-button"
@@ -837,6 +898,7 @@ function App() {
             {generating ? '正在生成新内容，可以继续查看上一版。'
               : '当前展示上一版。确认最新需求范围后，才能更新演示系统。'}</p>}
           {projectSource ? <SourcePreview key={project.id + '/' + projectSource} projectId={project.id} sourceId={projectSource}
+            styleLabel={demoUiPresetLabel(project.sourceUiPreset)}
             autoOpen={scoped || publishedSourceId === projectSource}
             target={matchingTarget}
             requirement={matchingTarget ? previewRequirement?.text : undefined}
@@ -846,6 +908,7 @@ function App() {
             <div className="empty-stage">
               <div className="stage-icon">{generating ? <LoaderCircle className="spin" size={34} /> : <Monitor size={34} />}</div>
               <strong>{generating ? '正在生成系统与录制方案初稿' : '系统预览尚未就绪'}</strong>
+              {generating && task?.uiPreset && <small>本次风格　{demoUiPresetLabel(task.uiPreset)}</small>}
               <span>{generating ? '完成后，可在这里试用演示系统。' : '可以按已确认的范围重新生成。'}</span>
             </div>
           </>}

@@ -201,10 +201,10 @@ export function createPreviewService(repository: StudioRepository,
         };
       });
     },
-    async retire(projectId: string) {
+    async retire(projectId: string, force = false) {
       if (closing) return;
       await serialize(projectId, async () => {
-        if (active.get(projectId)?.sourceId !== repository.getProject(projectId)?.currentSourceId) await stop(projectId);
+        if (force || active.get(projectId)?.sourceId !== repository.getProject(projectId)?.currentSourceId) await stop(projectId);
       });
     },
     async close() {

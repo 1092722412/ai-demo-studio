@@ -9,19 +9,20 @@
 | 要处理的任务 | 首先查看 | 关联入口或验证 |
 |---|---|---|
 | 工作台界面、需求三步导航、对话和统一活动 | `src/main.tsx`、`src/api.ts`、`src/useTaskEvents.ts` | `src/style.css` 定义项目菜单及各工作页的共享配色；[工作台设计](02-工作台设计.md) |
-| 项目/消息/任务 HTTP API、来源校验和 SSE | `server/http.ts`、`server/services/projects.ts`、`server/events.ts` | `test/http.test.mjs`、`test/events.test.mjs`、`test/conversation.test.mjs` |
+| 项目/消息/任务 HTTP API、来源校验和 SSE | `server/http.ts`、`server/services/projects.ts`、`server/events.ts` | 项目支持 `DELETE /api/v1/projects/:id`；活动任务时拒绝删除，关闭预览、清理项目目录并级联删除数据库记录。`test/http.test.mjs`、`test/events.test.mjs`、`test/conversation.test.mjs` |
 | 工作台启动、SQLite/TaskService 装配和静态资源 | `server/studio.mjs` 的 `createStudio` | `test/studio.test.mjs`；`npm start`、`启动工作台.cmd` |
 | Codex 启动、续聊、技能摘要与调用凭据核对 | `server/codex.mjs` 的 `generateWithCodex` | `server/mcp-brief.mjs` 注册 MCP 工具；[技能正文](../.agents/skills/bid-demo-system/SKILL.md) 随工程维护 |
 | 统一 AI 类型、Codex app-server 会话、事件、取消与任务状态 | `server/ai/contracts.ts`、`server/ai/codex-app-server.ts`、`server/ai/rpc-client.ts`、`server/tasks.ts` | `test/ai-adapter.test.mjs`、`test/task-service.test.mjs` 使用合成 app-server；HTTP 由 `studio.mjs` 装配 |
 | SQLite 表结构、项目目录、空库初始化与事务 | `server/store/schema.ts`、`server/store/repository.ts`、`server/index.ts` | `test/store.test.mjs`、`test/studio.test.mjs`；`npm run init:store` 在 `DEMO_STUDIO_DATA_DIR` 指定目录创建空库，不读取历史 `job.json` |
 | 表现方案与试听 | `server/settings.ts`、`src/PresentationSettings.tsx`、`public/voice-samples`、`server/services/artifact-jobs.ts` | GET/PUT `/api/v1/presentation-presets`；设置试听 GET `/voice-samples/:sample`，项目试听 POST `/api/v1/projects/:id/speech-preview`。`test/settings.test.mjs`、`test/studio.test.mjs` |
+| 演示系统外观 | `shared/demo-ui-presets.json`、`server/demo-ui-presets.ts`、`server/demo-ui-preview.mjs`、`src/DemoUiPresetSettings.tsx` | GET/PUT `/api/v1/demo-ui-preset`，PUT 使用 If-Match。`/demo-ui-preview` 用独立沙箱加载合成台账并与生成共享导航、分页和样式。仅颜色草稿通过消息更新已有预览。`test/settings.test.mjs` |
 | 录制标签的展示域名 | `server/recording-address.ts`、`scripts/recording-hosts.ps1`、`src/PresentationSettings.tsx` | GET/PUT `/api/v1/recording-address`，PUT 使用 If-Match。录制准备按需启动管理员辅助进程，保留原映射并临时配置 IPv4 回环。任务收尾或工作台退出时恢复。辅助进程意外退出后遗留的映射标记由下一次有授权的录制恢复。固定预览仅在活动观察会话内接受该域名与端口，Worker 仍直连回环。 |
 | 连接管理、探测及凭据 | `server/connections.ts`、`server/credentials.ts` | `/api/v1/connections` 的列出、创建、修改、探测及独立凭据删除。 `test/credentials.test.mjs` |
 | 上传、提取与需求来源 | `server/attachments.ts`、`server/services/artifact-jobs.ts`、`server/ai/context-mcp.mjs`、`server/ai/output-schemas.ts` | POST `/api/v1/projects/:id/attachments`，`read_attachment`，消息 `purpose=requirements`。 `test/attachments.test.mjs`、`test/ai-adapter.test.mjs` |
 | 历史条款兼容 | `server/requirements.ts`、`server/store/repository.ts` | GET/PUT `/api/v1/projects/:id/requirements`，PUT 要求 If-Match。 `test/system-publication.test.mjs` |
-| 需求对应表与确认 | `src/ScopePanel.tsx`、`server/scope.ts`、`server/store/repository.ts` | 列表与详情负责编辑、确认和打开关联页面；底部按状态提供确认或生成。工作台新建项目启用 `project_scope`。GET/PUT `/api/v1/projects/:id/scope`，PUT 用 If-Match，确认固定当前内容令牌。已有项目可显式启用。 `test/system-publication.test.mjs` |
+| 需求对应表与确认 | `src/ScopePanel.tsx`、`server/scope.ts`、`server/services/projects.ts`、`server/ai/codex-app-server.ts` | `POST /api/v1/projects/:id/messages` 的 `requirements` 任务接收一批 `scopeAnswers`，校验 `scopeToken` 和条目归属。结果须按原编号完整返回本批条目，才会在同一事务更新需求表。普通重新分析应用明确返回的新增或修正项。GET/PUT `/api/v1/projects/:id/scope`，PUT 用 If-Match，确认固定当前内容令牌。`test/http.test.mjs`、`test/system-publication.test.mjs` |
 | 对话、生成与当前源码 | `src/main.tsx`、`server/services/projects.ts`、`server/system-source.ts`、`server/spec.mjs`、`server/artifacts.ts` | 启用需求表时 `purpose=requirements` 写入待审条目，`purpose=system` 绑定已确认的 `scopeToken` 并同轮交付源码、预览目标和方案提案。未启用项目兼容历史对话发布路径。 `test/system-publication.test.mjs` |
-| 当前方案与 Codex 方案提案 | `server/plans.ts`、`server/ai/output-schemas.ts`、`server/ai/context-mcp.mjs` | GET/PUT `/api/v1/projects/:id/plan`，PUT 要求 If-Match。消息 `purpose=plan` 的提案在任务结果中返回。 `test/plans.test.mjs`、`test/ai-adapter.test.mjs` |
+| 当前方案与 Codex 方案提案 | `server/plans.ts`、`server/tasks.ts`、`server/ai/codex-app-server.ts` | GET/PUT `/api/v1/projects/:id/plan`，PUT 要求 If-Match。系统附带方案与 `purpose=plan` 提案由 `TaskService` 检查，使用同一原生会话最多修正一轮。原源码通过检查后只接受修正轮返回的方案。GET 返回按当前源码与方案版本绑定的核对提案及问题。`test/plans.test.mjs`、`test/task-service.test.mjs`、`test/system-publication.test.mjs` |
 | 录制准备与人工启动界面 | `src/HandoffPanel.tsx`、`src/main.tsx`、`src/api.ts`、`src/useTaskEvents.ts` | 「开始录制」提交当前 `planToken`、`scriptArtifactId` 和 `requestId`，任务 SSE 显示准备、采集和步骤进度。界面提供停止、原片播放和下载。 |
 | 正式录制和采集成果 | `server/recording.ts`、`server/recording-media.ts`、`server/recording-results.ts`、`server/workers.ts` | POST `/api/v1/projects/:id/recordings` 和通用任务取消接口。合成录制与 JSONL 协议见 `test/recording.test.mjs`。 |
 | 媒体编译、渲染和工程包 | `server/media.ts`、`server/media-timeline.ts`、`server/media-project.ts`、`workers/media.mjs`、`template/media/index.html` | 完整采集后调度，或 POST `/api/v1/projects/:id/renders`。`test/media.test.mjs`、`test/recording.test.mjs`。 |
@@ -34,7 +35,7 @@
 | 当前源码预览 | `server/preview.ts`、`server/http.ts`、`src/main.tsx` 的 `SourcePreview` | 加载当前源码时调用无请求体的 POST `/api/v1/projects/:id/preview`，成功返回 `data.previewUrl`。录制观察由 `template/recording-bridge.mjs`、`recording-host.js`、`recording-dom.js` 提供。`test/preview.test.mjs`、`test/recording-bridge.test.mjs`、`test/system-publication.test.mjs`。 |
 | 生成系统的运行与数据访问 | `template/generated-server.mjs` 提供沙箱页面与样例、状态 API | 固定模板进入源码 ZIP 的 `server.mjs`。`template/server.mjs`、`demo.mjs`、HTML/CSS 提供旧格式固定录入页面。 |
 
-新生成 ZIP 以清单的 `studioUi: 1` 加载随包冻结的组件和默认样式。旧 ZIP 保持原有业务资源和启动方式。组件校验在 AI 任务内进行，失败明细进入同一 Codex 会话的修复轮次。候选版本只在校验通过后进入现有源码发布事务。
+新生成 ZIP 以清单的 `studioUi: 1` 加载随包冻结的组件。可选 `uiPreset` 记录版本、配色和页面风格，候选校验与打包共用 `server/demo-ui-assets.mjs`。选择在任务登记事务中固定，首次读取全局默认，后续取当前源码成果的组合。没有预设的旧 ZIP 沿用原启动方式。组件校验在 AI 任务内进行，失败明细进入同一 Codex 会话的修复轮次。候选版本只在校验通过后进入现有源码发布事务。
 | 工作台启动、构建、依赖版本 | `启动工作台.cmd`、`scripts/find-codex.ps1`、`package.json` | Windows 启动时先从 PATH 查找 Codex CLI，再从当前 OpenAI.Codex 应用包解析路径并设置 `DEMO_STUDIO_CODEX`；`package-lock.json` 锁定依赖，`tsconfig.json` 配置前端类型检查，`tsconfig.server.json` 配置 NodeNext 后端编译 |
 
 ## 状态与数据边界
@@ -45,7 +46,7 @@
 - **Codex 会话恢复。** 原生线程恢复明确报告已有写入者时，适配器新建线程，通过项目上下文提供已保存的消息、方案和当前源码索引。任务成功后保存新线程引用。其他恢复错误按原错误流程处理。
 - **前端版本。** 本机进程启动时读取 `dist/index.html` 和页面引用的 JS、CSS。进程服务这一份资源，重新构建的前端随下次启动与后端路由一起加载。
 - **存储与事件。** `server/store/` 使用 Node 内置 `node:sqlite`，启用外键和 WAL。Repository 保存项目、条款、会话、消息、任务、事件、成果及 requestId 幂等键。SSE 按数据库游标续读，客户端按 seq 去重。启动时把中断的对话、系统生成和脚本打包标为 interrupted，并按文件状态收尾待发布 ZIP。工作台持有独立的 `instance.sqlite` 排他事务，避免同一数据根被多实例同时处理。
-- **项目目录。** `project_directory` 保存项目编号与目录名的映射。创建时按标题生成 Windows 兼容目录名，重名追加编号，之后编辑标题保留原目录路径。持有实例锁的启动流程将旧编号目录整体改名，活动任务或目录锁定会延至下次启动。成果保持项目内相对路径，预览、AI 工作目录和下载统一通过 Repository 解析。
+- **项目目录。** `project_directory` 保存项目编号与目录名的映射。创建时按标题生成 Windows 兼容目录名，重名追加编号，之后编辑标题保留原目录路径。持有实例锁的启动流程将旧编号目录整体改名，活动任务或目录锁定会延至下次启动。删除项目时先将已校验的项目目录重命名到项目根内的临时删除名，再级联删除数据库记录，最后递归移除目录；失败时恢复目录名。成果保持项目内相对路径，预览、AI 工作目录和下载统一通过 Repository 解析。
 - **文件安全。** 成果文件按项目归属查询，读取时要求 projectId 并校验真实路径位于所属项目目录。HTTP 写请求校验本地 Host 和同源 Origin，JSON 上限 1 MiB，附件 multipart 单文件上限 20 MiB。文件名由服务生成，原名只用于材料展示。上传先持久化原件，提取成功后才列入 AI 材料索引。失败可下载原件、查看任务原因。PDF 使用 PDF.js 页码，DOCX 使用 Mammoth 原文段落，TXT、Markdown、JSON、CSV 按 UTF-8 原文行号。提取限制为 800 万 UTF-16 代码单元和 10 万个位置，PDF 最多 1 万页，DOCX ZIP 声明解包大小上限 64 MiB。无文字的扫描件提示提供可读文本。
 - **连接与配置。** 连接表只保存凭据引用，真实密钥通过标准输入交给 Windows 凭据管理器，接口返回配置状态。连接被活动任务引用时拒绝修改。当前只有 Codex 接入任务执行，其他连接可登记。连接列表显示当前进程最近一次 probe，Codex 检查走 app-server 初始化。表现方案共用一个设置行及 If-Match 编辑令牌。方案启用后，后续脚本、录制和项目试听使用该配置。首次启用前沿用旧全局和项目设置，录制页继续从项目 settings GET 读取生效值。显示、采集和输入边界始终由服务注入。默认值见 [技术架构](03-技术架构.md)。
 - **试听与材料任务。** 设置页按当前草稿音色播放随前端发布的固定 MP3。项目试听以任务开始时的配置快照与选中讲解的当前文本生成音频成果，使用项目执行权。项目试听和录前配音优先使用 `DEMO_STUDIO_EDGE_TTS` 指定的可执行文件，其次查找项目内 `.runtime/speech`，最后使用 PATH。材料整理按本轮实际读到的工具原文校验引用，正文和引用作为附件需求摘要展示在对话中。

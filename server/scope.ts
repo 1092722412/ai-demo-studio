@@ -5,9 +5,9 @@ import type { ProjectRecord, ProjectScope, ScopeItem, StudioRepository } from '.
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
 const previewTarget = /^[A-Za-z][A-Za-z0-9_-]{0,59}$/;
 
-function scopeToken(project: ProjectRecord, items: ScopeItem[]) {
+export function scopeToken(project: ProjectRecord, items: ScopeItem[]) {
   return createHash('sha256').update(JSON.stringify([project.brief, items.map((item) => [
-    item.id, item.text, item.system, item.demonstration, item.outcome, item.origin, item.question, item.excluded,
+    item.id, item.text, item.system, item.demonstration, item.outcome, item.origin, item.question, item.recommendation, item.excluded,
     item.sourceRef && [item.sourceRef.artifactId, item.sourceRef.locator, item.sourceRef.quote],
   ])])).digest('hex');
 }
@@ -48,18 +48,20 @@ function normalizeItems(repository: StudioRepository, projectId: string, values:
     return { id, sourceRef, origin: old?.origin ?? (analysis ? 'analysis' : 'user'), excluded: item.excluded === true,
       text: fieldText(item.text, path + '/text', 12_000), system: fieldText(item.system, path + '/system', 2_000, true),
       demonstration: fieldText(item.demonstration, path + '/demonstration', 4_000, true),
-      outcome: fieldText(item.outcome, path + '/outcome', 4_000, true), question: fieldText(item.question, path + '/question', 2_000, true) };
+      outcome: fieldText(item.outcome, path + '/outcome', 4_000, true), question: fieldText(item.question, path + '/question', 2_000, true),
+      recommendation: fieldText(item.recommendation, path + '/recommendation', 2_000, true) };
   });
 }
 
 export function applyScopeAnalysis(repository: StudioRepository, projectId: string, values: unknown) {
   const scope = repository.getScope(projectId);
   if (!scope) return;
-  const proposed = normalizeItems(repository, projectId, values, [], true);
+  const proposed = normalizeItems(repository, projectId, values, scope.items, true);
   const comparable = (item: ScopeItem) => item.sourceRef
     ? JSON.stringify([item.sourceRef.artifactId, item.sourceRef.locator, item.sourceRef.quote]) : item.text.replace(/\s+/g, '');
   const existing = new Set(scope.items.flatMap((item) => [comparable(item), item.text.replace(/\s+/g, '')]));
-  const additions = proposed.filter((item) => {
+  const replacements = proposed.filter((item) => scope.items.some((old) => old.id === item.id));
+  const additions = proposed.filter((item) => !scope.items.some((old) => old.id === item.id)).filter((item) => {
     const key = comparable(item);
     const text = item.text.replace(/\s+/g, '');
     if (existing.has(key) || existing.has(text)) return false;
@@ -67,9 +69,11 @@ export function applyScopeAnalysis(repository: StudioRepository, projectId: stri
     existing.add(text);
     return true;
   });
-  if (additions.length) {
-    if (scope.items.length + additions.length > 200) throw new PlanError('VALIDATION_FAILED', '需求表最多支持 200 项。', 422, '/items');
-    repository.saveScope(projectId, { ...scope, items: [...scope.items, ...additions] });
+  if (additions.length || replacements.length) {
+    const replaced = new Map(replacements.map((item) => [item.id, item]));
+    const items = [...scope.items.map((item) => replaced.get(item.id) ?? item), ...additions];
+    if (items.length > 200) throw new PlanError('VALIDATION_FAILED', '需求表最多支持 200 项。', 422, '/items');
+    repository.saveScope(projectId, { items, confirmedToken: null });
   }
 }
 
@@ -84,7 +88,7 @@ export function createScopeService(repository: StudioRepository) {
     const scope = repository.getScope(projectId);
     const items = scope?.items ?? repository.listRequirements(projectId).map((item): ScopeItem => ({
       id: item.id, text: item.text, outcome: item.outcome, sourceRef: item.sourceRef,
-      origin: 'analysis', excluded: false, system: '', demonstration: '', question: '',
+      origin: 'analysis', excluded: false, system: '', demonstration: '', question: '', recommendation: '',
     }));
     const editToken = scopeToken(project, items);
     const binding = sourceScope(repository, projectId);
@@ -133,6 +137,7 @@ export function sourceScope(repository: StudioRepository, projectId: string) {
   return { token: typeof metadata?.scopeToken === 'string' ? metadata.scopeToken : null,
     items: Array.isArray(input?.scopeItems) ? input.scopeItems as ScopeItem[] : [],
     proposal: planObject(result?.planDraft),
+    proposalIssues: Array.isArray(result?.planIssues) ? result.planIssues as Issue[] : undefined,
     previewTargets: (planObject(metadata?.previewTargets) ?? {}) as Record<string, string> };
 }
 

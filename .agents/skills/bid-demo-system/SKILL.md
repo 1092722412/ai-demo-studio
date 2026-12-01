@@ -44,6 +44,14 @@ description: 根据技术规范、评分标准和已确认的实施计划，搭�
 
 工作台以临时数据和独立浏览器执行发布前检查。收到失败明细时，在当前生成任务中修正完整候选版本，并保持原有业务范围、适用的方案和稳定标识。
 
+### 演示系统风格
+
+`get_demo_brief` 返回 `uiPreset` 时，把业务页面放进唯一的 `<div data-demo-shell>`。导航使用外壳直属 `<nav>`，可用 `<span data-demo-brand>` 标记系统名。业务内容放进外壳直属 `<main>`，多页面继续以 `data-studio-panel` 标记。工作台根据预设设置左侧或顶部导航。单页面可只提供内容区。
+
+- 页头操作区用 `data-demo-actions`，筛选区用 `data-demo-filters`，紧凑工作台可将筛选并入页头。主次操作按钮分别用 `data-demo-primary` 和 `data-demo-secondary`，独立面板用 `data-demo-surface`。按钮保留清晰文字或可访问名称。业务表格可置于 `data-demo-table` 容器以支持窄宽滚动。
+- `list-detail` 适用时，把列表和详情放进 `data-demo-split`。`card-list` 适合展示记录摘要，容器使用唯一 ID 和 `data-studio-cards`，初始化 `DemoUI.cardPagination(container, { pageSize: 5 })`，通过 `setItems(items)` 提交互不重复的 `article` 或 `li` 节点。宽列台账、查询结果和差异对照需要逐列比较时继续使用原生表格和表格分页。
+- 业务专用 CSS 可使用预设的 `--demo-canvas`、`--demo-surface`、`--demo-ink`、`--demo-muted`、`--demo-line`、`--demo-accent`、`--demo-on-accent`、`--demo-soft`、`--demo-focus`、`--demo-success`、`--demo-warning`、`--demo-danger`。导航位置、分页显示及按钮形态由固定样式提供。`uiPreset` 为空时沿用已有系统的外观和本节前述组件约定。
+
 ## 核验接口交互
 
 - 需要展示请求时，使用浏览器实际发出的 HTTP 请求，在 F12 核对触发动作、请求路径和响应。若明确要求仅新增模拟交互，先记录原按钮行为、业务请求、页面数据及状态，新增请求独立执行，其失败也应保持原操作可用。按不同路径核对约定数量，在接口或交付说明标清模拟范围。数量和路径由当前项目确定。

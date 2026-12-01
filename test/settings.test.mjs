@@ -43,6 +43,38 @@ test('空库的全局和项目设置均自动解析完整默认配置，旧空�
     { voice: 'zh-CN-XiaoxiaoNeural', rate: '+10%', pitch: '+0Hz', volume: '+0%' });
 });
 
+test('演示系统配色与页面风格独立保存并拒绝无效选项和旧令牌', async (t) => {
+  const { app, root } = await fixture(t);
+  const url = '/api/v1/demo-ui-preset';
+  const initial = await injectHttp(app, { method: 'GET', url });
+  assert.equal(initial.statusCode, 200, initial.body);
+  const { paletteId, styleId } = initial.json().data;
+  assert.deepEqual({ paletteId, styleId }, { paletteId: 'blue-white', styleId: 'classic-ledger' });
+  const selected = { paletteId: 'mint', styleId: 'list-detail' };
+  const save = (payload, token) => injectHttp(app, { method: 'PUT', url, payload,
+    headers: token ? { 'if-match': token } : {} });
+  assert.equal((await save(selected)).statusCode, 428);
+  assert.equal((await save({ ...selected, styleId: 'unknown' }, initial.headers.etag)).statusCode, 422);
+  assert.equal((await save({ ...selected, extra: true }, initial.headers.etag)).statusCode, 422);
+  const saved = await save(selected, initial.headers.etag);
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal((await save({ ...selected, paletteId: 'dark' }, initial.headers.etag)).statusCode, 409);
+  const reopened = await initializeStore(root);
+  try { assert.deepEqual(reopened.getSettings('demo-ui-preset').values, selected); }
+  finally { reopened.close(); }
+});
+
+test('风格预览只接受目录内的布局并以单独沙箱提供合成样例', async (t) => {
+  const { read } = await fixture(t);
+  const frame = await read('/demo-ui-preview?style=list-detail');
+  assert.equal(frame.statusCode, 200, frame.body);
+  assert.match(frame.headers['content-security-policy'], /^sandbox allow-scripts; default-src 'none';/);
+  const nonce = /script-src 'nonce-([^']+)'/.exec(frame.headers['content-security-policy'])[1];
+  assert.ok(frame.body.includes(`<script nonce="${nonce}">`));
+  assert.match(frame.body, /data-demo-style="list-detail"/);
+  assert.equal((await read('/demo-ui-preview?style=unknown')).statusCode, 422);
+});
+
 test('录制域名可保存和清除，拒绝完整网址、数字 IP 和端口', async (t) => {
   const { app, repository } = await fixture(t);
   const url = '/api/v1/recording-address';

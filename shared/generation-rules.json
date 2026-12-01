@@ -10,8 +10,8 @@
   {
     "id": "pagination",
     "title": "业务数据表统一分页",
-    "component": "DemoUI.pagination",
-    "scope": "管理列表和查询结果表，包括配置差异。固定字段详情表可声明例外。",
+    "component": "DemoUI.pagination / DemoUI.cardPagination",
+    "scope": "管理列表、查询结果表和记录摘要卡片。配置差异使用表格，固定字段详情表可声明例外。",
     "check": "有零条或一页数据时仍显示总数、页码和翻页按钮。以合成记录核对翻页、首尾禁用、表格行变化和筛选数据更新后返回第一页。",
     "styling": "分页栏颜色、字号、间距、圆角和对齐方式可以通过 CSS 调整。"
   }

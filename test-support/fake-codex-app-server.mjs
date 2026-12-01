@@ -128,7 +128,7 @@ lines.on('line', (line) => {
     threadId = requestedThread;
     if (mode === 'start-error') send({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'synthetic start race' } });
     else respond(message, { turn: { id: turnId, status: 'inProgress' } });
-    trace({ event: 'turn-start-request', turnId, outputSchema: message.params.outputSchema });
+    trace({ event: 'turn-start-request', turnId, threadId, outputSchema: message.params.outputSchema });
     setImmediate(() => {
       notify('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } });
       notify('unknown/future-event', { threadId, turnId });
@@ -144,6 +144,9 @@ lines.on('line', (line) => {
         } });
       } else if (mode === 'invalid-output') {
         void finishTurn('completed', '{"reply":"这不是有效交付"}');
+      } else if (mode === 'schema-rejected') {
+        notify('turn/completed', { threadId, turn: { id: turnId, status: 'failed',
+          error: { message: "Invalid schema for response_format 'codex_output_schema': Missing 'id'." } } });
       } else {
         void finishTurn('completed');
       }

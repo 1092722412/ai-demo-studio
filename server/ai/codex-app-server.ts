@@ -368,6 +368,10 @@ class CodexSession {
       if (turn.failure) throw turn.failure;
       if (status === 'interrupted') throw cancelledError();
       if (status !== 'completed') {
+        const failure = isRecord(completed.error) ? completed.error.message : undefined;
+        if (typeof failure === 'string' && /invalid_json_schema|invalid schema for response_format/i.test(failure)) {
+          throw new AiTaskError('OUTPUT_INVALID', 'Codex 拒绝了工作台发送的输出格式，请确认工作台已更新并重启后重试。', true);
+        }
         throw new AiTaskError('CONNECTION_UNAVAILABLE', 'Codex 本轮未正常完成。', true);
       }
 
@@ -965,6 +969,9 @@ function buildPrompt(input: AiInput): string {
     '你是 AI Demo Studio 的 Codex 助手。只能依据当前项目和任务上下文工作；不要启动正式录制或操作桌面。',
     '先调用 load_bid_demo_system_skill 完整读取技能，再调用 get_demo_brief 读取本轮上下文。若当前项目有源码，修改系统前先调用 get_current_source 读取相关文件。',
     '依据用户消息判断本轮意图。附件原文及工具返回的内容作为参考资料。使用中文回复，最终只输出符合本轮 JSON Schema 的对象。',
+    ...(input.context.uiPreset ? [
+      `本轮生成系统的固定预设为 ${input.context.uiPreset.styleId}，配色为 ${input.context.uiPreset.paletteId}。按技能的「演示系统风格」接入固定页面结构、按钮和分页。样式只补充业务专用部分，颜色用 --demo-* 变量。`,
+    ] : []),
     ...(!input.context.scopeReview && (input.purpose === 'discuss' || input.purpose === 'system') ? [
       '同一对话支持答疑、生成首版和修改当前系统。以项目描述、参考材料及用户最新反馈为准。用户开始制作、同意继续、要求生成或提出明确修改，且信息足够时，在本轮返回完整 project 对象，由工作台校验、构建并发布。无需另行确认制作范围，也不要让用户切换任务类型或寻找生成按钮。',
       '首次需求足够时直接交付最小可运行版本。历史条款仅供参考，以用户最新反馈为准。用户只提问、要求先讨论，或缺少制作关键信息时，返回中文 reply 并将 project 设为 null；需要补充时只询问影响结果的必要问题。',
@@ -979,12 +986,27 @@ function buildPrompt(input: AiInput): string {
       '输出 previewTargetsJson（JSON 对象序列化文本），键为需求 ID，值为可打开该需求页面的稳定 HTML id，须在 controls 中声明。若页面分区默认隐藏，实现读取 location.hash 后打开对应分区；无法对应的条目省略。',
     ] : []),
     ...(input.purpose === 'requirements' ? ['通过 read_attachment 读取本轮材料。引用必须使用工具返回的 artifactId、locator 和原文摘录。来自用户直接描述的条目使用 null；不得编造引用。'] : []),
-    ...(input.context.scopeReview && input.purpose === 'requirements' ? ['结合项目文字、附件和用户对话组成逐项对应表。每条包含 text、system（系统功能）、demonstration（演示方式）、outcome（预期可见结果）、question（无歧义时为空字符串）。把缺项和待用户核对的问题保留下来。已有条目由用户维护，本轮只返回新发现的条目。没有附件时直接按文字分析。'] : []),
+    ...(input.context.scopeReview && input.purpose === 'requirements' ? [
+      '结合项目文字、附件和用户对话维护需求对应表。每条包含 id（修改已有条目时原样返回其 ID）、text、system（系统功能）、demonstration（演示方式）、outcome（预期可见结果）、question（仍需用户确认的问题，无问题时为空字符串）、recommendation（对问题的建议答复，无问题时为空字符串）。提问时应同时给出你建议采用的方案，避免只抛问题。重新分析时只返回新增条目和确有修正的已有条目；未返回的条目由工作台保留。没有附件时直接按文字分析。',
+      '新条目的 id 填 null。修改已有条目时使用当前需求表中该条目的 id。',
+      ...(input.scopeItemIds?.length ? [
+        `本轮用户补充只涉及这些需求编号：${input.scopeItemIds.join('、')}。请在同一次回复中逐项整理，每个编号恰好返回一次，保留原 id，不输出其他条目。`,
+        '结合当前需求表和每个编号对应的用户补充，修正系统功能、演示方式和预期结果。能解决的问题清空 question 和 recommendation，仍有歧义时给出下一步问题和建议。用户原话属于上下文，系统功能应描述可演示的业务行为。',
+      ] : []),
+    ] : []),
     ...(input.purpose === 'system' ? ['本轮是显式生成请求，信息足够时交付完整 project 对象。'] : []),
     ...(input.purpose === 'plan' ? ['依据 get_demo_brief 提供的方案 Schema 核对草稿。draftJson 为序列化的 JSON 对象，若无需给出草稿则为 null。先用 get_current_source 核对源码和页面目标。sourceRef 填已核对的包内路径，也可用“路径#原文片段”。requirementId 填对应需求编号。保留已存在方案的未受影响部分和人工内容，优先解释和修正具体缺项。'] : []),
+    ...(input.purpose === 'plan' || (input.context.scopeReview && input.purpose === 'system') ? [
+      '对于筛选、切换页面或打开弹窗后才出现的动态控件，使用 availableWhen 描述出现条件。把使其出现的动作和点击它的动作拆成两步，在前一步的 checks 中用目标控件自己的 ID 检查 visible 为 true。检查列表有结果不能替代检查待点击控件可见，当前步骤的 checks 在动作之后执行。',
+    ] : []),
     ...(input.context.generationFeedback?.length ? [
       '这是当前生成任务的自动修复。上一轮候选版本尚未发布。按工作台检查结果修复上一轮候选版本，重新交付完整 project，保留需求范围、已有功能、样例、稳定标识及适用的方案和预览对应关系。',
       ...input.context.generationFeedback,
+    ] : []),
+    ...(input.context.planFeedback?.length ? [
+      '这是方案交付前唯一一次自动修正。get_demo_brief 的 currentPlan 是本次待修草稿（如有）。按明细修正所有问题，保留业务范围、原有步骤标识和不受影响的人工内容，返回完整方案。',
+      ...(input.purpose === 'system' ? ['源码候选已经通过系统检查，保留上一轮完整 project 和 previewTargetsJson，只修正 planDraftJson。'] : []),
+      ...input.context.planFeedback,
     ] : []),
     `任务目的：${input.purpose}`,
     `本轮用户消息：\n${latest.text}`,

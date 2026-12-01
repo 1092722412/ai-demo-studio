@@ -39,26 +39,53 @@
   }
 
   function createPagination(table, { pageSize = 10 } = {}) {
-    if (!(table instanceof HTMLTableElement) || !table.id || table.tBodies.length !== 1 || pagination.has(table)
-      || !Number.isInteger(pageSize) || pageSize < 5 || pageSize > 50) {
-      throw new TypeError('分页需要带唯一 ID、单个 tbody 的表格，每页 5 至 50 条。');
+    if (!(table instanceof HTMLTableElement) || table.tBodies.length !== 1) {
+      throw new TypeError('表格分页需要单个 tbody。');
     }
-    const body = table.tBodies[0];
+    const setRows = createPager(table, table.tBodies[0], pageSize, 'tr');
+    return Object.freeze({ setRows });
+  }
+
+  function createCardPagination(container, { pageSize = 10 } = {}) {
+    if (!(container instanceof HTMLElement) || !container.hasAttribute('data-studio-cards') || container.matches('table')) {
+      throw new TypeError('卡片分页需要声明 data-studio-cards 的容器。');
+    }
+    const setItems = createPager(container, container, pageSize, 'article, li');
+    return Object.freeze({ setItems });
+  }
+
+  function createPager(container, body, pageSize, itemSelector) {
+    if (!container.id || document.getElementById(container.id) !== container || pagination.has(container)
+      || !Number.isInteger(pageSize) || pageSize < 5 || pageSize > 50) {
+      throw new TypeError('分页需要带唯一 ID 的容器，每页 5 至 50 条。');
+    }
+    const style = document.body.dataset.demoStyle;
     const footer = document.createElement('div');
     footer.className = 'studio-pagination';
     footer.setAttribute('role', 'group');
     footer.setAttribute('aria-label', '分页');
     const status = document.createElement('span');
     status.setAttribute('role', 'status');
+    status.className = 'studio-page-status';
     const previous = document.createElement('button');
     const next = document.createElement('button');
     previous.type = next.type = 'button';
-    previous.textContent = '上一页';
-    next.textContent = '下一页';
-    previous.setAttribute('aria-controls', table.id);
-    next.setAttribute('aria-controls', table.id);
-    footer.append(status, previous, next);
-    table.after(footer);
+    previous.className = 'studio-page-prev';
+    next.className = 'studio-page-next';
+    const arrows = style === 'filter-panel' || style === 'compact-workbench';
+    const cards = style === 'card-list' && body === container;
+    previous.textContent = arrows ? '‹' : cards ? '← 上一组' : '上一页';
+    next.textContent = arrows ? '›' : cards ? '下一组 →' : '下一页';
+    if (arrows) {
+      previous.setAttribute('aria-label', '上一页');
+      next.setAttribute('aria-label', '下一页');
+    }
+    previous.setAttribute('aria-controls', container.id);
+    next.setAttribute('aria-controls', container.id);
+    if (style && style !== 'classic-ledger') footer.append(previous, status, next);
+    else footer.append(status, previous, next);
+    if (style === 'list-detail') container.before(footer);
+    else container.after(footer);
 
     let rows = [];
     let page = 1;
@@ -72,10 +99,11 @@
       next.disabled = page === pageCount;
     }
 
-    function setRows(value) {
-      if (!Array.isArray(value) || value.some((row) => !(row instanceof HTMLTableRowElement))
+    function setItems(value) {
+      if (!Array.isArray(value) || value.some((row) => !(row instanceof HTMLElement) || !row.matches(itemSelector)
+        || row.contains(container))
         || new Set(value).size !== value.length) {
-        throw new TypeError('分页数据须为互不重复的表格行。');
+        throw new TypeError('分页数据须为互不重复的记录节点。');
       }
       rows = [...value];
       page = 1;
@@ -84,13 +112,13 @@
 
     previous.addEventListener('click', () => { page -= 1; render(); });
     next.addEventListener('click', () => { page += 1; render(); });
-    pagination.set(table, { body, footer, status, previous, next, pageSize, setRows,
+    pagination.set(container, { body, footer, status, previous, next, pageSize, setItems,
       read: () => ({ rows, page }) });
     render();
-    return Object.freeze({ setRows });
+    return setItems;
   }
 
-  Object.defineProperty(window, 'DemoUI', { value: Object.freeze({ pagination: createPagination }) });
+  Object.defineProperty(window, 'DemoUI', { value: Object.freeze({ pagination: createPagination, cardPagination: createCardPagination }) });
   initializeNavigation();
   // 仅校验实例挂载检查器。正式预览和交付页不加载检查代码。
   window.__studioRunGenerationCheck?.({ navigation, pagination, pages, showPage });

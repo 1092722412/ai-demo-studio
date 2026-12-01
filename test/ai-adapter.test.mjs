@@ -165,6 +165,23 @@ test('requirements 使用独立原生输出 Schema，保留已读取的原文引
   assert.deepEqual(started.outputSchema.required, ['reply', 'items']);
 });
 
+test('新项目需求分析使用完整的 Codex 严格输出格式，允许新条目没有 ID', async (t) => {
+  const input = makeInput({ purpose: 'requirements', context: { scopeReview: true } });
+  const item = { id: null, text: '合成需求', sourceRef: null, system: '审批页面', demonstration: '提交申请',
+    outcome: '显示审批状态', question: '由谁审批？', recommendation: '由部门负责人审批' };
+  const { adapter, dataRoot, traceFile } = await createAdapter('success', input, {
+    FAKE_CODEX_OUTPUT: JSON.stringify({ reply: '已起草需求。', items: [item] }),
+  });
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  const result = await adapter.execute(input, makeRuntime(input, []));
+  const started = (await trace(traceFile)).find((entry) => entry.event === 'turn-start-request');
+  const schema = started.outputSchema.properties.items.items;
+  assert.deepEqual([...schema.required].sort(), Object.keys(schema.properties).sort());
+  assert.deepEqual(schema.properties.id.type, ['string', 'null']);
+  const { id, ...row } = item;
+  assert.deepEqual(result.delivery.items, [{ ...row, confirmed: false }]);
+});
+
 test('plan 使用原生草稿 Schema；有当前源码时须取得读取记录', async (t) => {
   const input = makeInput({ purpose: 'plan' });
   const draft = { description: '合成方案草稿' };
@@ -224,6 +241,14 @@ test('turn/start 返回错误但同一 thread 的 turn/started 到达时，以�
   t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
   const result = await adapter.execute(input, makeRuntime(input, []));
   assert.equal(result.reply, '已根据当前需求完成。');
+});
+
+test('Codex 拒绝输出格式时返回具体提示', async (t) => {
+  const input = makeInput({ purpose: 'requirements', context: { scopeReview: true } });
+  const { adapter, dataRoot } = await createAdapter('schema-rejected', input);
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  await assert.rejects(adapter.execute(input, makeRuntime(input, [])), { code: 'OUTPUT_INVALID',
+    message: 'Codex 拒绝了工作台发送的输出格式，请确认工作台已更新并重启后重试。' });
 });
 
 test('最终结构化输出缺字段时拒绝交付', async (t) => {

@@ -27,3 +27,19 @@ test('生成校验在浏览器检查导航、分页与表格内容', async () =>
   assert.deepEqual((await checkGeneratedSystem({ ...candidate,
     css: '.studio-pagination{display:none}' }, signal)).map(({ rule }) => rule), ['pagination']);
 });
+
+test('卡片分页复用页码、禁用状态和筛选复位，隐藏控件仍会阻止发布', async () => {
+  const signal = new AbortController().signal;
+  const preset = { version: 1, paletteId: 'mint', styleId: 'card-list' };
+  const body = candidate.body.replace(/<table.*<\/table>/, '<div id="records" data-studio-cards></div>');
+  const cards = { ...candidate, body: `<div data-demo-shell>${body}</div>`,
+    script: `const pager = DemoUI.cardPagination(document.getElementById('records'), { pageSize: 5 });
+      pager.setItems(Array.from({ length: 12 }, (_, i) => {
+        const card = document.createElement('article'); card.textContent = '记录 ' + (i + 1); return card;
+      }));` };
+  assert.deepEqual(await checkGeneratedSystem(cards, signal, preset), []);
+  const broken = await checkGeneratedSystem({ ...cards, css: '.studio-pagination { display: none !important }' }, signal, preset);
+  assert.deepEqual(broken.map(({ rule, element }) => [rule, element]), [['pagination', 'records']]);
+  assert.deepEqual((await checkGeneratedSystem({ ...cards, script: '' }, signal, preset)).map(({ rule }) => rule), ['pagination']);
+  assert.deepEqual((await checkGeneratedSystem({ ...cards, body }, signal, preset)).map(({ rule }) => rule), ['navigation']);
+});

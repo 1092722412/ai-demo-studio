@@ -1,0 +1,19 @@
+{
+  "defaults": { "paletteId": "blue-white", "styleId": "classic-ledger" },
+  "palettes": [
+    { "id": "blue-white", "label": "蓝白", "colors": { "canvas": "#eff4fa", "surface": "#ffffff", "ink": "#182e4c", "muted": "#465c74", "line": "#c4d1e2", "accent": "#1c4e99", "on-accent": "#ffffff", "soft": "#e0ebfa", "focus": "#1c4e99", "success": "#186249", "warning": "#805008", "danger": "#982f45" } },
+    { "id": "mint", "label": "薄荷", "colors": { "canvas": "#eef8f4", "surface": "#ffffff", "ink": "#153b32", "muted": "#43675d", "line": "#b9d9ce", "accent": "#0d6b52", "on-accent": "#ffffff", "soft": "#dcf3e9", "focus": "#0d6b52", "success": "#186249", "warning": "#805008", "danger": "#982f45" } },
+    { "id": "industrial-blue", "label": "蓝灰", "colors": { "canvas": "#ecf1f4", "surface": "#ffffff", "ink": "#213743", "muted": "#4c6470", "line": "#c2cfd7", "accent": "#305b77", "on-accent": "#ffffff", "soft": "#e2edf4", "focus": "#305b77", "success": "#186249", "warning": "#805008", "danger": "#982f45" } },
+    { "id": "amber", "label": "暖砂", "colors": { "canvas": "#f8f1e7", "surface": "#fffdf8", "ink": "#403326", "muted": "#68574a", "line": "#dbcbba", "accent": "#8b470e", "on-accent": "#ffffff", "soft": "#f3e3ce", "focus": "#8b470e", "success": "#186249", "warning": "#805008", "danger": "#982f45" } },
+    { "id": "violet", "label": "淡紫", "colors": { "canvas": "#f3f0fa", "surface": "#ffffff", "ink": "#31254b", "muted": "#5f5275", "line": "#d6cde7", "accent": "#60439e", "on-accent": "#ffffff", "soft": "#ece4fc", "focus": "#60439e", "success": "#186249", "warning": "#805008", "danger": "#982f45" } },
+    { "id": "dark", "label": "深色", "colors": { "canvas": "#142230", "surface": "#1c2d3d", "ink": "#ecf5fc", "muted": "#b7cbdc", "line": "#50687b", "accent": "#87e1ea", "on-accent": "#142230", "soft": "#2b4859", "focus": "#87e1ea", "success": "#8ee3ba", "warning": "#ffd394", "danger": "#ffb6c4" } }
+  ],
+  "styles": [
+    { "id": "classic-ledger", "label": "经典台账", "navigation": "side", "description": "完整侧栏和表格，表尾使用独立文字翻页按钮。" },
+    { "id": "compact-workbench", "label": "紧凑工作台", "navigation": "side", "description": "窄侧栏、紧凑表格和一体式箭头分页。" },
+    { "id": "filter-panel", "label": "筛选面板", "navigation": "side", "description": "独立筛选区和胶囊按钮，底部居中显示圆形翻页。" },
+    { "id": "full-width-table", "label": "通栏表格", "navigation": "top", "description": "全宽表格和描边主按钮，分页控制分居页脚两端。" },
+    { "id": "list-detail", "label": "列表与详情", "navigation": "top", "description": "左侧列表、右侧详情，列表顶部使用文字翻页。" },
+    { "id": "card-list", "label": "卡片列表", "navigation": "top", "description": "卡片展示记录摘要，底部用长按钮按组翻页。" }
+  ]
+}

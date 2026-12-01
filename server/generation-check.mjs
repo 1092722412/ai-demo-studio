@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGeneratedServer } from '../template/generated-server.mjs';
+import { readDemoUiAssets } from './demo-ui-assets.mjs';
 
 const timeoutMs = 20_000;
 
@@ -38,7 +39,7 @@ async function stopBrowser(child, closed) {
   await closed;
 }
 
-export async function checkGeneratedSystem(project, signal) {
+export async function checkGeneratedSystem(project, signal, uiPreset) {
   signal.throwIfAborted();
   const browser = generationCheckBrowser();
   if (!browser) throw new Error('找不到用于生成校验的 Edge 或 Chrome。可通过 DEMO_STUDIO_CHECK_BROWSER 指定路径。');
@@ -50,17 +51,16 @@ export async function checkGeneratedSystem(project, signal) {
     const token = randomUUID();
     const { promise, resolve: report } = Promise.withResolvers();
     const template = (name) => readFile(new URL('../template/' + name, import.meta.url), 'utf8');
-    const [script, ui, uiCss] = await Promise.all(['check-demo-ui.js', 'demo-ui.js', 'demo-ui.css'].map(template));
+    const [script, ui] = await Promise.all([template('check-demo-ui.js'), readDemoUiAssets(uiPreset)]);
     await mkdir(join(directory, 'seed'));
     await Promise.all(Object.entries({
-      'manifest.json': JSON.stringify({ title: project.title, studioUi: 1 }),
+      'manifest.json': JSON.stringify({ title: project.title, studioUi: 1, uiPreset }),
       'page.html': project.body,
       'style.css': project.css,
       'app.js': project.script,
       'seed/data.json': project.seedJson,
       'seed/state.json': project.stateJson,
-      'demo-ui.js': ui,
-      'demo-ui.css': uiCss,
+      ...ui,
     }).map(([file, content]) => writeFile(join(directory, file), content)));
     // 浏览器执行工作台内置检查器。令牌仅在检查脚本的闭包内使用。
     const verification = { token, report, script: `(${script.trim()})((() => {

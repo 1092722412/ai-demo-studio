@@ -4,11 +4,13 @@ import { strToU8, zipSync } from 'fflate';
 import type { ArtifactFile } from './artifacts.js';
 import type { SystemDelivery } from './ai/contracts.js';
 import { PlanError } from './plans.js';
+import { readDemoUiAssets } from '../server/demo-ui-assets.mjs';
+import type { DemoUiSnapshot } from '../shared/demo-ui-presets.mjs';
 
 const adapterId = 'generated-local-node';
 export const generatedStateLimit = 128_000;
 
-export async function buildSystemSource(delivery: SystemDelivery): Promise<ArtifactFile> {
+export async function buildSystemSource(delivery: SystemDelivery, uiPreset?: DemoUiSnapshot | null): Promise<ArtifactFile> {
   const validator = new URL('../server/spec.mjs', import.meta.url);
   const { parseGenerated } = await import(validator.href);
   let project;
@@ -22,14 +24,13 @@ export async function buildSystemSource(delivery: SystemDelivery): Promise<Artif
     throw new PlanError('OUTPUT_INVALID', '生成的初始状态超过固定模板和脚本支持的大小。');
   }
   const manifest = { title: project.title, adapterId, entry: 'server.mjs', controls: project.fields,
-    acceptance: project.acceptance, skill: project.skill, studioUi: 1 };
+    acceptance: project.acceptance, skill: project.skill, studioUi: 1, ...(uiPreset ? { uiPreset } : {}) };
   const template = (file: string) => fileURLToPath(new URL('../template/' + file, import.meta.url));
-  const [server, ui, uiCss] = await Promise.all(['generated-server.mjs', 'demo-ui.js', 'demo-ui.css']
-    .map((file) => readFile(template(file))));
+  const [server, ui] = await Promise.all([readFile(template('generated-server.mjs')), readDemoUiAssets(uiPreset)]);
   const bytes = zipSync({
     'server.mjs': server,
-    'demo-ui.js': ui,
-    'demo-ui.css': uiCss,
+    'demo-ui.js': strToU8(ui['demo-ui.js']),
+    'demo-ui.css': strToU8(ui['demo-ui.css']),
     'page.html': strToU8(project.body),
     'style.css': strToU8(project.css),
     'app.js': strToU8(project.script),
@@ -45,5 +46,5 @@ export async function buildSystemSource(delivery: SystemDelivery): Promise<Artif
     ].join('\n')),
   });
   return { kind: 'source', extension: '.zip', mime: 'application/zip', bytes,
-    metadata: { sourceKind: 'generated', adapterId, title: project.title } };
+    metadata: { sourceKind: 'generated', adapterId, title: project.title, ...(uiPreset ? { uiPreset } : {}) } };
 }

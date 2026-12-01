@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import multipart from '@fastify/multipart';
 import { open } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { demoUiPreviewDocument } from '../server/demo-ui-preview.mjs';
 import { createProjectsService, type HttpServiceError, type ProjectAdapterContext } from './services/projects.js';
 import { readTaskEvents } from './events.js';
 import type { StudioRepository } from './store/repository.js';
@@ -10,7 +11,7 @@ import { createSettingsService, currentProfile } from './settings.js';
 import { createConnectionsService } from './connections.js';
 import { createArtifactJobs } from './services/artifact-jobs.js';
 import { maxAttachmentBytes } from './attachments.js';
-import { createPlanService, validatePlan } from './plans.js';
+import { createPlanService, planObject, validatePlan, type Issue } from './plans.js';
 import { createScriptService } from './scripts.js';
 import { videoRange } from './artifacts.js';
 import { createRequirementsService } from './requirements.js';
@@ -61,11 +62,23 @@ export function createHttpApp({
   const scope = createScopeService(repository);
   const scripts = createScriptService(repository);
   async function planWithSourceIssues(plan: ReturnType<typeof plans.read>) {
-    const { proposal } = sourceScope(repository, plan.projectId);
+    const { proposal, proposalIssues } = sourceScope(repository, plan.projectId);
+    const project = repository.getProject(plan.projectId)!;
     const initial = proposal && !Object.keys(plan.draft as object).length;
-    const inspected = initial ? { ...plan, draft: proposal, sourceArtifactId: repository.getProject(plan.projectId)!.currentSourceId } : plan;
+    const inspected = initial ? { ...plan, draft: proposal, sourceArtifactId: project.currentSourceId } : plan;
     const issues = initial ? validatePlan({ ...proposal, profile: currentProfile(repository, plan.projectId) }) : plan.issues;
-    return { ...plan, proposal, issues: [...issues, ...scopePlanIssues(repository, plan.projectId, inspected.draft), ...await scripts.sourceIssues(inspected)] };
+    const latestReview = repository.listTasks(plan.projectId).find((task) => {
+      if (task.purpose !== 'plan' || task.state !== 'succeeded') return false;
+      const input = planObject(task.input);
+      return input?.sourceArtifactId === project.currentSourceId && input?.planEditToken === plan.editToken;
+    });
+    const review = planObject(latestReview?.result);
+    const reviewedProposal = Array.isArray(review?.planIssues) ? {
+      draft: planObject(planObject(review.delivery)?.draft) ?? null,
+      reply: typeof review.reply === 'string' ? review.reply : '', issues: review.planIssues as Issue[],
+    } : undefined;
+    return { ...plan, proposal, proposalIssues, reviewedProposal,
+      issues: [...issues, ...scopePlanIssues(repository, plan.projectId, inspected.draft), ...await scripts.sourceIssues(inspected)] };
   }
   function planDownload(plan: ReturnType<typeof plans.read>) {
     if (!Object.keys(plan.draft as object).length) throw httpError('VALIDATION_FAILED', 404, '项目还没有已保存的方案。');
@@ -108,7 +121,8 @@ export function createHttpApp({
       const upload = request.routeOptions.url === '/api/v1/projects/:projectId/attachments';
       const bodyless = request.routeOptions.url === '/api/v1/connections/:id/credential'
         || request.routeOptions.url === '/api/v1/connections/:id/probe'
-        || request.routeOptions.url === '/api/v1/projects/:projectId/preview';
+        || request.routeOptions.url === '/api/v1/projects/:projectId/preview'
+        || (request.method === 'DELETE' && request.routeOptions.url === '/api/v1/projects/:projectId');
       if (upload && !/^multipart\/form-data(?:\s*;|$)/i.test(headers['content-type'] ?? '')) {
         return sendError(reply, 415, 'VALIDATION_FAILED', '附件上传必须使用 multipart/form-data。');
       }
@@ -121,6 +135,7 @@ export function createHttpApp({
   app.addHook('onSend', async (_request, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Cache-Control', 'no-store');
+    if (_request.routeOptions.url === '/demo-ui-preview' && reply.hasHeader('Content-Security-Policy')) return payload;
     reply.header('Content-Security-Policy', _request.routeOptions.url === '/api/v1/artifacts/:artifactId/content'
       ? "sandbox; default-src 'none'; frame-ancestors 'none'"
       : "default-src 'self'; frame-src http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
@@ -157,6 +172,14 @@ export function createHttpApp({
   app.post<{ Params: { id: string } }>('/api/v1/connections/:id/probe', async (request, reply) =>
     sendData(reply, 200, await connections.probe(pathId(request.params.id))));
   app.get('/api/v1/presentation-presets', async (_request, reply) => sendWithToken(reply, settings.readPresets()));
+  app.get('/api/v1/demo-ui-preset', async (_request, reply) => sendWithToken(reply, settings.readDemoUiPreset()));
+  app.put('/api/v1/demo-ui-preset', async (request, reply) => sendWithToken(reply,
+    settings.writeDemoUiPreset(objectBody(request.body), request.headers['if-match'] ?? null)));
+  app.get<{ Querystring: { style?: string } }>('/demo-ui-preview', async (request, reply) => {
+    const page = await demoUiPreviewDocument(request.query.style);
+    if (!page) throw httpError('VALIDATION_FAILED', 422, '页面风格无效。');
+    return reply.header('Content-Security-Policy', page.policy).type('text/html; charset=utf-8').send(page.html);
+  });
   app.get('/api/v1/recording-address', async (_request, reply) => sendWithToken(reply, settings.readRecordingAddress()));
   app.put('/api/v1/recording-address', async (request, reply) => sendWithToken(reply,
     settings.saveRecordingAddress(objectBody(request.body).hostname, request.headers['if-match'] ?? null)));
@@ -182,6 +205,10 @@ export function createHttpApp({
     sendData(reply, 200, projects.getProject(pathId(request.params.projectId))));
   app.patch<{ Params: { projectId: string }; Body: unknown }>('/api/v1/projects/:projectId', async (request, reply) =>
     sendData(reply, 200, projects.updateProject(pathId(request.params.projectId), request.body)));
+  app.delete<{ Params: { projectId: string } }>('/api/v1/projects/:projectId', async (request, reply) => {
+    await projects.deleteProject(pathId(request.params.projectId));
+    return reply.code(204).send();
+  });
 
   app.get<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/requirements', async (request, reply) =>
     sendWithToken(reply, requirements.read(pathId(request.params.projectId))));
