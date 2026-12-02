@@ -5,6 +5,7 @@ const [mode, trace] = process.argv.slice(2);
 let seq = 0;
 let owner;
 let capture;
+let rehearsal;
 const input = createInterface({ input: process.stdin });
 const emit = (type, payload = {}) => process.stdout.write(JSON.stringify({ taskId: owner, seq: ++seq, type, payload }) + '\n');
 const finish = () => input.close();
@@ -20,6 +21,8 @@ input.on('line', (line) => {
   emit('accepted', { commandId });
   if (op === 'prepare') {
     capture = payload.capturePath;
+    rehearsal = payload.mode === 'rehearsal';
+    if (rehearsal && (capture || payload.audio)) throw new Error('自测不能请求媒体');
     if (mode === 'prepare-wait') return;
     if (mode === 'alias-unavailable' && new URL(payload.target.url).hostname !== '127.0.0.1') {
       emit('failed', { code: 'FRAME_UNAVAILABLE' });
@@ -33,6 +36,17 @@ input.on('line', (line) => {
     }
     emit('ready', { commandId });
   } else if (op === 'start') {
+    if (rehearsal) {
+      if (mode !== 'rehearsal-empty') {
+        emit('step.started', { stepId: 'read', monotonicMs: 1010, rects: [] });
+        emit('step.verified', { stepId: 'read', monotonicMs: 1100,
+          checks: [{ target: 'result', op: 'contains', expected: '测试值', actual: mode === 'wrong-result' ? '坏值' : '测试值', passed: true }] });
+        emit('step.finished', { stepId: 'read', monotonicMs: 1100 });
+      }
+      emit('rehearsal.finished');
+      finish();
+      return;
+    }
     writeFileSync(capture, 'synthetic video');
     emit('capture.started', { monotonicMs: 1000, widthPx: 1920, heightPx: 1080 });
     emit('step.started', { stepId: 'read', monotonicMs: 1010,

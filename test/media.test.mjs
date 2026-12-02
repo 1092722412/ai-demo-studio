@@ -4,9 +4,19 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { unzipSync, strFromU8 } from 'fflate';
 import { createMediaService } from '../dist-server/media.js';
+import { compileTimeline } from '../dist-server/media-timeline.js';
 import { mediaFixture } from '../test-support/media-fixture.mjs';
 import { waitForTask } from '../test-support/plan-fixture.mjs';
 import { renderHyperFrames } from '../workers/media.mjs';
+
+test('人工字幕使用独立文案，保留原讲解音频及字幕边界', async (t) => {
+  const { capture } = await mediaFixture(t);
+  capture.plan.narration[0].subtitleText = '已核对测试值';
+  const timeline = compileTimeline(capture, capture.plan.profile, { taskId: capture.taskId, captureArtifactId: 'a-test' });
+  const voice = timeline.segments.find(({ narrationId }) => narrationId === 'line');
+  assert.equal(voice.audioArtifactId, capture.audio[0].artifactId);
+  assert.deepEqual(voice.cues, [{ startMs: 950, endMs: 1550, text: '已核对测试值' }]);
+});
 
 test('仅完整项目内采集清单及实际可用素材可发起渲染', async (t) => {
   const ctx = await mediaFixture(t);
@@ -170,5 +180,48 @@ test('媒体执行器在工程目录中调用配置的本机 CLI 入口并传递
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+  }
+});
+
+test('后期保留明确的工具失败原因，任务记录不回显工具原始输出', async (t) => {
+  const ctx = await mediaFixture(t, renderHyperFrames);
+  const cli = join(ctx.root, 'failing-hyperframes.mjs');
+  await writeFile(cli, `process.stdout.write('@hf-progress {"code":"assemble","pct":90}\\n');
+    console.error('No space left on device: synthetic-private-path'); process.exitCode = 7;`);
+  const previous = process.env.DEMO_STUDIO_HYPERFRAMES;
+  process.env.DEMO_STUDIO_HYPERFRAMES = cli;
+  try {
+    const failed = await ctx.done(await ctx.start('media-error-detail'));
+    assert.equal(failed.state, 'failed');
+    assert.equal(failed.error.code, 'RENDER_DISK_FULL');
+    assert.match(failed.error.message, /空间不足/);
+    assert.match(failed.error.message, /合并音视频.*退出码 7/);
+    assert.doesNotMatch(failed.error.message, /synthetic-private-path/);
+  } finally {
+    if (previous === undefined) delete process.env.DEMO_STUDIO_HYPERFRAMES;
+    else process.env.DEMO_STUDIO_HYPERFRAMES = previous;
+  }
+});
+
+test('Windows 渲染校验后异常退出时，只有可供工作台复检的成片才继续发布', { skip: process.platform !== 'win32' }, async (t) => {
+  const ctx = await mediaFixture(t, renderHyperFrames);
+  const cli = join(ctx.root, 'windows-render-exit.mjs');
+  const previous = process.env.DEMO_STUDIO_HYPERFRAMES;
+  process.env.DEMO_STUDIO_HYPERFRAMES = cli;
+  try {
+    const output = `import { writeFileSync, writeSync } from 'node:fs';
+      const target = process.argv[process.argv.indexOf('--output') + 1];
+      writeFileSync(target, '合成成片');`;
+    const trace = `writeSync(2, '[INFO] [Render:trace] {"phase":"pipeline","status":"checkpoint","message":"artifact validated"}\\n');`;
+    const exit = 'process.exit(0xc0000409);';
+    await writeFile(cli, output + trace + exit);
+    assert.equal((await ctx.done(await ctx.start('validated-exit'))).state, 'succeeded');
+    await writeFile(cli, output + exit);
+    assert.equal((await ctx.done(await ctx.start('unvalidated-exit'))).state, 'failed');
+    await writeFile(cli, `import { writeSync } from 'node:fs';` + trace + exit);
+    assert.equal((await ctx.done(await ctx.start('missing-output'))).state, 'failed');
+  } finally {
+    if (previous === undefined) delete process.env.DEMO_STUDIO_HYPERFRAMES;
+    else process.env.DEMO_STUDIO_HYPERFRAMES = previous;
   }
 });

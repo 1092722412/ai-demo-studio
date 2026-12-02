@@ -8,6 +8,7 @@ import { createArtifactService, isSourcePath, openSourceArchive, recoverZipPubli
 import { checkPreparation, checkScriptManifest, currentPlan, currentProfile, planObject, PlanError, supportedActions, validatePlan, type Issue } from './plans.js';
 import type { StudioRepository, TaskRecord } from './store/repository.js';
 import { generatedStateLimit } from './system-source.js';
+import { acceptedScenario, applyScenario, orderScenarios, planRecords, scenarioKey, scriptScenarios, type Scenario } from './script-scenarios.js';
 
 type SourceRef = {
   projectId: string;
@@ -26,6 +27,17 @@ export type Manifest = {
 };
 export type ScriptPackage = { manifest: Manifest; archive: Uint8Array };
 type PlanSubmission = { draft: Record<string, unknown>; editToken: string };
+type OperationDraft = { sourceId: string; editToken: string; body: Record<string, unknown>; generated?: Record<string, unknown> };
+type RepairInput = { taskId: string; editToken: string; featureId: string; body: Record<string, unknown>; instruction: string; signal: AbortSignal };
+export type RehearsalResult = { ok: true } | { ok: false; code: string; message: string; stepId?: string; checks?: unknown };
+type OperationOptions = {
+  draft(projectId: string, editToken: string): OperationDraft;
+  rehearse(projectId: string, taskId: string, input: ReturnType<typeof compileInputs>, signal: AbortSignal,
+    onStep: (stepId: string) => void): Promise<RehearsalResult>;
+  repair?(projectId: string, input: RepairInput): Promise<Record<string, unknown> | null>;
+  prepare?(projectId: string, input: RepairInput): Promise<Record<string, unknown> | null>;
+};
+type Consent = { id: string; resolve: () => void };
 
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
 const maxReferenceBytes = 500_000;
@@ -33,6 +45,30 @@ const templateFiles = ['execute.py', 'README.md', 'requirements.txt'] as const;
 
 function rejectSource(message: string, field?: string): never {
   throw new PlanError('SOURCE_CHECK_FAILED', message, 422, field);
+}
+
+export function sourceBindingIssue(draft: unknown, metadata: unknown): Issue | null {
+  const fields = planObject(metadata);
+  if ((fields?.sourceKind !== 'generated' && fields?.sourceKind !== 'imported') || typeof fields.adapterId !== 'string') {
+    return { path: '/source', code: 'SOURCE_CHECK_FAILED', message: '当前源码缺少来源类型或适配器。' };
+  }
+  const source = planObject(planObject(draft)?.source);
+  if (source?.kind === fields.sourceKind && source.adapterId === fields.adapterId) return null;
+  return { path: '/source', code: 'SOURCE_CHECK_FAILED',
+    message: `方案的来源类型或适配器与当前源码不一致。当前源码使用 ${fields.sourceKind} / ${fields.adapterId}。` };
+}
+
+async function sourceForScript(repository: StudioRepository, projectId: string, artifactId: string, planToken: string): Promise<SourceRef> {
+  let source;
+  try { source = repository.getArtifactPath(projectId, artifactId); }
+  catch { rejectSource('当前源码路径超出项目边界。'); }
+  if (source?.artifact.kind !== 'source' || source.artifact.state !== 'available') rejectSource('当前源码文件不可用。');
+  const metadata = planObject(source.artifact.metadata);
+  const kind = metadata?.sourceKind;
+  const adapterId = metadata?.adapterId;
+  if ((kind !== 'generated' && kind !== 'imported') || typeof adapterId !== 'string') rejectSource('当前源码缺少来源类型或适配器。');
+  return { projectId, artifactId, planToken, kind, adapterId, archive: await readScriptArchive(source),
+    confirmedRequirementIds: sourceRequirementIds(repository, projectId) };
 }
 
 function containsFragment(bytes: Uint8Array, fragment: string): boolean {
@@ -85,10 +121,8 @@ export function compileInputs(draft: unknown, source: SourceRef, profile: unknow
   const [issue] = validatePlan(plan);
   if (issue) throw new PlanError('VALIDATION_FAILED', issue.message, 422, issue.path);
   if (planFields!.projectId !== source.projectId) rejectSource('方案与源码不属于同一项目。', '/projectId');
-  const planSource = planFields!.source as { kind: string; adapterId: string };
-  if (planSource.kind !== source.kind || planSource.adapterId !== source.adapterId) {
-    rejectSource('方案的来源类型或适配器与当前源码不一致。', '/source');
-  }
+  const binding = sourceBindingIssue(plan, { sourceKind: source.kind, adapterId: source.adapterId });
+  if (binding) rejectSource(binding.message, binding.path);
   const data = planFields!.data as { resetStrategy: Preparation['strategy']; state?: unknown };
   const preparation: Preparation = { mode: 'projectData', strategy: data.resetStrategy };
   if (preparation.strategy !== 'keep' && (source.kind !== 'generated' || source.adapterId !== 'generated-local-node')) {
@@ -127,13 +161,15 @@ export function compileInputs(draft: unknown, source: SourceRef, profile: unknow
   return { plan, preparation, manifest };
 }
 
-async function packageScript({ plan, preparation, manifest }: ReturnType<typeof compileInputs>): Promise<ScriptPackage> {
+async function packageScript({ plan, preparation, manifest }: ReturnType<typeof compileInputs>,
+  scenarios: { key: string; part: Scenario }[] = []): Promise<ScriptPackage> {
   const templates = await Promise.all(templateFiles.map(async (name) =>
     [name, await readFile(fileURLToPath(new URL('../template/automation/' + name, import.meta.url)))] as const));
   const json = (value: unknown) => strToU8(JSON.stringify(value, null, 2) + '\n');
   const archive = zipSync({
     ...Object.fromEntries(templates),
     'plan.json': json(plan), 'preparation.json': json(preparation), 'manifest.json': json(manifest),
+    ...Object.fromEntries(scenarios.map(({ key, part }) => [scenarioPath(String(part.feature.id)), json({ key, ...part })])),
   });
   return { manifest, archive };
 }
@@ -142,14 +178,20 @@ export async function compileScript(plan: unknown, sourceRef: SourceRef, profile
   return packageScript(compileInputs(plan, sourceRef, profile));
 }
 
-// 脚本只包含当前进程内的文件操作，重启时无须等待外部 Worker。
 export function recoverScriptPublications(repository: StudioRepository): void {
   recoverZipPublications(repository, 'script', (task) => task.kind === 'script', '脚本生成因工作台重启中断，请重新生成。');
 }
 
-export function createScriptService(repository: StudioRepository) {
+function scenarioPath(id: string) { return `scenarios/${id}.json`; }
+
+function validateOperationId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+}
+
+export function createScriptService(repository: StudioRepository, options?: OperationOptions) {
   const artifacts = createArtifactService(repository);
   const jobs = new Map<string, Promise<void>>();
+  const runs = new Map<string, { controller: AbortController; consent?: Consent }>();
 
   function priorRequest(projectId: string, requestId: string, request: Record<string, unknown>) {
     const existing = repository.getTaskByRequest(projectId, requestId);
@@ -163,7 +205,7 @@ export function createScriptService(repository: StudioRepository) {
   function finish(tx: StudioRepository, task: TaskRecord, state: 'succeeded' | 'failed' | 'cancelled',
     payload: Record<string, unknown>) {
     const now = new Date().toISOString();
-    tx.saveTask({ ...task, state, phase: state === 'succeeded' ? 'complete' : state, endedAt: now,
+    tx.saveTask({ ...task, state, phase: state === 'succeeded' ? 'complete' : state, waitingInput: null, endedAt: now,
       ...(state === 'succeeded' ? { result: payload } : { error: payload }) });
     tx.appendEvent({ taskId: task.id, type: 'task.' + state, payload, createdAt: now });
   }
@@ -204,7 +246,234 @@ export function createScriptService(repository: StudioRepository) {
     }
   }
 
+  function changePhase(taskId: string, phase: string, label: string, status: { state?: TaskRecord['state'];
+    waitingInput?: { confirmationId: string } | null; details?: Record<string, unknown> } = {}) {
+    repository.transaction((tx) => {
+      const task = tx.getTask(taskId);
+      if (!task || task.state === 'cancelling' || task.endedAt) return;
+      const state = status.state ?? task.state;
+      tx.saveTask({ ...task, state, phase, waitingInput: status.waitingInput ?? null });
+      tx.appendEvent({ taskId, type: 'task.phase', payload: { phase, state, label, ...status.details }, createdAt: new Date().toISOString() });
+    });
+  }
+
+  function awaitConsent(task: TaskRecord, execution: { controller: AbortController; consent?: Consent }) {
+    const signal = execution.controller.signal;
+    signal.throwIfAborted();
+    const id = randomUUID();
+    return new Promise<void>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      execution.consent = { id, resolve: () => { signal.removeEventListener('abort', abort); resolve(); } };
+      changePhase(task.id, 'rehearsal_consent', '等待确认开始前台自测', { state: 'waiting_input', waitingInput: { confirmationId: id } });
+    }).finally(() => { delete execution.consent; });
+  }
+
+  function requireCurrent(projectId: string, snapshot: OperationDraft, planToken: string) {
+    if (options!.draft(projectId, snapshot.editToken).sourceId !== snapshot.sourceId ||
+      repository.getProject(projectId)?.currentSourceId !== snapshot.sourceId ||
+      currentPlan(repository, projectId).editToken !== planToken) {
+      throw new PlanError('PLAN_STALE', '操作方案或源码已改变，请重新生成演示脚本。', 409);
+    }
+  }
+
+  function requireCoverage(projectId: string, body: Record<string, unknown>) {
+    const issue = scopePlanIssues(repository, projectId, body)[0];
+    if (issue) throw new PlanError('VALIDATION_FAILED', issue.message, 422, issue.path);
+  }
+
+  async function cachedScenarios(projectId: string, sourceId: string, parts: Scenario[]) {
+    const latest = repository.listArtifacts(projectId, 'script').filter(({ state, metadata, taskId }) => {
+      const meta = planObject(metadata);
+      return state === 'available' && meta?.sourceArtifactId === sourceId && typeof meta.operationPlanToken === 'string' &&
+        !!taskId && repository.getTask(taskId)?.state === 'succeeded';
+    })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    if (!latest) return new Map<string, { key: string; part: Scenario }>();
+    try {
+      const file = repository.getArtifactPath(projectId, latest.id);
+      if (!file) return new Map();
+      const names = new Map(parts.map(({ feature }) => [scenarioPath(String(feature.id)), 1_048_576]));
+      const { files } = openSourceArchive(await readScriptArchive(file), names);
+      return new Map(Object.values(files).map((bytes) => {
+        const { key, ...part } = JSON.parse(strFromU8(bytes)) as Scenario & { key: string };
+        return [String(part.feature.id), { key, part }] as const;
+      }));
+    } catch { return new Map<string, { key: string; part: Scenario }>(); }
+  }
+
+  function rehearsalDetails(body: Record<string, unknown>, stepId: string, checks?: unknown) {
+    const step = planRecords(body.steps).find(({ id }) => id === stepId);
+    const feature = planRecords(body.features).find(({ id }) => id === step?.featureId);
+    return { stepId, featureId: step?.featureId, label: [feature?.title, step?.title || step?.operation].filter(Boolean).join(' · '),
+      ...(checks !== undefined ? { checks } : {}) };
+  }
+
+  async function runOperation(task: TaskRecord, snapshot: OperationDraft, source: SourceRef, readyToken: string,
+    execution: { controller: AbortController; consent?: Consent }, profile: ReturnType<typeof currentProfile>) {
+    const signal = execution.controller.signal;
+    let details: Record<string, unknown> = {};
+    try {
+      let body = orderScenarios(snapshot.body);
+      const bases = scriptScenarios(body);
+      const generated = new Map(scriptScenarios(snapshot.generated ?? {}).map((part) => [part.feature.id, part]));
+      const keys = new Map(bases.map((part) => [String(part.feature.id), scenarioKey(part, body)]));
+      const cached = await cachedScenarios(task.projectId, source.artifactId, bases);
+      for (const base of bases) {
+        const featureId = String(base.feature.id);
+        const previous = cached.get(featureId);
+        if (previous?.key === keys.get(featureId)) {
+          const reused = applyScenario(body, previous!.part);
+          if (reused) { body = reused; continue; }
+        }
+        const missing = !base.feature.sourceRef || base.steps.some(({ actions, checks }) => !planRecords(actions).length || !planRecords(checks).length);
+        const intent = (part: Scenario) => ({ outcome: part.feature.outcome, prerequisite: part.feature.prerequisite,
+          steps: part.steps.map(({ id, operation, expectedResult }) => ({ id, operation, expectedResult })) });
+        const baseline = previous?.part ?? generated.get(featureId);
+        const changed = baseline ? !isDeepStrictEqual(intent(base), intent(baseline))
+          : base.steps.some(({ operation }) => typeof operation === 'string' && operation.trim());
+        if (!options!.prepare || (!missing && !changed)) continue;
+        signal.throwIfAborted();
+        details = { featureId, label: base.feature.title };
+        changePhase(task.id, 'compile_scenario', `正在生成「${String(base.feature.title)}」的执行步骤`, { details });
+        const proposed = await options!.prepare(task.projectId, { taskId: task.id, editToken: snapshot.editToken, featureId,
+          body, signal, instruction: '仅为指定方案生成受控操作与结果检查，保留方案和步骤的业务文字、编号、讲解、字幕、标注以及其他方案。依据实际源码填写该项的 sourceRef、定位、动作和检查。无法推导时请返回空结果。' });
+        const accepted = proposed && acceptedScenario(body, proposed, featureId);
+        if (!accepted) throw new PlanError('REHEARSAL_NEEDS_INPUT', '无法从这项方案确定执行方式，请补充操作或预期结果。', 422);
+        body = accepted;
+      }
+      details = {};
+      const repairs = new Map<string, number>();
+      for (;;) {
+        signal.throwIfAborted();
+        requireCurrent(task.projectId, snapshot, readyToken);
+        requireCoverage(task.projectId, body);
+        const input = compileInputs(body, source, profile);
+        const output = await packageScript(input, scriptScenarios(body).map((part) => ({ key: keys.get(String(part.feature.id))!, part })));
+        await awaitConsent(task, execution);
+        signal.throwIfAborted();
+        requireCurrent(task.projectId, snapshot, readyToken);
+        requireCoverage(task.projectId, body);
+        const result = await options!.rehearse(task.projectId, task.id, input, signal, (stepId) => {
+          const progress = rehearsalDetails(body, stepId);
+          changePhase(task.id, 'rehearsal_step', progress.label || '正在自测操作步骤', { details: progress });
+        });
+        signal.throwIfAborted();
+        if (result.ok) {
+          await artifacts.publishArtifact(task.id, { kind: 'script', mime: 'application/zip', extension: '.zip', bytes: output.archive,
+            metadata: { ...output.manifest, operationPlanToken: snapshot.editToken } }, (tx, file) => {
+            requireCurrent(task.projectId, snapshot, readyToken);
+            requireCoverage(task.projectId, body);
+            const project = tx.getProject(task.projectId)!;
+            const now = new Date().toISOString();
+            const published = tx.compareAndSavePlan({ projectId: task.projectId, expectedEditToken: readyToken,
+              nextEditToken: output.manifest.planToken, sourceArtifactId: snapshot.sourceId, body, state: 'ready', updatedAt: now });
+            if (!published.saved) throw new PlanError('PLAN_STALE', '操作方案或源码已改变，请重新生成演示脚本。', 409);
+            tx.updateProject({ ...project, stage: 'plan', updatedAt: now });
+            finish(tx, task, 'succeeded', { artifactId: file.id, manifest: output.manifest });
+          });
+          if (repository.getTask(task.id)?.state === 'succeeded') return;
+          signal.throwIfAborted();
+          throw new PlanError('PLAN_STALE', '方案或任务状态已变更，脚本未发布。', 409);
+        }
+        details = result.stepId ? rehearsalDetails(body, result.stepId, result.checks) : {};
+        if (result.code === 'TASK_CANCELLED') { execution.controller.abort(); signal.throwIfAborted(); }
+        const featureId = details.featureId;
+        if (result.code !== 'STEP_FAILED' || !result.stepId || typeof featureId !== 'string' || !options!.repair) {
+          throw new PlanError(result.code, result.message, 422);
+        }
+        let candidate: Record<string, unknown> | null = null;
+        let previousIssue = '';
+        while ((repairs.get(featureId) ?? 0) < 2 && !candidate) {
+          signal.throwIfAborted();
+          const attempt = (repairs.get(featureId) ?? 0) + 1;
+          repairs.set(featureId, attempt);
+          changePhase(task.id, 'rehearsal_repair', `正在自动修复失败步骤（第 ${attempt} 轮）`, { details });
+          const proposed = await options!.repair(task.projectId, { taskId: task.id, editToken: snapshot.editToken, featureId, body, signal,
+            instruction: `依据源码修正步骤 ${result.stepId} 的定位、必要的执行动作或等待时间。保留业务内容、全部结果检查和其他步骤。错误为 ${result.message}。实际检查为 ${JSON.stringify(result.checks ?? []).slice(0, 4000)}。${previousIssue}` });
+          const accepted = proposed && acceptedScenario(body, proposed, featureId, result.stepId);
+          if (!accepted || isDeepStrictEqual(accepted, body)) {
+            previousIssue = !proposed || isDeepStrictEqual(accepted, body) ? '上一轮未提供有效改动，请依据源码重新检查动作与初始化条件。'
+              : '上一轮改动超出范围，请只修正失败步骤并保留所有结果检查。';
+            continue;
+          }
+          try {
+            compileInputs(accepted, source, profile);
+            candidate = accepted;
+          } catch (error) {
+            if (!(error instanceof PlanError)) throw error;
+            previousIssue = `上一轮未通过脚本校验。${error.message} ${error.field ?? ''}`;
+          }
+        }
+        if (!candidate) throw new PlanError('REHEARSAL_NEEDS_INPUT',
+          `已尝试两轮自动修复，仍未通过。请核对该步骤的操作、演示数据和预期结果。`, 422);
+        body = candidate;
+      }
+    } catch (error) {
+      const cancelled = signal.aborted || repository.getTask(task.id)?.state === 'cancelling';
+      const payload = cancelled ? { code: 'TASK_CANCELLED', message: '演示脚本生成或自测已停止。' }
+        : error instanceof PlanError ? { ...details, code: error.code, message: error.message, field: error.field }
+          : { ...details, code: 'OUTPUT_INVALID', message: '无法完成演示脚本生成或自测。' };
+      repository.transaction((tx) => finish(tx, task, cancelled ? 'cancelled' : 'failed', { ...payload, retryable: !cancelled }));
+    }
+  }
+
+  async function startOperation(projectId: string, requestId: string, operationPlanToken: string) {
+    if (!options) throw new PlanError('VALIDATION_FAILED', '当前工作台未配置演示脚本自测。', 422);
+    const request = { operation: 'rehearse_script', operationPlanToken };
+    const reused = priorRequest(projectId, requestId, request);
+    if (reused) return reused;
+    const snapshot = options.draft(projectId, operationPlanToken);
+    const profile = currentProfile(repository, projectId);
+    const readyToken = currentPlan(repository, projectId).editToken;
+    if (repository.listTasks(projectId).some(({ state }) => activeStates.has(state))) {
+      throw new PlanError('RESOURCE_BUSY', '该项目已有任务正在执行。', 409);
+    }
+    const source = await sourceForScript(repository, projectId, snapshot.sourceId, randomUUID());
+    const binding = sourceBindingIssue(snapshot.body, { sourceKind: source.kind, adapterId: source.adapterId });
+    if (binding) rejectSource(binding.message, binding.path);
+    const now = new Date().toISOString();
+    const task: TaskRecord = { id: 't-' + randomUUID(), projectId, kind: 'script', purpose: 'rehearsal', state: 'running', phase: 'compile_script',
+      input: { operationPlanToken, manifest: { sourceArtifactId: source.artifactId } }, requestId, request, createdAt: now, startedAt: now };
+    const accepted = repository.transaction((tx) => {
+      const existing = priorRequest(projectId, requestId, request);
+      if (existing) return existing;
+      requireCurrent(projectId, snapshot, readyToken);
+      if (tx.listTasks(projectId).some(({ state }) => activeStates.has(state))) {
+        throw new PlanError('RESOURCE_BUSY', '该项目已有任务正在执行。', 409);
+      }
+      tx.saveTask(task);
+      tx.appendEvent({ taskId: task.id, type: 'task.started', payload: { state: task.state }, createdAt: now });
+      return { taskId: task.id, state: task.state };
+    });
+    if (accepted.taskId === task.id) {
+      const execution = { controller: new AbortController() };
+      runs.set(task.id, execution);
+      const job = runOperation(task, structuredClone(snapshot), source, readyToken, execution, profile).finally(() => {
+        runs.delete(task.id);
+        jobs.delete(task.id);
+      });
+      jobs.set(task.id, job);
+      void job.catch(() => {});
+    }
+    return accepted;
+  }
+
   return {
+    confirm(projectId: string, taskId: string, body: unknown) {
+      const task = repository.getTask(taskId);
+      if (!task || task.projectId !== projectId || task.purpose !== 'rehearsal') {
+        throw new PlanError('VALIDATION_FAILED', '未找到此项目的自测任务。', 404);
+      }
+      const execution = runs.get(taskId);
+      const request = planObject(body);
+      if (task.state !== 'waiting_input' || !execution?.consent || request?.confirmationId !== execution.consent.id) {
+        throw new PlanError('EDIT_CONFLICT', '本次自测确认已失效，请刷新任务状态。', 409);
+      }
+      changePhase(taskId, 'rehearsal_running', '正在准备前台自测', { state: 'running' });
+      execution.consent.resolve();
+      return { taskId, state: 'running' };
+    },
     async sourceIssues(plan: { projectId: string; sourceArtifactId: string | null; state: string; draft: unknown }): Promise<Issue[]> {
       const features = planObject(plan.draft)?.features;
       if (!plan.sourceArtifactId || plan.state === 'needs_update' || !Array.isArray(features) || !features.length) return [];
@@ -212,7 +481,8 @@ export function createScriptService(repository: StudioRepository) {
       try {
         const source = repository.getArtifactPath(plan.projectId, plan.sourceArtifactId);
         if (source?.artifact.kind !== 'source' || source.artifact.state !== 'available') rejectSource('当前源码文件不可用。');
-        return checkSourceReferences(plan.draft, await readScriptArchive(source)).issues;
+        const binding = sourceBindingIssue(plan.draft, source.artifact.metadata);
+        return [...(binding ? [binding] : []), ...checkSourceReferences(plan.draft, await readScriptArchive(source)).issues];
       } catch (error) {
         return [{ path: '/source', code: 'SOURCE_CHECK_FAILED', message: error instanceof PlanError ? error.message : '当前源码文件不可用。' }];
       }
@@ -222,6 +492,12 @@ export function createScriptService(repository: StudioRepository) {
       const requestId = request?.requestId;
       if (!request || typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(requestId)) {
         throw new PlanError('VALIDATION_FAILED', '脚本生成请求必须包含有效的 requestId。', 422, 'requestId');
+      }
+      if (Object.hasOwn(request, 'operationPlanToken')) {
+        if (Object.keys(request).length !== 2 || !validateOperationId(request.operationPlanToken)) {
+          throw new PlanError('VALIDATION_FAILED', '请提交有效的操作方案版本。', 422);
+        }
+        return startOperation(projectId, requestId, request.operationPlanToken);
       }
       const draft = planObject(request.draft);
       const editToken = request.editToken;
@@ -254,22 +530,9 @@ export function createScriptService(repository: StudioRepository) {
       if (!submission && (plan.state === 'needs_update' || plan.sourceArtifactId !== sourceId)) {
         throw new PlanError('PLAN_STALE', '请依据当前源码重新核对并保存方案。', 409);
       }
-      let source;
-      try { source = repository.getArtifactPath(projectId, sourceId); }
-      catch { rejectSource('当前源码路径超出项目边界。'); }
-      if (!source || source.artifact.kind !== 'source' || source.artifact.state !== 'available') {
-        rejectSource('当前源码文件不可用。');
-      }
-      const metadata = planObject(source.artifact.metadata);
-      const kind = metadata?.sourceKind;
-      const adapterId = metadata?.adapterId;
-      if ((kind !== 'generated' && kind !== 'imported') || typeof adapterId !== 'string') {
-        rejectSource('当前源码缺少来源类型或适配器。');
-      }
-      const archive = await readScriptArchive(source);
+      const source = await sourceForScript(repository, projectId, sourceId, submission ? randomUUID() : plan.editToken);
       const profile = currentProfile(repository, projectId);
-      const input = compileInputs(planBody, { projectId, artifactId: sourceId, planToken: submission ? randomUUID() : plan.editToken,
-        kind, adapterId, archive, confirmedRequirementIds: sourceRequirementIds(repository, projectId) }, profile);
+      const input = compileInputs(planBody, source, profile);
       const now = new Date().toISOString();
       const task: TaskRecord = { id: 't-' + randomUUID(), projectId, kind: 'script', state: 'running', phase: 'compile_script',
         input: { manifest: input.manifest, profile }, requestId, request: operation, createdAt: now, startedAt: now };
@@ -296,13 +559,17 @@ export function createScriptService(repository: StudioRepository) {
       return accepted;
     },
     cancel(task: TaskRecord) {
-      if (!jobs.has(task.id) || (task.state !== 'running' && task.state !== 'cancelling')) return false;
-      if (task.state === 'running') repository.transaction((tx) => {
-        tx.saveTask({ ...task, state: 'cancelling', phase: 'cancelling' });
+      if (!jobs.has(task.id) || !['running', 'waiting_input', 'cancelling'].includes(task.state)) return false;
+      if (task.state !== 'cancelling') repository.transaction((tx) => {
+        tx.saveTask({ ...task, state: 'cancelling', phase: 'cancelling', waitingInput: null });
         tx.appendEvent({ taskId: task.id, type: 'task.phase', payload: { phase: 'cancelling' }, createdAt: new Date().toISOString() });
       });
+      runs.get(task.id)?.controller.abort();
       return true;
     },
-    async close() { await Promise.allSettled(jobs.values()); },
+    async close() {
+      for (const { controller } of runs.values()) controller.abort();
+      await Promise.allSettled(jobs.values());
+    },
   };
 }

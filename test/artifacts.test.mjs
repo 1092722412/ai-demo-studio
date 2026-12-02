@@ -8,7 +8,7 @@ import { fixture, runningTask, sourceZip } from '../test-support/plan-fixture.mj
 
 test('打开成果目录使用所属项目的实际路径，方案导出与下载一致', async (t) => {
   const opened = [];
-  const { repository, id, request, send } = await fixture(t, undefined, undefined, undefined, undefined, async (path) => {
+  const { repository, id, request, send } = await fixture(t, undefined, undefined, undefined, async (path) => {
     opened.push(path);
   });
   const service = createArtifactService(repository);

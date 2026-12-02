@@ -37,6 +37,7 @@ description: 根据技术规范、评分标准和已确认的实施计划，搭�
 工作台在业务脚本之前加载固定的 `demo-ui.js` 和 `demo-ui.css`。在预览、录制和独立启动时都使用这两份文件。交付时通过下列约定接入，组件负责导航和分页行为，业务代码负责数据、行内容和主题。
 
 - **站内导航。** 侧栏菜单使用 `<nav>` 或 `role="navigation"`。视图切换入口编写为 `<button type="button" id="open-rules" data-studio-view="rules">规则管理</button>`，面板编写为 `<section id="rules" data-studio-panel>…</section>`。将同级面板及入口放在初始 HTML，使用稳定且唯一的 ID；面板按初始显示顺序排列。组件负责切换、选中态、地址片段和直接打开嵌套页面标识。禁止为站内视图切换使用带 href 的链接，或另写切换逻辑。展开菜单的按钮使用 `aria-expanded`。需要下载或真实外部地址的链接保留链接语义。录屏前在目标浏览器悬停检查左下角。
+- **多页面菜单。** 主导航直属分组使用 `<div data-studio-nav-group>`，每组直属一个 `<button type="button" aria-expanded="false" aria-controls="rules-menu">业务模块</button>` 和一个 `<div id="rules-menu" hidden>`，二级视图按钮放在这个容器里。用业务模块命名一级菜单，每个主业务页面都有二级入口。共享组件负责展开、收起和直达页面时展开所处分组。侧栏预设呈现树形，顶部预设保留顶部位置并分组。修改已有系统时继续沿用页面和二级按钮 ID。单页可省略导航。
 - **业务数据表分页。** 管理列表与查询结果表（包括差异明细）都使用原生 `<table id="rule-list">` 和单个 `<tbody>`。初始化 `const pager = DemoUI.pagination(document.getElementById('rule-list'))`，默认每页 10 条，可用第二个参数 `{ pageSize: 10 }` 指定 5 到 50。把当前筛选结果渲染成互不重复的 `tr` 节点，用 `pager.setRows(rows)` 提交；查询、排序和数据修改后同样调用。表体由组件更新。没有记录或只有一页也显示分页栏。分页须在表格出现前完成挂载。固定字段的详情表用 `data-studio-static-table="detail"` 声明，并以 `<th scope="row">` 作为每行的字段名。
 - **样式。** `.studio-view-button`、`.studio-view-button[aria-current="page"]` 和 `.studio-pagination` 可在业务样式中调整。可设置 `--studio-control-accent`、`--studio-control-color`、`--studio-control-background`、`--studio-control-border`、`--studio-control-font-size`、`--studio-control-radius`、`--studio-control-gap`、`--studio-pagination-align` 及 `--studio-pagination-padding`。保持分页状态和控件可见，保留导航键盘焦点。
 
@@ -48,11 +49,17 @@ description: 根据技术规范、评分标准和已确认的实施计划，搭�
 
 `get_demo_brief` 返回 `uiPreset` 时，把业务页面放进唯一的 `<div data-demo-shell>`。导航使用外壳直属 `<nav>`，可用 `<span data-demo-brand>` 标记系统名。业务内容放进外壳直属 `<main>`，多页面继续以 `data-studio-panel` 标记。工作台根据预设设置左侧或顶部导航。单页面可只提供内容区。
 
-- 页头操作区用 `data-demo-actions`，筛选区用 `data-demo-filters`，紧凑工作台可将筛选并入页头。主次操作按钮分别用 `data-demo-primary` 和 `data-demo-secondary`，独立面板用 `data-demo-surface`。按钮保留清晰文字或可访问名称。业务表格可置于 `data-demo-table` 容器以支持窄宽滚动。
+- 页头操作区用 `data-demo-actions`，查询和筛选区在初始 HTML 中用 `data-demo-filters`，紧凑工作台可将筛选并入页头。每个文本、日期或选择字段放在一个直属的 `data-demo-filter-field` 标签或容器内，保留可访问标签。查询和重置按钮放在一个直属的 `data-demo-filter-actions` 容器内。共享样式负责同排字段等宽、控件等高、底部对齐和窄宽换行。请勿覆盖这些布局规则。主次操作按钮分别用 `data-demo-primary` 和 `data-demo-secondary`，独立面板用 `data-demo-surface`。业务表格可置于 `data-demo-table` 容器以支持窄宽滚动。
 - `list-detail` 适用时，把列表和详情放进 `data-demo-split`。`card-list` 适合展示记录摘要，容器使用唯一 ID 和 `data-studio-cards`，初始化 `DemoUI.cardPagination(container, { pageSize: 5 })`，通过 `setItems(items)` 提交互不重复的 `article` 或 `li` 节点。宽列台账、查询结果和差异对照需要逐列比较时继续使用原生表格和表格分页。
 - 业务专用 CSS 可使用预设的 `--demo-canvas`、`--demo-surface`、`--demo-ink`、`--demo-muted`、`--demo-line`、`--demo-accent`、`--demo-on-accent`、`--demo-soft`、`--demo-focus`、`--demo-success`、`--demo-warning`、`--demo-danger`。导航位置、分页显示及按钮形态由固定样式提供。`uiPreset` 为空时沿用已有系统的外观和本节前述组件约定。
 
-## 核验接口交互
+## 业务接口交互
+
+- 新生成版本和更新版本的 `project.mockPagesJson` 填序列化的 JSON 数组。多页面的 `page` 是对应 `data-studio-panel` 的 HTML `id`，单页面使用 `main` 的 `id`。每项形如 `{"page":"metrics","enter":[...],"actions":[{"button":"query-metrics","routes":[...]}]}`。每个主要按钮指定页面内已有的 HTML `id`，包含查询、保存等可演示操作。进入页面仅声明 GET，两个阶段都要有请求，操作阶段至少新增一条初始化阶段未使用的路径。
+- 每条路由声明示例：`{"path":"/api/v1/port-metrics","method":"GET","source":"seed","collection":"metrics","filters":["device","port"]}`。路径只用小写业务名称与短横线，ID 和筛选值通过参数传递。预置和运行 JSON 用顶层对象存放命名记录数组。GET 的 `source` 为 `seed` 或 `state`，返回 `{items}`。字段精确匹配，筛选参数仅使用声明的字段。
+- 对实际业务数据调用 `DemoAPI.request(path,{params:{device:"router-a"}})` 并使用响应更新页面。页面初始化可用 `DemoAPI.onEnter(pageId, handler)`，查询、保存等在业务事件中调用。请求函数失败会拒绝 Promise，应用负责可见错误、加载和空结果状态。查询页进入时可加载选项，点击查询后加载实际结果。
+- 新增、编辑、审批和删除只为本项目已确认的动作声明。写路由使用 `source:"state"` 和运行数据集合，初始记录使用唯一字符串 `id`。POST 的 `body` 是新记录，可省略 `id`，返回保存的记录。PATCH 通过 `params:{id}` 指定记录，`body` 提交变更字段，返回更新后的记录。DELETE 通过 `params:{id}` 指定记录，返回删除确认。
+- 每页进入和主要操作累计至少 15 条不同业务路径。不同方法、参数和记录 ID 对同一路径只计一次。预检、静态资源及 `seed`、`state` 通用入口不计。实际数据接口不足时按页面领域补齐路径，补充路由仅填 `path`、`method:"GET"` 和 `source:"empty"`。固定模板在进入页面或点击声明按钮时自动调用，返回 200 和 `{}`。业务脚本无需调用或展示补充接口，也无需等待补充接口。
 
 - 需要展示请求时，使用浏览器实际发出的 HTTP 请求，在 F12 核对触发动作、请求路径和响应。若明确要求仅新增模拟交互，先记录原按钮行为、业务请求、页面数据及状态，新增请求独立执行，其失败也应保持原操作可用。按不同路径核对约定数量，在接口或交付说明标清模拟范围。数量和路径由当前项目确定。
 

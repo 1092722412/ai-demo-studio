@@ -42,15 +42,34 @@ export async function archiveMediaProject(outputPath, projectDir, files, signal)
   }
 }
 
-function run(command, args, cwd, signal) {
+function run(command, args, cwd, outputPath, signal) {
   signal.throwIfAborted();
   return new Promise((done, reject) => {
     const windows = process.platform === 'win32';
-    const child = spawn(command, args, { cwd, stdio: 'ignore', windowsHide: true, detached: !windows,
+    const child = spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: !windows,
       env: { ...process.env, ...mediaToolPaths(), ...mediaBrowserPath(), HYPERFRAMES_RENDER_DETACHED: '0',
         HYPERFRAMES_NO_TELEMETRY: '1', DO_NOT_TRACK: '1' } });
     let stopped = false;
     let stop = Promise.resolve();
+    let renderStage;
+    let progressLine = '';
+    let stderr = '';
+    let artifactValidated = false;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      const lines = (progressLine + chunk).split('\n');
+      progressLine = lines.pop().slice(-4096);
+      for (const line of lines) {
+        const progress = /^@hf-progress \{"code":"([a-z_]{1,40})"/.exec(line);
+        if (progress) renderStage = progress[1];
+      }
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      const output = stderr + chunk;
+      artifactValidated ||= /^\[INFO\] \[Render:trace\] \{[^\r\n]*"phase":"pipeline","status":"checkpoint"[^\r\n]*"message":"artifact validated"/m.test(output);
+      stderr = output.slice(-8192);
+    });
     function cancel() {
       if (stopped) return;
       stopped = true;
@@ -70,11 +89,23 @@ function run(command, args, cwd, signal) {
     const timer = setTimeout(cancel, 30 * 60 * 1000);
     signal.addEventListener('abort', cancel, { once: true });
     child.once('error', reject);
-    child.once('close', async (code) => {
+    child.once('close', async (code, signalName) => {
       clearTimeout(timer);
       signal.removeEventListener('abort', cancel);
       await stop;
-      if (stopped || code !== 0) reject(new Error('本机媒体工具未完成。'));
+      // Windows 下 HyperFrames 可能在验证并写完成片后异常退出，交由工作台独立复检。
+      if (!stopped && !signal.aborted && windows && (code >>> 0) === 0xc0000409 && artifactValidated) {
+        const output = await stat(outputPath).catch(() => null);
+        if (output?.isFile() && output.size > 0) { done(); return; }
+      }
+      if (stopped || code !== 0) {
+        const failure = stopped ? 'RENDER_TIMEOUT'
+          : /ENOSPC|no space left|not enough space on the disk|disk full/i.test(stderr) ? 'RENDER_DISK_FULL'
+          : /Target closed|Session closed|browser.*(?:crash|disconnect)|Failed to launch the browser|ProtocolError/i.test(stderr) ? 'RENDER_BROWSER_FAILED'
+          : /ffmpeg.*(?:error|failed|not found|ENOENT)|(?:encoder|encode|extraction) failed/i.test(stderr) ? 'RENDER_FFMPEG_FAILED'
+          : 'RENDER_TOOL_FAILED';
+        reject(Object.assign(new Error('HyperFrames 未完成渲染。'), { code: failure, renderStage, exitCode: code, signalName }));
+      }
       else done();
     });
   });
@@ -120,5 +151,5 @@ export async function renderHyperFrames({ projectDir, outputPath, fps, signal })
     throw Object.assign(new Error('HyperFrames CLI 入口不可用。'), { code: 'HYPERFRAMES_UNAVAILABLE', cause });
   }
   const workers = process.platform === 'win32' ? ['--workers', '1'] : [];
-  await run(process.execPath, [cliPath, 'render', '--output', outputPath, '--format', 'mp4', '--fps', String(fps), ...workers], projectDir, signal);
+  await run(process.execPath, [cliPath, 'render', '--output', outputPath, '--format', 'mp4', '--fps', String(fps), ...workers], projectDir, outputPath, signal);
 }

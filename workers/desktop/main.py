@@ -183,7 +183,7 @@ def prepare_data(preparation, target, control):
         raise InvalidPreparation() from error
 
 
-def run_steps(control, observer, plan, audio, current_step):
+def run_steps(control, observer, plan, audio, current_step, rehearsal=False):
     duration = {clip["narrationId"]: clip["durationMs"] for clip in audio}
     for step in plan["steps"]:
         current_step[:] = [step["id"]]
@@ -192,7 +192,13 @@ def run_steps(control, observer, plan, audio, current_step):
         started = monotonic_ms()
         control.emit("step.started", stepId=step["id"], monotonicMs=started, rects=start_rects)
         for action in step["actions"]:
-            observer.action(action, step["timeoutMs"])
+            try:
+                observer.action(action, step["timeoutMs"])
+            except StepError as error:
+                if not rehearsal or error.checks is not None:
+                    raise
+                raise StepError([{"target": action["target"], "op": action["op"], "expected": "可执行",
+                                  "actual": "无法执行", "passed": False}]) from error
         timeout = monotonic_ms() + step["timeoutMs"]
         checks = None
         while True:
@@ -205,22 +211,29 @@ def run_steps(control, observer, plan, audio, current_step):
                 # 刷新期间 iframe 可能短暂不存在，保留最近一次实测直到超时。
                 pass
             if monotonic_ms() >= timeout:
+                if rehearsal and checks is None:
+                    checks = [{**check, "actual": None, "passed": False} for check in step["checks"]]
                 raise StepError(checks)
             control.pause(min(80, max(0, timeout - monotonic_ms())), observer.guard)
         rects = observer.rects(step["id"], "verified")
         verified = monotonic_ms()
         control.emit("step.verified", stepId=step["id"], monotonicMs=verified, checks=checks, rects=rects)
-        spans = {"start": [], "verified": []}
-        for line in plan["narration"]:
-            if line["stepId"] == step["id"]:
-                spans[line["anchor"]].append(duration[line["id"]])
-        end = step_end_ms(started, verified, step["holdMs"], spans["start"], spans["verified"])
-        control.pause(end - monotonic_ms(), observer.guard)
+        if not rehearsal:
+            spans = {"start": [], "verified": []}
+            for line in plan["narration"]:
+                if line["stepId"] == step["id"]:
+                    spans[line["anchor"]].append(duration[line["id"]])
+            end = step_end_ms(started, verified, step["holdMs"], spans["start"], spans["verified"])
+            control.pause(end - monotonic_ms(), observer.guard)
         control.emit("step.finished", stepId=step["id"], monotonicMs=monotonic_ms())
 
 
 def record(control, prepare, current_step):
     data = prepare["payload"]
+    mode = data.get("mode", "recording")
+    if mode not in ("recording", "rehearsal"):
+        raise InvalidPreparation()
+    rehearsal = mode == "rehearsal"
     target = data["target"]
     if not valid_recording_url(target.get("url")):
         raise InvalidPreparation()
@@ -236,12 +249,13 @@ def record(control, prepare, current_step):
     plan = data["plan"]
     if data["effectiveProfile"] != plan["profile"] or data["manifest"]["projectId"] != plan["projectId"]:
         raise InvalidPreparation()
-    capture_path = Path(data["capturePath"])
-    if not capture_path.is_absolute() or os.path.lexists(capture_path) or not capture_path.name.endswith(".mp4.partial"):
-        raise InvalidPreparation()
     if sys.platform != "win32":
         raise ImportError("录制 Worker 需要 Windows")
-    executable = ffmpeg_command()
+    if not rehearsal:
+        capture_path = Path(data["capturePath"])
+        if not capture_path.is_absolute() or os.path.lexists(capture_path) or not capture_path.name.endswith(".mp4.partial"):
+            raise InvalidPreparation()
+        executable = ffmpeg_command()
     with WindowsDesktop() as native:
         control.hotkey = native.stop_pressed
         import pyautogui
@@ -260,7 +274,13 @@ def record(control, prepare, current_step):
             first = plan["steps"][0]["actions"][0]
             if first["op"] != "observe":
                 current_step[:] = [plan["steps"][0]["id"]]
-                observer.preflight(first["target"])
+                try:
+                    observer.preflight(first["target"])
+                except StepError as error:
+                    if not rehearsal:
+                        raise
+                    raise StepError([{"target": first["target"], "op": first["op"], "expected": "可定位",
+                                      "actual": "无法定位", "passed": False}]) from error
                 current_step.clear()
             control.guard()
             control.emit("ready", commandId=prepare["commandId"],
@@ -269,6 +289,10 @@ def record(control, prepare, current_step):
             if start["payload"].get("prepareCommandId") != prepare["commandId"]:
                 raise ValueError("准备指令已失效")
             observer.guard()
+            if rehearsal:
+                observer.profile = {**observer.profile, "moveMs": 32, "preClickMs": 0}
+                run_steps(control, observer, plan, [], current_step, rehearsal=True)
+                return None
             try:
                 capture = Capture(executable, str(capture_path), observer.screen.bounds, plan["profile"]["output"]["fps"])
             except OSError as error:
@@ -284,6 +308,9 @@ def record(control, prepare, current_step):
                 capture.close()
                 raise
             return capture.close(require_complete=True)
+        except pyautogui.FailSafeException as error:
+            control._stop("desktop_failsafe")
+            raise StopRequested() from error
         finally:
             try:
                 tab.close()
@@ -303,7 +330,10 @@ def main():
     try:
         samples = record(control, control.next("prepare"), current_step)
         control.guard()
-        control.emit("capture.finished", syncSamples=samples)
+        if samples is None:
+            control.emit("rehearsal.finished")
+        else:
+            control.emit("capture.finished", syncSamples=samples)
     except StopRequested:
         if control.reason == "lost":
             fail("WORKER_TIMEOUT")

@@ -5,7 +5,7 @@ import { createArtifactService } from '../dist-server/artifacts.js';
 import { fixture, makePlan, runningTask, sourceZip, waitForTask } from './plan-fixture.mjs';
 
 export async function mediaFixture(t, render = async ({ outputPath }) => writeFile(outputPath, '合成成片'), openStudio) {
-  const ctx = await fixture(t, undefined, undefined, undefined, {
+  const ctx = await fixture(t, undefined, undefined, {
     render, openStudio, probeVideo: async () => ({ durationMs: 3000, widthPx: 640, heightPx: 360 }),
   });
   const { repository, id, send, request } = ctx;

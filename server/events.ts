@@ -9,6 +9,7 @@ export type PublicTaskEvent = {
 };
 
 const terminalEvents = new Set(['task.succeeded', 'task.failed', 'task.cancelled', 'task.interrupted']);
+const batchSize = 200;
 
 export async function* readTaskEvents(
   repository: StudioRepository,
@@ -19,13 +20,14 @@ export async function* readTaskEvents(
 ): AsyncGenerator<PublicTaskEvent> {
   let cursor = afterSeq;
   while (!signal.aborted) {
-    const batch = repository.listEvents(taskId, cursor, 200);
+    const batch = repository.listEvents(taskId, cursor, batchSize);
     for (const item of batch) {
       if (signal.aborted || item.seq <= cursor) continue;
       cursor = item.seq;
       yield toPublicEvent(item);
       if (terminalEvents.has(item.type)) return;
     }
+    if (batch.length === batchSize) continue;
     const task = repository.getTask(taskId);
     if (!task) return;
     if (isTerminal(task.state) && cursor >= repository.getLastEventSeq(taskId)) return;

@@ -99,8 +99,8 @@ async function setup(t, { mode = 'success', output = generated, denyPublication 
     return waitForTask(send, response.json().data.taskId);
   };
   return { id, request, send, start, save, done, seedSource, repository, directory, close, readTrace,
-    setPlan: (draft) => { plan = draft; }, setScopedDelivery: (draft, targets) =>
-      writeFile(scopedDelivery, JSON.stringify({ planDraftJson: JSON.stringify(draft), previewTargetsJson: JSON.stringify(targets) })) };
+    setPlan: (draft) => { plan = draft; }, setScopedDelivery: (draft, targets, chat) =>
+      writeFile(scopedDelivery, JSON.stringify({ planDraftJson: JSON.stringify(draft), previewTargetsJson: JSON.stringify(targets), chat })) };
 }
 
 test('首次生成固定已保存组合，修复及后续对话沿用已发布组合', async (t) => {
@@ -143,7 +143,7 @@ test('首次生成固定已保存组合，修复及后续对话沿用已发布�
 test('生成校验不通过时将明细交回同一 Codex 对话，通过后才替换旧源码', async (t) => {
   let calls = 0;
   const failure = { rule: 'pagination', page: 'rules', element: 'rule-list', reason: '缺少分页。' };
-  const { id, start, done, seedSource, repository, readTrace } = await setup(t, {
+  const { id, start, done, seedSource, repository, readTrace, send } = await setup(t, {
     systemGenerationCheck: async () => (++calls === 1 ? [failure] : []),
   });
   const oldSource = await seedSource();
@@ -154,6 +154,12 @@ test('生成校验不通过时将明细交回同一 Codex 对话，通过后才�
   assert.equal(turns.length, 2);
   assert.equal(turns[0].params.threadId, turns[1].params.threadId);
   assert.match(turns[1].params.input[0].text, /rule-list.*缺少分页/);
+  const audit = (await send('GET', `/api/v1/tasks/${result.taskId}/ai-input?projectId=${id}`)).json().data.turns;
+  assert.deepEqual(audit.map(({ reason, prompt }) => [reason, prompt]), [
+    ['initial', turns[0].params.input[0].text], ['system-repair', turns[1].params.input[0].text],
+  ]);
+  assert.deepEqual(audit[1].reusedFrom, { taskId: result.taskId, turnKey: audit[0].turnKey });
+  assert.equal(audit[1].tools.find(({ name }) => name === 'get_current_source').text, 'const readback = true;');
   assert.ok(repository.getArtifactPath(id, oldSource));
   assert.notEqual(repository.getProject(id).currentSourceId, oldSource);
   assert.equal(repository.listEvents(result.taskId).filter((entry) => entry.type === 'tool.finished'
@@ -286,6 +292,14 @@ test('文字分析、确认、同轮方案交付及脚本覆盖校验相互衔�
   assert.deepEqual(saved.json().data.issues, []);
   const script = await done(await request('POST', '/scripts', { requestId: 'scope-script' }));
   assert.equal(script.state, 'succeeded', JSON.stringify(script.error));
+  const currentScope = await request('GET', '/scope');
+  const scopeItems = currentScope.json().data.items;
+  const changedScope = await request('PUT', '/scope', { items: [{ ...scopeItems[0], outcome: '更新预期结果' }] },
+    { 'if-match': currentScope.headers.etag });
+  assert.equal(changedScope.json().data.confirmed, false);
+  assert.ok((await request('GET', '/plan')).json().data.issues.some(({ code }) => code === 'SCOPE_SOURCE_STALE'));
+  const restoredScope = await request('PUT', '/scope', { items: scopeItems, confirm: true }, { 'if-match': changedScope.headers.etag });
+  assert.equal(restoredScope.json().data.editToken, editToken);
   const revision = structuredClone(draft);
   revision.narration[0].text = '新提案不会覆盖已存讲解。';
   await setScopedDelivery(revision, { [requirementId]: 'result' });
@@ -295,6 +309,138 @@ test('文字分析、确认、同轮方案交付及脚本覆盖校验相互衔�
   assert.equal(after.state, 'needs_update');
   assert.deepEqual(after.draft, draft);
   assert.deepEqual(after.proposal, revision);
+});
+
+test('同一项目对话答疑及修改，修改绑定已发布范围，失败时保留当前版本', async (t) => {
+  let failCheck = false;
+  let checks = 0;
+  let pauseCheck = false;
+  const checking = Promise.withResolvers();
+  const { id, request, send, done, setScopedDelivery, repository, readTrace } = await setup(t, { scoped: true,
+    systemGenerationCheck: async (_project, signal) => {
+      checks += 1;
+      if (pauseCheck) {
+        checking.resolve();
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
+      return failCheck ? [{ rule: 'filters', page: 'workspace', element: 'search', reason: '按钮未对齐' }] : [];
+    } });
+  const initial = await request('GET', '/scope');
+  const confirmed = await request('PUT', '/scope', { confirm: true,
+    items: [{ text: '查看结果', system: '查询页', demonstration: '打开结果', outcome: '显示测试值' }] },
+  { 'if-match': initial.headers.etag });
+  const { editToken, items: [{ id: requirementId }] } = confirmed.json().data;
+  const draft = makePlan(id);
+  draft.source = { ...draft.source, kind: 'generated', adapterId: 'generated-local-node' };
+  draft.data.resetStrategy = 'seed';
+  draft.features[0].requirementId = requirementId;
+  const question = '为什么没对齐';
+  const feedback = '请把查询按钮对齐';
+  const followUp = '就按刚才说的改';
+  const outOfScope = '新增审批业务';
+  await setScopedDelivery(draft, { [requirementId]: 'result' }, {
+    [question]: { reply: '查询按钮可以和输入框底部对齐。', project: null },
+    [feedback]: { reply: '已对齐查询按钮。', project: generated },
+    [followUp]: { reply: '已按刚才的意见修改。', project: generated },
+    [outOfScope]: { reply: '请先在需求表确认新增审批业务。', project: null },
+  });
+  const start = (purpose, requestId, text, details = {}) => request('POST', '/messages', { purpose, requestId, text, ...details });
+  const first = await done(await start('system', 'build', '生成', { scopeToken: editToken }));
+  assert.equal(first.state, 'succeeded', JSON.stringify(first.error));
+  const details = { conversationId: first.conversationId };
+  const source = () => repository.getProject(id).currentSourceId;
+  const original = source();
+  for (const [key, text] of [['question', question], ['out-of-scope', outOfScope]]) {
+    assert.equal((await done(await start('discuss', key, text, details))).state, 'succeeded');
+    assert.equal(source(), original);
+  }
+  assert.equal(checks, 1);
+  for (const [key, text] of [['edit', feedback], ['follow-up', followUp]]) {
+    const before = source();
+    const task = await done(await start('discuss', key, text, details));
+    assert.equal(task.state, 'succeeded', JSON.stringify(task.error));
+    assert.notEqual(source(), before);
+    assert.equal(task.result.sourceArtifactId, source());
+    assert.deepEqual(task.result.planIssues, []);
+    assert.equal((await request('GET', '/scope')).json().data.publishedToken, editToken);
+  }
+  assert.equal(checks, 3);
+  assert.ok((await readTrace()).some((entry) => entry.purpose === 'discuss' &&
+    entry.messages?.at(-1)?.text === followUp && entry.messages.some((message) => message.text === feedback)));
+  const updated = source();
+  failCheck = true;
+  const failed = await done(await start('discuss', 'failed', feedback, details));
+  assert.equal(failed.error.code, 'GENERATION_CHECK_FAILED');
+  assert.equal(source(), updated);
+  pauseCheck = true;
+  const pending = await start('discuss', 'cancel', feedback, details);
+  assert.equal(pending.statusCode, 202, pending.body);
+  await checking.promise;
+  assert.equal((await send('POST', '/api/v1/tasks/' + pending.json().data.taskId + '/cancel', {})).statusCode, 202);
+  assert.equal((await done(pending)).state, 'cancelled');
+  assert.equal(source(), updated);
+  pauseCheck = false;
+  const scope = await request('GET', '/scope');
+  assert.deepEqual(scope.json().data.items, confirmed.json().data.items);
+  assert.equal(scope.json().data.editToken, editToken);
+  await request('PUT', '/scope', { confirm: true, items: [{ ...scope.json().data.items[0], outcome: '显示新值' }] },
+    { 'if-match': scope.headers.etag });
+  const stale = await done(await start('discuss', 'stale', feedback, details));
+  assert.equal(stale.error.code, 'SCOPE_UNCONFIRMED');
+  const staleReply = await done(await start('discuss', 'stale-question', question, details));
+  assert.equal(staleReply.state, 'succeeded');
+  assert.equal(source(), updated);
+});
+
+test('统一发送在同一对话整理需求，实际变化才取消确认，拒绝越权或混合交付', async (t) => {
+  const { request, done, setScopedDelivery, repository, readTrace, id } = await setup(t, { scoped: true });
+  const readScope = async () => (await request('GET', '/scope')).json().data;
+  const before = await request('GET', '/scope');
+  const row = { text: '查询记录', system: '支持查询', demonstration: '点击查询', outcome: '显示记录' };
+  const confirmed = (await request('PUT', '/scope', { confirm: true, items: [row, { ...row, text: '已排除条目', excluded: true }] },
+    { 'if-match': before.headers.etag })).json().data;
+  const same = { ...row, id: confirmed.items[0].id, question: '', recommendation: '', sourceRef: null };
+  const added = { ...same, id: null, text: '填写驳回原因', system: '驳回时填写原因' };
+  const reply = '已整理本轮反馈。';
+  await setScopedDelivery({}, {}, {
+    '保持原范围': { reply, project: null, items: [same] },
+    '新增并生成': { reply, project: null, items: [added] },
+    '错误编号': { reply, project: null, items: [{ ...added, id: 'r-unknown' }] },
+    '重复编号': { reply, project: null, items: [same, same] },
+    '排除项编号': { reply, project: null, items: [{ ...same, id: confirmed.items[1].id }] },
+    '混合结果': { reply, project: generated, items: [added] },
+  });
+  let conversationId;
+  let requestNumber = 0;
+  const send = async (message) => {
+    const task = await done(await request('POST', '/messages', { purpose: 'discuss', requestId: 'chat-' + ++requestNumber, text: message, conversationId }));
+    conversationId ??= task.conversationId;
+    assert.equal(task.conversationId, conversationId);
+    return task;
+  };
+  const unchanged = await send('保持原范围');
+  assert.equal(unchanged.state, 'succeeded');
+  assert.equal(unchanged.result.scopeChanged, undefined);
+  assert.deepEqual(await readScope(), confirmed);
+  for (const message of ['错误编号', '重复编号', '排除项编号', '混合结果']) {
+    assert.equal((await send(message)).error?.code, 'OUTPUT_INVALID');
+    assert.deepEqual(await readScope(), confirmed);
+  }
+  const updated = await send('新增并生成');
+  assert.equal(updated.state, 'succeeded', JSON.stringify(updated.error));
+  assert.equal(repository.listEvents(updated.taskId).find(({ type }) => type === 'task.succeeded').payload.scopeChanged, true);
+  const scope = await readScope();
+  assert.equal(scope.confirmed, false);
+  assert.deepEqual(scope.items.slice(0, 2), confirmed.items);
+  assert.equal(scope.items[2].text, added.text);
+  assert.equal(repository.getProject(id).currentSourceId, null);
+  const trace = await readTrace();
+  const schema = trace.find(({ event }) => event === 'turn-start-request').outputSchema;
+  assert.ok(schema.required.includes('items'));
+  assert.deepEqual(schema.properties.items.type, ['array', 'null']);
+  assert.deepEqual(schema.properties.items.items.properties.id.type, ['string', 'null']);
+  assert.ok(trace.some((entry) => entry.event === 'context' && entry.purpose === 'discuss' &&
+    entry.requirements.some(({ id }) => id === same.id)));
 });
 
 test('核对方案仍有动态目标问题时，刷新后仍能读取原编号草稿及完整问题', async (t) => {

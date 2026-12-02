@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGeneratedServer } from '../template/generated-server.mjs';
+import { MockConfigError, parseMockPages } from '../template/demo-api.mjs';
 import { readDemoUiAssets } from './demo-ui-assets.mjs';
 
 const timeoutMs = 20_000;
@@ -39,10 +40,27 @@ async function stopBrowser(child, closed) {
   await closed;
 }
 
-export async function checkGeneratedSystem(project, signal, uiPreset) {
+export async function checkGeneratedSystem(project, signal, uiPreset, { requireMockPages = false } = {}) {
   signal.throwIfAborted();
+  if (requireMockPages && project.mockPagesJson === undefined) {
+    return [{ rule: 'business-api', page: '', element: '', reason: '交付缺少业务接口声明 mockPagesJson。' }];
+  }
+  let mockPages;
+  try { mockPages = parseMockPages(project.mockPagesJson, project.seedJson, project.stateJson); }
+  catch (error) {
+    if (!(error instanceof MockConfigError)) throw error;
+    return [{ rule: 'business-api', page: '', element: '', reason: error.message }];
+  }
   const browser = generationCheckBrowser();
   if (!browser) throw new Error('找不到用于生成校验的 Edge 或 Chrome。可通过 DEMO_STUDIO_CHECK_BROWSER 指定路径。');
+  const { issues, hasFilters } = await checkAtWidth(browser, 1440, project, signal, uiPreset, mockPages);
+  if (issues.length || !hasFilters) return issues;
+  const narrow = await checkAtWidth(browser, 720, project, signal, uiPreset, mockPages);
+  return narrow.issues.map((issue) => ({ ...issue, reason: '窄宽视口下，' + issue.reason }));
+}
+
+async function checkAtWidth(browser, width, project, signal, uiPreset, mockPages) {
+  signal.throwIfAborted();
   const directory = await mkdtemp(join(tmpdir(), 'studio-generation-check-'));
   let server;
   let child;
@@ -54,7 +72,7 @@ export async function checkGeneratedSystem(project, signal, uiPreset) {
     const [script, ui] = await Promise.all([template('check-demo-ui.js'), readDemoUiAssets(uiPreset)]);
     await mkdir(join(directory, 'seed'));
     await Promise.all(Object.entries({
-      'manifest.json': JSON.stringify({ title: project.title, studioUi: 1, uiPreset }),
+      'manifest.json': JSON.stringify({ title: project.title, studioUi: 1, uiPreset, mockPages }),
       'page.html': project.body,
       'style.css': project.css,
       'app.js': project.script,
@@ -66,9 +84,9 @@ export async function checkGeneratedSystem(project, signal, uiPreset) {
     const verification = { token, report, script: `(${script.trim()})((() => {
       const send = fetch.bind(window);
       const url = new URL('/__studio_check/result', location.href);
-      return (issues) => { void send(url, { method: 'POST',
-        body: JSON.stringify({ token: ${JSON.stringify(token)}, issues }) }).catch(() => {}); };
-    })());` };
+      return (issues, hasFilters) => { void send(url, { method: 'POST',
+        body: JSON.stringify({ token: ${JSON.stringify(token)}, issues, hasFilters }) }).catch(() => {}); };
+    })(), ${JSON.stringify(mockPages ?? null)}, ${width === 1440});` };
     server = await createGeneratedServer({ sourceDir: directory, dataDir: join(directory, '.runtime'), verification });
     const address = await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -84,7 +102,7 @@ export async function checkGeneratedSystem(project, signal, uiPreset) {
       child = spawn(browser, [
         '--headless', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-        '--user-data-dir=' + join(directory, 'browser-profile'), '--window-size=1440,900',
+        '--user-data-dir=' + join(directory, 'browser-profile'), `--window-size=${width},900`,
         'http://127.0.0.1:' + address.port + '/',
       ], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
       closed = new Promise((resolve) => child.once('close', resolve));

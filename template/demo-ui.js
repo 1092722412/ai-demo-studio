@@ -4,16 +4,21 @@
   const navigation = new WeakMap();
   const pagination = new WeakMap();
   const titles = new Map();
+  const groups = new Map();
   let currentPage;
 
   function showPage(id) {
     if (!pages.has(id)) return;
+    const changed = currentPage !== id;
     currentPage = id;
     for (const [key, panel] of pages) panel.hidden = key !== id;
     for (const [button, target] of titles) {
-      if (target === id) button.setAttribute('aria-current', 'page');
-      else button.removeAttribute('aria-current');
+      if (target === id) {
+        button.setAttribute('aria-current', 'page');
+        groups.get(button)?.setOpen(true);
+      } else button.removeAttribute('aria-current');
     }
+    if (changed) document.dispatchEvent(new CustomEvent('studio:page-enter', { detail: id }));
   }
 
   function showLocation() {
@@ -23,6 +28,18 @@
 
   function initializeNavigation() {
     for (const panel of document.querySelectorAll('[data-studio-panel][id]')) pages.set(panel.id, panel);
+    for (const group of document.querySelectorAll('[data-studio-nav-group]')) {
+      const toggle = group.querySelector(':scope > button[type="button"][aria-expanded][aria-controls]');
+      const list = toggle && document.getElementById(toggle.getAttribute('aria-controls'));
+      if (list?.localName !== 'div' || list.parentElement !== group) continue;
+      const setOpen = (open) => {
+        toggle.setAttribute('aria-expanded', String(open));
+        list.hidden = !open;
+      };
+      for (const entry of list.querySelectorAll('button[data-studio-view]')) groups.set(entry, { toggle, list, setOpen });
+      setOpen(false);
+      toggle.addEventListener('click', () => setOpen(toggle.getAttribute('aria-expanded') !== 'true'));
+    }
     for (const button of document.querySelectorAll('button[type="button"][data-studio-view]')) {
       const target = button.dataset.studioView;
       if (!pages.has(target)) continue;
@@ -121,5 +138,5 @@
   Object.defineProperty(window, 'DemoUI', { value: Object.freeze({ pagination: createPagination, cardPagination: createCardPagination }) });
   initializeNavigation();
   // 仅校验实例挂载检查器。正式预览和交付页不加载检查代码。
-  window.__studioRunGenerationCheck?.({ navigation, pagination, pages, showPage });
+  window.__studioRunGenerationCheck?.({ navigation, pagination, pages, groups, showPage, showLocation });
 })();

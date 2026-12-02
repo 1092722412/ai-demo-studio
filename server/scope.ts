@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { PlanError, planObject, type Issue } from './plans.js';
 import type { ProjectRecord, ProjectScope, ScopeItem, StudioRepository } from './store/repository.js';
 
@@ -55,13 +56,21 @@ function normalizeItems(repository: StudioRepository, projectId: string, values:
 
 export function applyScopeAnalysis(repository: StudioRepository, projectId: string, values: unknown) {
   const scope = repository.getScope(projectId);
-  if (!scope) return;
+  if (!scope) return false;
+  const available = new Set(scope.items.filter(({ excluded }) => !excluded).map(({ id }) => id));
+  if (Array.isArray(values)) for (const value of values) {
+    const id = planObject(value)?.id;
+    if (id !== undefined && (typeof id !== 'string' || !available.delete(id))) {
+      throw new PlanError('OUTPUT_INVALID', '需求更新返回了无效、已排除或重复的条目编号。');
+    }
+  }
   const proposed = normalizeItems(repository, projectId, values, scope.items, true);
   const comparable = (item: ScopeItem) => item.sourceRef
     ? JSON.stringify([item.sourceRef.artifactId, item.sourceRef.locator, item.sourceRef.quote]) : item.text.replace(/\s+/g, '');
   const existing = new Set(scope.items.flatMap((item) => [comparable(item), item.text.replace(/\s+/g, '')]));
-  const replacements = proposed.filter((item) => scope.items.some((old) => old.id === item.id));
-  const additions = proposed.filter((item) => !scope.items.some((old) => old.id === item.id)).filter((item) => {
+  const previous = new Map(scope.items.map((item) => [item.id, item]));
+  const replacements = proposed.filter((item) => previous.has(item.id) && !isDeepStrictEqual(previous.get(item.id), item));
+  const additions = proposed.filter((item) => !previous.has(item.id)).filter((item) => {
     const key = comparable(item);
     const text = item.text.replace(/\s+/g, '');
     if (existing.has(key) || existing.has(text)) return false;
@@ -74,7 +83,9 @@ export function applyScopeAnalysis(repository: StudioRepository, projectId: stri
     const items = [...scope.items.map((item) => replaced.get(item.id) ?? item), ...additions];
     if (items.length > 200) throw new PlanError('VALIDATION_FAILED', '需求表最多支持 200 项。', 422, '/items');
     repository.saveScope(projectId, { items, confirmedToken: null });
+    return true;
   }
+  return false;
 }
 
 export function confirmedScope(project: ProjectRecord, scope: ProjectScope | null) {
@@ -157,9 +168,11 @@ export function validatedPreviewTargets(value: unknown, items: ScopeItem[], cont
 
 export function scopePlanIssues(repository: StudioRepository, projectId: string, value: unknown): Issue[] {
   const scope = repository.getScope(projectId);
-  if (!scope?.confirmedToken) return [];
+  if (!scope) return [];
+  const project = repository.getProject(projectId);
+  const confirmed = project && confirmedScope(project, scope);
   const binding = sourceScope(repository, projectId);
-  if (binding.token !== scope.confirmedToken) {
+  if (!confirmed || binding.token !== confirmed) {
     return [{ path: '/source', code: 'SCOPE_SOURCE_STALE', message: '当前源码尚未按已确认的需求表生成。' }];
   }
   const draft = planObject(value);

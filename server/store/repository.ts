@@ -114,6 +114,16 @@ export type PlanRecord = {
   updatedAt: string;
 };
 
+export type OperationDraftRecord = {
+  projectId: string;
+  sourceId: string;
+  editToken: string;
+  body: Record<string, unknown>;
+  generated: Record<string, unknown>;
+  pendingIds: string[];
+  changedFeatureId?: string;
+};
+
 export type SettingsRecord = {
   scope: string;
   values: unknown;
@@ -190,6 +200,9 @@ export type StudioRepository = {
   getTaskByRequest(projectId: string, requestId: string): TaskRecord | null;
   listTasks(projectId: string): TaskRecord[];
   listEvents(taskId: string, afterSeq?: number, limit?: number): EventRecord[];
+  listAiInput(taskId: string): AiInputEntry[];
+  appendAiInput(taskId: string, entry: AiInputEntry): void;
+  priorAiSkill(projectId: string, conversationId: string, threadId: string, digest: string): SkillReadRef | null;
   getLastEventSeq(taskId: string): number;
   getArtifact(artifactId: string, projectId?: string): ArtifactRecord | null;
   listArtifacts(projectId: string, kind?: ArtifactRecord['kind']): ArtifactRecord[];
@@ -198,6 +211,8 @@ export type StudioRepository = {
   listReviews(projectId: string, videoArtifactId: string): ReviewRecord[];
   saveReview(review: ReviewRecord): void;
   getPlan(projectId: string): PlanRecord | null;
+  getOperationDraft(projectId: string): OperationDraftRecord | null;
+  saveOperationDraft(draft: OperationDraftRecord): void;
   getScope(projectId: string): ProjectScope | null;
   saveScope(projectId: string, scope: ProjectScope): void;
   listRequirements(projectId: string): RequirementRecord[];
@@ -653,6 +668,30 @@ class SqliteStudioRepository implements StudioRepository {
     };
   }
 
+  getOperationDraft(projectId: string): OperationDraftRecord | null {
+    const row = this.database.prepare('SELECT * FROM operation_draft WHERE project_id = ?').get(projectId) as DbRow | undefined;
+    if (!row) return null;
+    return {
+      projectId, sourceId: String(row.source_artifact_id), editToken: String(row.edit_token),
+      body: parseJson(row.body_json) as OperationDraftRecord['body'],
+      generated: parseJson(row.generated_json) as OperationDraftRecord['generated'],
+      pendingIds: parseJson(row.pending_ids_json) as OperationDraftRecord['pendingIds'],
+      changedFeatureId: asNullableString(row.changed_feature_id) ?? undefined,
+    };
+  }
+
+  saveOperationDraft(draft: OperationDraftRecord): void {
+    this.database.prepare(`
+      INSERT INTO operation_draft (
+        project_id, source_artifact_id, edit_token, body_json, generated_json, pending_ids_json, changed_feature_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(project_id) DO UPDATE SET
+        source_artifact_id = excluded.source_artifact_id, edit_token = excluded.edit_token, body_json = excluded.body_json,
+        generated_json = excluded.generated_json, pending_ids_json = excluded.pending_ids_json, changed_feature_id = excluded.changed_feature_id
+    `).run(draft.projectId, draft.sourceId, draft.editToken, JSON.stringify(draft.body), JSON.stringify(draft.generated),
+      JSON.stringify(draft.pendingIds), draft.changedFeatureId ?? null);
+  }
+
   getSettings(scope: string): SettingsRecord | null {
     this.assertOpen();
     const row = this.database.prepare('SELECT * FROM settings WHERE scope = ?').get(scope) as DbRow | undefined;
@@ -771,6 +810,32 @@ class SqliteStudioRepository implements StudioRepository {
       `).run(event.taskId, seq, event.type, stableStringify(event.payload), event.createdAt);
       return { ...event, seq };
     });
+  }
+
+  listAiInput(taskId: string): AiInputEntry[] {
+    this.assertOpen();
+    return (this.database.prepare('SELECT entry_json FROM ai_input_entry WHERE task_id = ? ORDER BY id')
+      .all(taskId) as DbRow[]).map((row) => JSON.parse(String(row.entry_json)) as AiInputEntry);
+  }
+
+  appendAiInput(taskId: string, entry: AiInputEntry): void {
+    this.assertOpen();
+    this.database.prepare('INSERT INTO ai_input_entry (task_id, entry_json) VALUES (?, ?)')
+      .run(taskId, JSON.stringify(entry));
+  }
+
+  priorAiSkill(projectId: string, conversationId: string, threadId: string, digest: string): SkillReadRef | null {
+    this.assertOpen();
+    const row = this.database.prepare(`
+      SELECT t.id AS task_id, a.entry_json FROM task t JOIN ai_input_entry a ON a.task_id = t.id
+      WHERE t.project_id = ? AND t.conversation_id = ?
+        AND json_extract(a.entry_json, '$.kind') = 'skill-state'
+        AND json_extract(a.entry_json, '$.threadId') = ?
+      ORDER BY a.id DESC LIMIT 1
+    `).get(projectId, conversationId, threadId) as DbRow | undefined;
+    if (!row) return null;
+    const entry = JSON.parse(String(row.entry_json)) as Extract<AiInputEntry, { kind: 'skill-state' }>;
+    return entry.digest === digest ? { taskId: String(row.task_id), turnKey: entry.turnKey } : null;
   }
 
   registerArtifact(artifact: ArtifactRecord): ArtifactRecord {
@@ -1112,3 +1177,4 @@ function assertContained(rootReal: string, fileReal: string): void {
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return Boolean(value && typeof value === 'object' && 'then' in value && typeof (value as { then?: unknown }).then === 'function');
 }
+import type { AiInputEntry, SkillReadRef } from '../ai/contracts.js';

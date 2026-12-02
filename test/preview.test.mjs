@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { join, sep } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import { strToU8, unzipSync, zipSync } from 'fflate';
 import { createArtifactService } from '../dist-server/artifacts.js';
@@ -23,6 +24,31 @@ function generated(title) {
   };
 }
 
+test('旧版样例读取使用受保护的数据接口，其他 fetch 不携带演示令牌', async (t) => {
+  const ctx = await fixture(t);
+  await publish(ctx, { ...generated('旧版样例'), 'app.js': "fetch('./seed/data.json'); fetch('./seed/state.json');",
+    'seed/data.json': '{"items":[1]}', 'seed/state.json': '{"selected":2}' });
+  const origin = await openPreview(ctx.request);
+  const page = await (await fetch(origin + '/demo', { headers: { 'sec-fetch-dest': 'iframe' } })).text();
+  const scriptPath = page.match(/src="([^"]+legacy-seed\.js)"/)?.[1];
+  assert.ok(scriptPath);
+  assert.ok(page.indexOf(scriptPath) < page.indexOf('/app.js'));
+  const token = page.match(/name="demo-token" content="([^"]+)"/)[1];
+  const window = { fetch(path, init) {
+    if (path.startsWith('/api/')) return fetch(origin + path, { ...init, headers: { ...Object.fromEntries(init.headers), origin: 'null' } });
+    return { path, init };
+  } };
+  runInNewContext(await (await fetch(origin + scriptPath)).text(), { window, Headers,
+    document: { querySelector: () => ({ content: token }) } });
+  assert.deepEqual(await (await window.fetch('./seed/data.json')).json(), { items: [1] });
+  assert.deepEqual(await (await window.fetch('./seed/state.json')).json(), { selected: 2 });
+  const options = { method: 'POST' };
+  assert.equal(window.fetch('./seed/data.json', options).init, options);
+  assert.equal(window.fetch('https://example.invalid/seed/data.json').init, undefined);
+  assert.equal((await fetch(origin + '/seed/data.json')).status, 404);
+  assert.equal((await fetch(origin + '/api/seed', { headers: { origin: 'null' } })).status, 403);
+});
+
 async function publish({ repository, id }, entries, partial = false) {
   const task = repository.listTasks(id)[0] ?? runningTask(repository, id, 't-preview');
   const bytes = zipSync(Object.fromEntries(Object.entries(entries).map(([name, value]) => [name, strToU8(value)])));
@@ -40,10 +66,19 @@ async function openPreview(request) {
   return previewUrl;
 }
 
-test('冻结的风格在工作台预览与解压独立启动时使用同一资源', { timeout: 15000 }, async (t) => {
+for (const withMocks of [false, true]) test(
+  (withMocks ? '带业务接口' : '旧版无接口声明') + '的源码在工作台预览与解压独立启动时使用同一资源',
+  { timeout: 15000 }, async (t) => {
   const { id, repository, request, root } = await fixture(t);
-  const project = { title: '合成风格交付', body: '<div data-demo-shell><main id="workspace">演示</main></div>',
+  const mockRoute = (name) => ({ path: '/api/v1/' + name, method: 'GET', source: 'empty' });
+  const mockPagesJson = JSON.stringify([{ page: 'workspace', enter: [mockRoute('device-types')],
+    actions: [{ button: 'inspect', routes: ['device-summary', 'device-labels', 'device-locations', 'device-alerts',
+      'device-statuses', 'device-owners', 'device-groups', 'device-trends', 'device-profiles', 'device-models',
+      'device-policies', 'device-ports', 'device-health', 'device-availability'].map(mockRoute) }] }]);
+  const project = { title: '合成风格交付',
+    body: '<div data-demo-shell><main id="workspace"><button id="inspect">查看</button></main></div>',
     css: 'main { display: block; }', script: 'document.title = "完成";', seedJson: '{}', stateJson: '{}',
+    ...(withMocks ? { mockPagesJson } : {}),
     controls: [{ id: 'workspace', label: '演示' }], acceptance: [{ operation: '打开', result: '显示演示' }] };
   const preset = { version: 1, paletteId: 'mint', styleId: 'list-detail' };
   const zip = await buildSystemSource({ kind: 'system', project, skill: { name: 'bid-demo-system', digest: 'a'.repeat(64) } }, preset);
@@ -60,7 +95,12 @@ test('冻结的风格在工作台预览与解压独立启动时使用同一资�
     assert.ok(standaloneUrl, String(output));
     for (const url of [previewUrl, standaloneUrl]) {
       const document = await fetch(url + '/demo', { headers: { 'sec-fetch-dest': 'iframe' } });
-      assert.match(await document.text(), /<body data-demo-style="list-detail">/);
+      const html = await document.text();
+      assert.match(html, /<body data-demo-style="list-detail">/);
+      const token = /name="demo-token" content="([^"]+)"/.exec(html)[1];
+      const mock = await fetch(url + '/api/v1/device-types', { headers: { Origin: 'null', 'X-Demo-Token': token } });
+      assert.equal(mock.status, withMocks ? 200 : 404);
+      if (withMocks) assert.deepEqual(await mock.json(), {});
       const css = await (await fetch(url + '/demo-ui.css')).text();
       assert.equal(css, await readFile(join(unpacked, 'demo-ui.css'), 'utf8'));
       assert.match(css, /--demo-accent: #0d6b52/);
@@ -133,6 +173,32 @@ test('录制适配器复用当前预览，观察脚本仅在本次录制页面�
     assert.doesNotMatch(await (await fetch(new URL(frameUrl, target.url), { headers })).text(), /recording-dom\.js/);
     await assert.rejects(previews.recordingTarget(ctx.id, 'a-stale'), { code: 'PLAN_STALE' });
     assert.equal((await previews.open(ctx.id)).previewUrl, previewUrl);
+  } finally {
+    await previews.close();
+  }
+});
+
+test('快速自测复制保留策略的数据，每次使用独立预览并清理临时数据', async (t) => {
+  const ctx = await fixture(t);
+  const source = await publish(ctx, { ...generated('合成自测'), 'seed/state.json': '{"count":0}' });
+  const previews = createPreviewService(ctx.repository);
+  try {
+    const current = await previews.recordingTarget(ctx.id, source.id);
+    await writeFile(current.data.statePath, '{"count":7}');
+    await current.close();
+    const first = await previews.rehearsalTarget(ctx.id, source.id, 'keep');
+    assert.notEqual(first.url, current.url);
+    assert.notEqual(first.data.statePath, current.data.statePath);
+    assert.equal(await readFile(first.data.statePath, 'utf8'), '{"count":7}');
+    await writeFile(first.data.statePath, '{"count":12}');
+    await first.close();
+    await assert.rejects(readFile(first.data.statePath), { code: 'ENOENT' });
+    const second = await previews.rehearsalTarget(ctx.id, source.id, 'seed');
+    assert.equal(await readFile(second.data.statePath, 'utf8'), '{"count":0}');
+    await second.close();
+    assert.equal(await readFile(current.data.statePath, 'utf8'), '{"count":7}');
+    assert.equal((await previews.open(ctx.id)).previewUrl + '/', current.url);
+    await assert.rejects(previews.rehearsalTarget(ctx.id, 'a-stale', 'keep'), { code: 'PLAN_STALE' });
   } finally {
     await previews.close();
   }

@@ -83,7 +83,7 @@ body[data-demo-style] :focus-visible { outline: 2px solid var(--demo-focus); out
 [data-demo-style] :where(h1, h2, h3, p) { margin-block: 0 .65em; }
 [data-demo-style] :where(h1) { font-size: 1.55em; }
 [data-demo-style] :where(h2) { font-size: 1.15em; }
-[data-demo-style] [data-demo-actions], [data-demo-style] [data-demo-filters] {
+[data-demo-style] [data-demo-actions] {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -120,6 +120,62 @@ body[data-demo-style] :focus-visible { outline: 2px solid var(--demo-focus); out
   cursor: pointer;
 }
 [data-demo-style] [data-demo-secondary] { background: var(--demo-surface); color: var(--demo-accent); }
+[data-studio-nav-group] { display: grid; min-width: 0; gap: 4px; }
+[data-studio-nav-group] > button[aria-controls] {
+  padding: 7px 9px;
+  border: 1px solid var(--demo-line, #d7e0e5);
+  border-radius: var(--demo-radius, 6px);
+  background: var(--demo-surface, #fff);
+  color: inherit;
+  font: inherit;
+  font-weight: 650;
+  text-align: start;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+[data-studio-nav-group] > button[aria-controls]::after { content: ' ▾'; }
+[data-studio-nav-group] > button[aria-expanded="false"]::after { content: ' ▸'; }
+[data-studio-nav-group] > div[id]:not([hidden]) { display: grid; gap: 4px; padding-inline-start: 8px; }
+[data-studio-nav-group] > [hidden] { display: none; }
+[data-studio-nav-group] .studio-view-button { overflow-wrap: anywhere; }
+[data-demo-style] [data-demo-shell] > nav:has([data-studio-nav-group]) { align-content: start; align-items: start; }
+:is([data-demo-style="classic-ledger"], [data-demo-style="compact-workbench"], [data-demo-style="filter-panel"])
+  [data-demo-shell] > nav:has([data-studio-nav-group]) { align-items: stretch; }
+
+[data-demo-filters] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+  margin-block-end: 12px;
+  box-sizing: border-box;
+}
+[data-demo-filters] > [data-demo-filter-field] {
+  flex: 1 1 11rem;
+  min-inline-size: min(100%, 11rem);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+[data-demo-filters] > [data-demo-filter-actions] {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-inline-size: 100%;
+}
+[data-demo-filter-field] :is(input:not([type="checkbox"], [type="radio"]), select, textarea),
+[data-demo-filter-actions] > button {
+  box-sizing: border-box;
+  block-size: var(--demo-filter-control-height, 36px);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  margin: 0;
+  font: inherit;
+}
+[data-demo-filter-field] :is(input:not([type="checkbox"], [type="radio"]), select, textarea) { inline-size: 100%; }
 [data-demo-style] :is([data-demo-primary], [data-demo-secondary], .studio-view-button, .studio-pagination button):hover:not(:disabled) {
   box-shadow: inset 0 0 0 1px currentColor;
 }

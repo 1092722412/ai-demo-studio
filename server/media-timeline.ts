@@ -20,7 +20,7 @@ export type CaptureManifest = {
   timebase: { syncSamples: { monotonicMs: number; videoMs: number }[] };
   plan: {
     projectId: string; profile: EffectiveProfile; steps: { id: string; checks: Check[] }[]; layers: Layer[];
-    narration: { id: string; stepId: string; anchor: 'start' | 'verified'; text: string }[];
+    narration: { id: string; stepId: string; anchor: 'start' | 'verified'; text: string; subtitleText?: string }[];
     elements: { id: string }[];
   };
   events: Event[]; audio: Clip[]; checks: (Check & { stepId: string; passed: boolean; actual: string | boolean | number | null })[];
@@ -128,9 +128,12 @@ export function compileTimeline(capture: CaptureManifest, profile: EffectiveProf
           throw new PlanError('NEEDS_RERECORD', '步骤 ' + step.id + ' 的原片展示时间容不下讲解，请重新准备并人工录制。',
             422, '/plan/narration/' + plan.narration.indexOf(line));
         }
+        const cues = line.subtitleText ? [
+          { text: line.subtitleText, startMs: clip.cues[0]!.startMs, endMs: clip.cues.at(-1)!.endMs },
+        ] : clip.cues;
         segments.push({ stepId: step.id, narrationId: line.id, audioArtifactId: clip.artifactId,
           startMs: cursor, endMs: Math.min(clipEnd, windowEnd), overlays: [],
-          cues: clip.cues.map((cue) => ({ ...cue, startMs: cursor + cue.startMs, endMs: Math.min(cursor + cue.endMs, windowEnd) })) });
+          cues: cues.map((cue) => ({ ...cue, startMs: cursor + cue.startMs, endMs: Math.min(cursor + cue.endMs, windowEnd) })) });
         audioEnd = cursor = Math.min(clipEnd, windowEnd);
       }
     }

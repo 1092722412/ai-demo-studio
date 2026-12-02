@@ -30,6 +30,13 @@ test('动态目标的前置检查和基础图层必须齐全', () => {
   assert.ok(validatePlan(plan).some(({ code }) => code === 'FEATURE_UNCOVERED'));
 });
 
+test('与讲解独立编辑的结果字幕也必须在结果验证后出现', () => {
+  const plan = makePlan();
+  plan.narration[0].anchor = 'start';
+  plan.narration[0].subtitleText = '保存成功。';
+  assert.ok(validatePlan(plan).some(({ code, path }) => code === 'RESULT_TOO_EARLY' && path === '/narration/0/anchor'));
+});
+
 test('当前方案使用 Edge 所在屏幕，旧单主屏快照仍符合契约', () => {
   const plan = makePlan();
   assert.equal(plan.profile.display, 'edgeMonitor');

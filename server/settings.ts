@@ -12,8 +12,8 @@ const defaults = {
 const forced = { display: 'edgeMonitor', devtools: 'optional', capture: 'fullDesktopWithTaskbar', input: 'pyautogui', observe: 'previewReadOnly' } as const;
 export type EffectiveProfile = typeof defaults & typeof forced;
 
-const presetScope = 'presentation-presets';
-const presetDefaults = [
+const presentationScope = 'presentation-presets';
+const legacyPresetDefaults = [
   {},
   { moveMs: 1050, preClickMs: 450, tts: { voice: 'zh-CN-YunxiNeural' },
     subtitle: { sizePx: 50, background: '#152240', opacity: 0.9 } },
@@ -22,27 +22,24 @@ const presetDefaults = [
   { moveMs: 800, preClickMs: 350, tts: { voice: 'zh-CN-YunjianNeural' },
     subtitle: { position: 'upperSafe', font: 'SimHei', sizePx: 46, background: '#0C2830', opacity: 0.85 }, output: { fps: 25 } },
 ];
-type PresetRecord = { activeId?: number; overrides?: Record<string, Record<string, unknown>> };
+type PresentationRecord = { profile?: Record<string, unknown>; activeId?: number; overrides?: Record<string, Record<string, unknown>> };
 
-function presetProfile(record: PresetRecord, id: number) {
-  const profile = resolveProfile(presetDefaults[id - 1], record.overrides?.[id]);
+function savedPresentationProfile(values: unknown): EffectiveProfile | undefined {
+  const record = values as PresentationRecord | undefined;
+  if (record?.profile) return resolveProfile(record.profile);
+  if (!record?.activeId) return;
+  const profile = resolveProfile(legacyPresetDefaults[record.activeId - 1], record.overrides?.[record.activeId]);
   return { ...profile, tts: { ...defaults.tts, voice: profile.tts.voice } };
 }
 
 export function currentProfile(repository: StudioRepository, projectId: string): EffectiveProfile {
-  const record = repository.getSettings(presetScope)?.values as PresetRecord | undefined;
-  if (record?.activeId) return presetProfile(record, record.activeId);
-  return resolveProfile(repository.getSettings('global')?.values, repository.getSettings('project:' + projectId)?.values);
+  return savedPresentationProfile(repository.getSettings(presentationScope)?.values)
+    ?? resolveProfile(repository.getSettings('global')?.values, repository.getSettings('project:' + projectId)?.values);
 }
 
 export function resolveProfile(global: unknown = {}, project: unknown = {}): EffectiveProfile {
   const merged = deepMerge(deepMerge(defaults, applyPatch({}, validateSettings(global))), applyPatch({}, validateSettings(project)));
   return { ...merged, ...forced } as EffectiveProfile;
-}
-
-export function resolveSpeech(profile: EffectiveProfile, override: unknown): EffectiveProfile['tts'] {
-  const patch = validateSettings({ tts: override }).tts as Record<string, unknown>;
-  return { ...profile.tts, ...applyPatch({}, patch) };
 }
 
 export function validateSettings(value: unknown): Record<string, unknown> {
@@ -77,13 +74,10 @@ export function createSettingsService(repository: StudioRepository) {
     const { values, editToken } = repository.ensureSettings(demoUiPresetScope);
     return { ...savedDemoUiPreset(values), editToken };
   }
-  function readPresets() {
-    const { values, editToken } = repository.ensureSettings(presetScope);
-    const record = values as PresetRecord;
-    return {
-      activeId: record.activeId ?? null, editToken,
-      presets: presetDefaults.map((_, index) => ({ id: index + 1, profile: presetProfile(record, index + 1) })),
-    };
+  function readPresentation() {
+    const { values, editToken } = repository.ensureSettings(presentationScope);
+    const profile = savedPresentationProfile(values) ?? resolveProfile(repository.getSettings('global')?.values);
+    return { profile, editToken };
   }
 
   function saveValues(scope: string, values: Record<string, unknown>, ifMatch: string) {
@@ -111,36 +105,29 @@ export function createSettingsService(repository: StudioRepository) {
       saveValues(recordingAddressScope, normalized ? { hostname: normalized } : {}, ifMatch);
       return readRecordingAddress();
     },
-    readPresets,
-    savePreset({ id, values, activate }: Record<string, unknown>, ifMatch: string | null) {
+    readPresentation,
+    savePresentation(values: unknown, ifMatch: string | null) {
       if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);
-      if (!integerIn(id, 1, presetDefaults.length)) invalid('id');
-      if ((activate !== undefined && typeof activate !== 'boolean') || (values === undefined && activate !== true)) invalid('activate');
-      const record = repository.ensureSettings(presetScope).values as PresetRecord;
-      const key = String(id);
-      if (values !== undefined) {
-        const patch = validateSettings(values);
-        const extraVoiceField = Object.keys(patch.tts ?? {}).find((field) => field !== 'voice');
-        if (extraVoiceField) invalid(`tts.${extraVoiceField}`);
-        record.overrides = { ...record.overrides, [key]: applyPatch(record.overrides?.[key] ?? {}, patch) };
-      }
-      if (activate) record.activeId = id as number;
-      saveValues(presetScope, record, ifMatch);
-      return readPresets();
+      const patch = validateSettings(values);
+      const extraVoiceField = Object.keys(patch.tts ?? {}).find((field) => field !== 'voice');
+      if (extraVoiceField) invalid(`tts.${extraVoiceField}`);
+      const { moveMs, preClickMs, tts, subtitle, output } = readPresentation().profile;
+      const profile = applyPatch({ moveMs, preClickMs, tts, subtitle, output }, patch);
+      saveValues(presentationScope, { profile }, ifMatch);
+      return readPresentation();
     },
     read(scope: string) {
       const record = repository.ensureSettings(scope);
       const global = scope === 'global' ? record : repository.ensureSettings('global');
       const projectValues = scope === 'global' ? {} : record.values;
-      const presetRecord = scope === 'global' ? undefined : repository.getSettings(presetScope)?.values as PresetRecord | undefined;
-      const activeId = presetRecord?.activeId;
-      const effective = activeId ? presetProfile(presetRecord, activeId) : resolveProfile(global.values, projectValues);
+      const presentation = scope === 'global' ? undefined : savedPresentationProfile(repository.getSettings(presentationScope)?.values);
+      const effective = presentation ?? resolveProfile(global.values, projectValues);
       const sources: Record<string, string> = {};
       for (const [key, value] of Object.entries(effective)) {
         if (!(key in defaults)) { sources[key] = 'system'; continue; }
         for (const leaf of value && typeof value === 'object' ? Object.keys(value) : ['']) {
           const field = leaf ? `${key}.${leaf}` : key;
-          sources[field] = activeId ? 'preset' : hasValue(projectValues, key, leaf) ? 'project' : hasValue(global.values, key, leaf) ? 'global' : 'default';
+          sources[field] = presentation ? 'presentation' : hasValue(projectValues, key, leaf) ? 'project' : hasValue(global.values, key, leaf) ? 'global' : 'default';
         }
       }
       return { scope, values: record.values, effective, sources, editToken: record.editToken, updatedAt: record.updatedAt };

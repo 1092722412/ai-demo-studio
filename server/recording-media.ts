@@ -4,7 +4,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { PlanError } from './plans.js';
 import { renderSpeech } from './speech.js';
-import type { resolveSpeech } from './settings.js';
+import type { EffectiveProfile } from './settings.js';
 
 export type Cue = { startMs: number; endMs: number; text: string };
 export type PreparedSpeech = { durationMs: number; cues: Cue[] };
@@ -77,7 +77,7 @@ export function checkSpeech({ durationMs, cues }: PreparedSpeech): void {
 }
 
 export async function prepareSpeech({ text, outputPath, speech, signal }: {
-  text: string; outputPath: string; speech: ReturnType<typeof resolveSpeech>; signal: AbortSignal;
+  text: string; outputPath: string; speech: EffectiveProfile['tts']; signal: AbortSignal;
 }): Promise<PreparedSpeech> {
   const textPath = outputPath + '.txt';
   const subtitlesPath = outputPath + '.srt';

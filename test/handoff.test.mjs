@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { unzipSync } from 'fflate';
 import ts from 'typescript';
 import { createArtifactService } from '../dist-server/artifacts.js';
@@ -10,15 +10,10 @@ const source = await readFile(new URL('../src/api.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
 const { api, artifactContentUrl } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
-test('录制准备客户端贯通提案、冲突、试听和脚本包，成果按项目隔离', async (t) => {
+test('录制准备客户端贯通提案、冲突和脚本包，成果按项目隔离', async (t) => {
   let id;
   const { id: projectId, repository, send } = await fixture(t,
-    async () => ({ reply: '合成提案', delivery: { kind: 'plan', draft: makePlan(id) } }),
-    async ({ textPath, outputPath }) => {
-      const text = await readFile(textPath, 'utf8');
-      if (text === '合成失败输入') throw new Error('合成语音失败');
-      await writeFile(outputPath, 'synthetic audio');
-    });
+    async () => ({ reply: '合成提案', delivery: { kind: 'plan', draft: makePlan(id) } }));
   id = projectId;
   async function inject(url, { method = 'GET', body, headers } = {}) {
     return send(method, url, body ? JSON.parse(body) : undefined, headers);
@@ -48,14 +43,6 @@ test('录制准备客户端贯通提案、冲突、试听和脚本包，成果�
   assert.deepEqual(latest.draft, saved.draft);
   await api.savePlan(id, proposal, latest.editToken);
 
-  const failure = await api.previewSpeech(id, '合成失败输入');
-  assert.equal((await waitForTask(send, failure.taskId)).error.code, 'RENDER_FAILED');
-  const speech = await api.previewSpeech(id, proposal.narration[0].text);
-  const audio = await waitForTask(send, speech.taskId);
-  const audioFile = await inject(artifactContentUrl(id, audio.result.artifactId));
-  assert.equal(audioFile.headers['content-type'], 'audio/mpeg');
-  assert.equal(audioFile.body, 'synthetic audio');
-
   const edited = { ...proposal, description: '生成时应用的编辑' };
   const script = await api.generateScripts(id, 'handoff-script', { draft: edited, editToken: (await api.getPlan(id)).editToken });
   const completed = await waitForTask(send, script.taskId);
@@ -71,7 +58,7 @@ test('录制准备客户端贯通提案、冲突、试听和脚本包，成果�
   const other = await api.createProject({ title: '第二个合成项目', brief: '验证项目隔离' });
   assert.deepEqual((await api.getPlan(other.id)).draft, {});
   assert.deepEqual(await api.listScripts(other.id), []);
-  assert.equal((await inject(artifactContentUrl(other.id, audio.result.artifactId))).statusCode, 404);
+  assert.equal((await inject(artifactContentUrl(other.id, artifact.id))).statusCode, 404);
   await publish('t-handoff-replacement');
   assert.equal((await api.getPlan(id)).state, 'needs_update');
   assert.equal((await api.listScripts(id))[0].stale, true);

@@ -11,8 +11,8 @@ import { createSettingsService, currentProfile } from './settings.js';
 import { createConnectionsService } from './connections.js';
 import { createArtifactJobs } from './services/artifact-jobs.js';
 import { maxAttachmentBytes } from './attachments.js';
-import { createPlanService, planObject, validatePlan, type Issue } from './plans.js';
-import { createScriptService } from './scripts.js';
+import { createPlanService, planObject, PlanError, validatePlan, type Issue } from './plans.js';
+import { createScriptService, sourceBindingIssue } from './scripts.js';
 import { videoRange } from './artifacts.js';
 import { createRequirementsService } from './requirements.js';
 import { createPreviewService } from './preview.js';
@@ -21,6 +21,7 @@ import { createMediaService, type MediaOptions } from './media.js';
 import { createReviewService } from './reviews.js';
 import { openWindowsFolder, writePlanExport } from './delivery-location.js';
 import { createScopeService, scopePlanIssues, sourceScope } from './scope.js';
+import { createOperationPlanService } from './operation-plans.js';
 
 const jsonLimit = 1_048_576;
 const localHostPattern = /^127\.0\.0\.1:\d{1,5}$/;
@@ -37,7 +38,6 @@ export function createHttpApp({
   adapters,
   connectionProbes,
   credentialStorage,
-  speechRenderer,
   recordingOptions,
   mediaOptions,
   openFolder = openWindowsFolder,
@@ -47,7 +47,6 @@ export function createHttpApp({
   adapters?: ProjectAdapterContext;
   connectionProbes?: Parameters<typeof createConnectionsService>[1];
   credentialStorage?: Parameters<typeof createConnectionsService>[2];
-  speechRenderer?: Parameters<typeof createArtifactJobs>[1];
   recordingOptions?: RecordingOptions;
   mediaOptions?: MediaOptions;
   openFolder?: (directory: string) => Promise<void>;
@@ -56,11 +55,26 @@ export function createHttpApp({
   const projects = createProjectsService(repository, tasks, adapters, previews.retire);
   const settings = createSettingsService(repository);
   const connections = createConnectionsService(repository, connectionProbes, credentialStorage);
-  const artifactJobs = createArtifactJobs(repository, speechRenderer);
+  const artifactJobs = createArtifactJobs(repository);
   const plans = createPlanService(repository);
   const requirements = createRequirementsService(repository);
   const scope = createScopeService(repository);
-  const scripts = createScriptService(repository);
+  const media = createMediaService(repository, mediaOptions);
+  const recordings = createRecordingService(repository, previews.recordingTarget, { ...recordingOptions,
+    resolveRehearsalTarget: recordingOptions?.resolveRehearsalTarget ?? previews.rehearsalTarget }, media);
+  const operationPlans = createOperationPlanService(repository, projects);
+  const scripts = createScriptService(repository, { draft: operationPlans.draftForScript, rehearse: recordings.rehearse,
+    repair: (id, input) => operationPlans.repair(id, { ...input, mode: 'repair' }),
+    prepare: (id, input) => operationPlans.repair(id, { ...input, mode: 'prepare' }) });
+  function operationPlanState(projectId: string) {
+    const state = operationPlans.get(projectId);
+    const script = repository.listTasks(projectId).find((task) => {
+      const input = planObject(task.input);
+      return task.kind === 'script' && task.purpose === 'rehearsal' && !!state.draft && state.sourceId === state.draft.sourceId &&
+        input?.operationPlanToken === state.draft.editToken;
+    });
+    return { ...state, scriptTaskId: script?.id ?? null };
+  }
   async function planWithSourceIssues(plan: ReturnType<typeof plans.read>) {
     const { proposal, proposalIssues } = sourceScope(repository, plan.projectId);
     const project = repository.getProject(plan.projectId)!;
@@ -73,11 +87,19 @@ export function createHttpApp({
       return input?.sourceArtifactId === project.currentSourceId && input?.planEditToken === plan.editToken;
     });
     const review = planObject(latestReview?.result);
+    const currentSource = project.currentSourceId ? repository.getArtifact(project.currentSourceId, plan.projectId) : null;
+    const bindingIssues = (value: unknown, checks: Issue[] | undefined) => {
+      if (!value || !currentSource) return checks;
+      const sourceIssue = sourceBindingIssue(value, currentSource.metadata);
+      return sourceIssue && !checks?.some((check) => check.path === sourceIssue.path && check.code === sourceIssue.code)
+        ? [...(checks ?? []), sourceIssue] : checks;
+    };
+    const reviewedDraft = planObject(planObject(review?.delivery)?.draft) ?? null;
     const reviewedProposal = Array.isArray(review?.planIssues) ? {
-      draft: planObject(planObject(review.delivery)?.draft) ?? null,
-      reply: typeof review.reply === 'string' ? review.reply : '', issues: review.planIssues as Issue[],
+      draft: reviewedDraft, reply: typeof review.reply === 'string' ? review.reply : '',
+      issues: bindingIssues(reviewedDraft, review.planIssues as Issue[]) ?? [],
     } : undefined;
-    return { ...plan, proposal, proposalIssues, reviewedProposal,
+    return { ...plan, proposal, proposalIssues: bindingIssues(proposal, proposalIssues), reviewedProposal,
       issues: [...issues, ...scopePlanIssues(repository, plan.projectId, inspected.draft), ...await scripts.sourceIssues(inspected)] };
   }
   function planDownload(plan: ReturnType<typeof plans.read>) {
@@ -89,8 +111,6 @@ export function createHttpApp({
     catch { throw httpError('CONNECTION_UNAVAILABLE', 503, '无法打开文件夹，请确认本机 Windows 资源管理器可用。'); }
     return reply.code(204).send();
   }
-  const media = createMediaService(repository, mediaOptions);
-  const recordings = createRecordingService(repository, previews.recordingTarget, recordingOptions, media);
   const reviews = createReviewService(repository);
   const shutdown = new AbortController();
   const app = Fastify({
@@ -100,9 +120,9 @@ export function createHttpApp({
   });
   app.register(multipart, { limits: { parts: 2, files: 1, fields: 0, fileSize: maxAttachmentBytes + 1 } });
   app.addHook('onClose', () => artifactJobs.close());
-  app.addHook('onClose', () => scripts.close());
   app.addHook('preClose', async () => {
     shutdown.abort();
+    await scripts.close();
     await recordings.close();
     await media.close();
     await previews.close();
@@ -171,7 +191,7 @@ export function createHttpApp({
   });
   app.post<{ Params: { id: string } }>('/api/v1/connections/:id/probe', async (request, reply) =>
     sendData(reply, 200, await connections.probe(pathId(request.params.id))));
-  app.get('/api/v1/presentation-presets', async (_request, reply) => sendWithToken(reply, settings.readPresets()));
+  app.get('/api/v1/presentation-settings', async (_request, reply) => sendWithToken(reply, settings.readPresentation()));
   app.get('/api/v1/demo-ui-preset', async (_request, reply) => sendWithToken(reply, settings.readDemoUiPreset()));
   app.put('/api/v1/demo-ui-preset', async (request, reply) => sendWithToken(reply,
     settings.writeDemoUiPreset(objectBody(request.body), request.headers['if-match'] ?? null)));
@@ -183,8 +203,8 @@ export function createHttpApp({
   app.get('/api/v1/recording-address', async (_request, reply) => sendWithToken(reply, settings.readRecordingAddress()));
   app.put('/api/v1/recording-address', async (request, reply) => sendWithToken(reply,
     settings.saveRecordingAddress(objectBody(request.body).hostname, request.headers['if-match'] ?? null)));
-  app.put('/api/v1/presentation-presets', async (request, reply) => sendWithToken(reply,
-    settings.savePreset(objectBody(request.body), request.headers['if-match'] ?? null)));
+  app.put('/api/v1/presentation-settings', async (request, reply) => sendWithToken(reply,
+    settings.savePresentation(objectBody(request.body).values, request.headers['if-match'] ?? null)));
   app.get('/api/v1/settings', async (_request, reply) => sendWithToken(reply, settings.read('global')));
   app.put<{ Body: unknown }>('/api/v1/settings', async (request, reply) => sendWithToken(reply,
     settings.save('global', objectBody(request.body).values, request.headers['if-match'] ?? null)));
@@ -235,8 +255,36 @@ export function createHttpApp({
   });
   app.put<{ Params: { projectId: string }; Body: unknown }>('/api/v1/projects/:projectId/plan', async (request, reply) =>
     sendWithToken(reply, await planWithSourceIssues(plans.save(pathId(request.params.projectId), objectBody(request.body).draft, request.headers['if-match'] ?? null))));
-  app.post<{ Params: { projectId: string }; Body: unknown }>('/api/v1/projects/:projectId/scripts', async (request, reply) =>
-    sendData(reply, 202, await scripts.start(pathId(request.params.projectId), request.body)));
+  app.get<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/operation-plan', async (request, reply) =>
+    sendData(reply, 200, operationPlanState(pathId(request.params.projectId))));
+  app.put<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/operation-plan', async (request, reply) => {
+    const projectId = pathId(request.params.projectId);
+    operationPlans.save(projectId, request.body);
+    return sendData(reply, 200, operationPlanState(projectId));
+  });
+  app.post<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/operation-plan/confirm', async (request, reply) => {
+    const projectId = pathId(request.params.projectId);
+    await operationPlans.confirm(projectId, request.body);
+    return sendData(reply, 202, operationPlanState(projectId));
+  });
+  app.post<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/operation-plan/feedback', async (request, reply) => {
+    const projectId = pathId(request.params.projectId);
+    await operationPlans.feedback(projectId, request.body);
+    return sendData(reply, 202, operationPlanState(projectId));
+  });
+  app.post<{ Params: { projectId: string }; Body: unknown }>('/api/v1/projects/:projectId/scripts', async (request, reply) => {
+    const projectId = pathId(request.params.projectId);
+    const operation = operationPlans.get(projectId);
+    if ((operation.draft || operation.taskId) && !Object.hasOwn(planObject(request.body) ?? {}, 'operationPlanToken')) {
+      throw new PlanError('PLAN_STALE', '请从操作方案清单生成演示脚本并完成自测。', 409);
+    }
+    return sendData(reply, 202, await scripts.start(projectId, request.body));
+  });
+  app.post<{ Params: { projectId: string; taskId: string }; Body: unknown }>(
+    '/api/v1/projects/:projectId/scripts/:taskId/confirm', async (request, reply) => {
+      const { taskId } = scripts.confirm(pathId(request.params.projectId), pathId(request.params.taskId), request.body);
+      return sendData(reply, 202, projects.getTask(taskId));
+    });
   app.post<{ Params: { projectId: string }; Body: unknown }>('/api/v1/projects/:projectId/recordings', async (request, reply) =>
     sendData(reply, 202, await recordings.startRecording(pathId(request.params.projectId), request.body)));
   app.post<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/renders', async (request, reply) =>
@@ -276,13 +324,13 @@ export function createHttpApp({
     if (fieldname !== 'file') throw httpError('VALIDATION_FAILED', 422, '请上传一个 file 附件。');
     return sendData(reply, 201, await artifactJobs.upload(pathId(request.params.projectId), filename, mimetype, bytes));
   });
-  app.post<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/speech-preview', async (request, reply) =>
-    sendData(reply, 202, artifactJobs.preview(pathId(request.params.projectId), objectBody(request.body))));
   app.post<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/preview', async (request, reply) =>
     sendData(reply, 200, await previews.open(pathId(request.params.projectId))));
 
   app.get<{ Params: { taskId: string } }>('/api/v1/tasks/:taskId', async (request, reply) =>
     sendData(reply, 200, projects.getTask(pathId(request.params.taskId))));
+  app.get<{ Params: { taskId: string } }>('/api/v1/tasks/:taskId/ai-input', async (request, reply) =>
+    sendData(reply, 200, projects.getAiInput(pathId(requestSearchParams(request).get('projectId') ?? ''), pathId(request.params.taskId))));
   app.post<{ Params: { taskId: string }; Body: unknown }>('/api/v1/tasks/:taskId/input', async (request, reply) =>
     sendData(reply, 200, await projects.respondInput(pathId(request.params.taskId), request.body)));
   app.post<{ Params: { taskId: string } }>('/api/v1/tasks/:taskId/cancel', async (request, reply) => {

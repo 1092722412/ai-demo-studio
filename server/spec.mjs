@@ -6,13 +6,14 @@ function object(properties) {
   return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
 }
 
-export const generatedSchema = object({
+const generatedSchema = object({
   title: string,
   body: string,
   css: string,
   script: string,
   seedJson: string,
   stateJson: string,
+  mockPagesJson: string,
   controls: { type: 'array', items: object({ id: string, label: string }) },
   acceptance: { type: 'array', items: object({ operation: string, result: string }) },
 });
@@ -66,16 +67,6 @@ export function parseGenerated(result) {
   return { ...parts, seed, state, fields, acceptance, skill: result.skill };
 }
 
-export function trimText(value, max) {
+function trimText(value, max) {
   return typeof value === 'string' && value.trim().length <= max ? value.trim() : '';
-}
-
-export function parseBrief(input) {
-  const title = trimText(input?.title, 60);
-  const requirement = trimText(input?.requirement, 6000);
-  const reference = trimText(input?.reference, 12000);
-  if (!title || !requirement || (input?.reference && !reference)) {
-    throw new Error('请填写标题和演示需求，并检查输入长度。');
-  }
-  return { title, requirement, reference };
 }

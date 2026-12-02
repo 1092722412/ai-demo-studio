@@ -6,12 +6,13 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { extractAttachment } from '../../dist-server/attachments.js';
 import { isSourcePath, openSourceArchive, sourceArchiveLimit } from '../../dist-server/artifacts.js';
+import { demoBrief } from '../../dist-server/ai/demo-brief.js';
 
 const contextFile = process.argv[2];
 const projectRoot = process.argv[3];
 const systemRoot = process.argv[4] ?? projectRoot;
 const sourceLimit = 2_000_000;
-const server = new Server({ name: 'ai-demo-studio', version: '0.1.0' }, { capabilities: { tools: {} } });
+const server = new Server({ name: 'ai-demo-studio', version: '1.0.0' }, { capabilities: { tools: {} } });
 
 async function getContext() {
   if (!contextFile || !projectRoot) throw new Error('缺少当前任务上下文。');
@@ -34,7 +35,7 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, {
     name: 'load_bid_demo_system_skill',
-    description: '完整读取当前工作台随项目提供的 bid-demo-system 技能。生成系统前必须调用。',
+    description: '完整读取工作台提供的 bid-demo-system 技能。当前会话尚未读取、上下文中没有原文或本轮要求重新加载时调用。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, {
@@ -54,24 +55,7 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   try {
     const context = await getContext();
     if (params.name === 'get_demo_brief') {
-      const planSchema = context.purpose === 'plan' || (context.scopeReview && context.purpose === 'system')
-        ? JSON.parse(await readFile(new URL('../../docs/examples/demo-contract.schema.json', import.meta.url), 'utf8')) : undefined;
-      return { content: [{ type: 'text', text: JSON.stringify({
-        taskId: context.taskId,
-        projectId: context.projectId,
-        conversationId: context.conversationId,
-        messageId: context.messageId,
-        purpose: context.purpose,
-        instruction: context.instruction,
-        brief: context.brief,
-        requirements: context.requirements,
-        messages: context.messages,
-        currentPlan: context.currentPlan,
-        uiPreset: context.uiPreset,
-        planSchema,
-        availableSourceFiles: context.fileIndex.map(({ artifactId, path, bytes }) => ({ artifactId, path, bytes })),
-        attachments: (context.attachmentIndex ?? []).map(({ artifactId, name, bytes }) => ({ artifactId, name, bytes })),
-      }) }] };
+      return { content: [{ type: 'text', text: JSON.stringify(await demoBrief(context)) }] };
     }
     if (params.name === 'load_bid_demo_system_skill') {
       if (context.skill?.name !== 'bid-demo-system' || typeof context.skill.digest !== 'string') {

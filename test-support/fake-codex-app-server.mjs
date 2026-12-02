@@ -1,5 +1,6 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { demoBrief } from '../dist-server/ai/demo-brief.js';
 
 const mode = process.env.FAKE_CODEX_MODE || 'success';
 if (mode === 'standalone' && process.env.CODEX_APP_TOOLS_PIPE_PATH) process.exit(18);
@@ -15,6 +16,7 @@ let threadId = '';
 let threadCounter = 0;
 let turnId = '';
 let turnCounter = 0;
+let shouldReadSkill = true;
 const activeTurns = new Map();
 
 async function finishTurn(status = 'completed', output) {
@@ -25,8 +27,18 @@ async function finishTurn(status = 'completed', output) {
       requirements: context.requirements, fileIndex: context.fileIndex, messages: context.messages });
     await sendReceipts(context);
     const outputs = JSON.parse(process.env.FAKE_CODEX_OUTPUTS || '{}');
-    if (process.env.FAKE_CODEX_SCOPED_DELIVERY && context?.scopeReview && context.purpose === 'system') {
-      Object.assign(outputs.system, JSON.parse(readFileSync(process.env.FAKE_CODEX_SCOPED_DELIVERY, 'utf8')));
+    if (process.env.FAKE_CODEX_SCOPED_DELIVERY && context?.scopeReview) {
+      const { chat = {}, ...delivery } = JSON.parse(readFileSync(process.env.FAKE_CODEX_SCOPED_DELIVERY, 'utf8'));
+      if (context.purpose === 'system') Object.assign(outputs.system, delivery);
+      if (context.purpose === 'discuss') {
+        const reply = chat[context.messages.at(-1)?.text];
+        if (reply) outputs.discuss = context.scopeRevision === 'allowed'
+          ? { ...(reply.project === null ? { planDraftJson: null, previewTargetsJson: null } : delivery), ...reply }
+          : reply;
+      }
+    }
+    if (context?.scopeReview && context.purpose === 'discuss' && outputs.discuss) {
+      outputs.discuss = { items: null, ...outputs.discuss };
     }
     output ??= outputs[context?.purpose] ? JSON.stringify(outputs[context.purpose])
       : process.env.FAKE_CODEX_OUTPUT || '{"reply":"已完成讨论。","project":null}';
@@ -52,11 +64,11 @@ async function sendTool(tool, args, content, callId) {
 }
 
 async function sendReceipts(context) {
-  if (mode !== 'missing-receipt') {
+  if (mode !== 'missing-receipt' && shouldReadSkill) {
     await sendTool('load_bid_demo_system_skill', {}, process.env.FAKE_CODEX_SKILL || '', 'tool-skill');
   }
   if (mode !== 'missing-receipt') {
-    await sendTool('get_demo_brief', {}, JSON.stringify(context ?? {
+    await sendTool('get_demo_brief', {}, JSON.stringify(context ? await demoBrief(context) : {
       taskId: process.env.FAKE_CODEX_TASK_ID,
       projectId: process.env.FAKE_CODEX_PROJECT_ID,
       messageId: process.env.FAKE_CODEX_MESSAGE_ID,
@@ -122,6 +134,7 @@ lines.on('line', (line) => {
     return;
   }
   if (message.method === 'turn/start') {
+    shouldReadSkill = !message.params.input?.[0]?.text.includes('沿用本会话已读取的 bid-demo-system 技能');
     turnCounter += 1;
     turnId = `turn-${turnCounter}`;
     const requestedThread = message.params.threadId;
@@ -131,6 +144,7 @@ lines.on('line', (line) => {
     trace({ event: 'turn-start-request', turnId, threadId, outputSchema: message.params.outputSchema });
     setImmediate(() => {
       notify('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } });
+      if (mode === 'compaction' && turnCounter === 2) notify('item/started', { threadId, turnId, item: { type: 'contextCompaction' } });
       notify('unknown/future-event', { threadId, turnId });
       notify('item/agentMessage/delta', { threadId, turnId: `${turnId}-other`, itemId: 'wrong', delta: '不可发布' });
       if (mode === 'cancel-race' || mode === 'interrupt-timeout') {

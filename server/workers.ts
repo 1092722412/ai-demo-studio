@@ -9,7 +9,7 @@ export type WorkerEvent = { type: string; payload: Record<string, unknown> };
 export type WorkerExit = { state: 'finished' | 'failed' | 'cancelled' | 'interrupted'; error?: PlanError };
 const maxLine = 512 * 1024;
 const eventTypes = new Set(['accepted', 'ready', 'step.started', 'step.verified', 'step.finished',
-  'capture.started', 'capture.finished', 'failed', 'cancelled', 'heartbeat']);
+  'capture.started', 'capture.finished', 'rehearsal.finished', 'failed', 'cancelled', 'heartbeat']);
 const workerErrors: Record<string, string> = {
   RESOURCE_BUSY: '当前桌面已被其他录制占用，请结束该任务后手动重试。',
   WORKER_UNAVAILABLE: '请检查 Windows、Edge、Python、PyAutoGUI、UI Automation 和 FFmpeg。',
@@ -58,12 +58,14 @@ export async function desktopWorkerAlive(pid: number, taskId: string): Promise<b
 
 export function runDesktopWorker(options: {
   taskId: string; payload: unknown; signal: AbortSignal; timings?: WorkerTimings;
+  rehearsal?: boolean;
   spec: { command: string; args: string[] };
   onSpawn: (pid: number) => void; onEvent: (event: WorkerEvent) => void; onHeartbeat?: () => void;
   stepBudget: (stepId: unknown) => number;
 }): Promise<WorkerExit> {
   const { taskId, payload, signal, spec, onSpawn, onEvent } = options;
   const timings = options.timings ?? { pingMs: 1000, timeoutMs: 6000, stopMs: 16_000 };
+  const terminalType = options.rehearsal ? 'rehearsal.finished' : 'capture.finished';
   return new Promise((resolve) => {
     const worker = spawn(spec.command, [...spec.args, taskMarker(taskId)], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     const pending = new Map<string, string>();
@@ -118,14 +120,14 @@ export function runDesktopWorker(options: {
           onEvent({ type: 'step.failed', payload: { stepId: field, code,
             ...(Array.isArray(data.checks) ? { checks: data.checks } : {}) } });
         }
-        const result: WorkerExit = type === 'cancelled' && (signal.aborted || data.reason === 'desktop_hotkey') ? { state: 'cancelled' }
+        const result: WorkerExit = type === 'cancelled' && (signal.aborted || data.reason === 'desktop_hotkey' || data.reason === 'desktop_failsafe') ? { state: 'cancelled' }
           : { state: code === 'WORKER_TIMEOUT' ? 'interrupted' : 'failed',
             error: new PlanError(code, workerErrors[code]!, code === 'RESOURCE_BUSY' ? 409 : 422, field) };
         stop(result, false);
         return;
       }
       if (outcome) {
-        if (type === 'capture.finished') {
+        if (type === terminalType) {
           acknowledgedTerminal = true;
           worker.stdin.end();
         }
@@ -140,12 +142,15 @@ export function runDesktopWorker(options: {
         progressDeadline = performance.now() + 15_000;
         send('start', { prepareCommandId: prepareId });
       } else {
-        if (!started || (type === 'capture.started' ? captured : !captured)) throw new Error('capture');
+        if (!started || (options.rehearsal
+          ? type.startsWith('capture.') : type === 'rehearsal.finished' || (type === 'capture.started' ? captured : !captured))) {
+          throw new Error('worker stage');
+        }
         onEvent({ type, payload: data });
         if (type === 'step.started') progressDeadline = performance.now() + options.stepBudget(data.stepId);
         if (type === 'step.finished' || type === 'capture.started') progressDeadline = performance.now() + 25_000;
         if (type === 'capture.started') captured = true;
-        if (type === 'capture.finished') {
+        if (type === terminalType) {
           acknowledgedTerminal = true;
           worker.stdin.end();
           stop({ state: 'finished' }, false);

@@ -118,6 +118,9 @@
           "type": "string",
           "minLength": 1
         },
+        "prerequisite": {
+          "type": "string"
+        },
         "requirementId": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9-]*$"
@@ -597,6 +600,15 @@
           "type": "string",
           "pattern": "^[a-z][a-z0-9-]*$"
         },
+        "title": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "expectedResult": {
+          "type": "string"
+        },
         "actions": {
           "type": "array",
           "minItems": 1,
@@ -648,6 +660,11 @@
             "start",
             "verified"
           ]
+        },
+        "subtitleText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
         },
         "text": {
           "type": "string",
@@ -723,6 +740,9 @@
             "color": {
               "type": "string",
               "pattern": "^#[0-9A-Fa-f]{6}$"
+            },
+            "label": {
+              "type": "string"
             }
           },
           "required": [
@@ -764,6 +784,9 @@
             "text": {
               "type": "string",
               "minLength": 1
+            },
+            "label": {
+              "type": "string"
             },
             "position": {
               "enum": [

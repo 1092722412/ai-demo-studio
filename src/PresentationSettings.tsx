@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { Check, Clapperboard, Globe, MousePointer2, Play, RotateCcw, Square, Subtitles, Volume2 } from 'lucide-react';
-import { ApiError, api, type PresentationPresets, type SettingsValues } from './api';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Check, Globe, MousePointer2, Play, RotateCcw, Square, Subtitles, Volume2 } from 'lucide-react';
+import { ApiError, api, type SavedPresentationSettings, type SettingsValues } from './api';
 
 type Field = {
   key: string;
@@ -68,21 +68,17 @@ function writeFields(draft: Draft): SettingsValues {
 }
 
 export function PresentationSettings() {
-  const [settings, setSettings] = useState<PresentationPresets | null>(null);
-  const [drafts, setDrafts] = useState<Record<number, Draft>>({});
-  const [selected, setSelected] = useState(1);
+  const [settings, setSettings] = useState<SavedPresentationSettings | null>(null);
+  const [draft, setDraft] = useState<Draft>({});
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [conflict, setConflict] = useState(false);
   const [saving, setSaving] = useState(false);
-  const tabs = useRef<Array<HTMLButtonElement | null>>([]);
-
   useEffect(() => {
     let alive = true;
-    void api.readPresentationPresets().then((data) => {
+    void api.readPresentationSettings().then((data) => {
       if (!alive) return;
       setSettings(data);
-      setSelected(data.activeId ?? 1);
     }).catch((error: Error) => { if (alive) setError(error.message); });
     return () => { alive = false; };
   }, []);
@@ -90,17 +86,14 @@ export function PresentationSettings() {
   async function reload() {
     setError('');
     try {
-      setSettings(await api.readPresentationPresets());
+      setSettings(await api.readPresentationSettings());
       setConflict(false);
-      setMessage('已读取最新方案，可以继续核对并保存。');
+      setMessage('已读取最新设置，可以继续核对并保存。');
     } catch (error) { setError((error as Error).message); }
   }
 
-  const preset = settings?.presets.find(({ id }) => id === selected);
-  const draft = drafts[selected] ?? {};
   const dirty = Object.keys(draft).length > 0;
-  const active = settings?.activeId === selected;
-  const saved = Object.fromEntries(fields.map((field) => [field.key, preset ? readField(preset.profile, field) : '']));
+  const saved = Object.fromEntries(fields.map((field) => [field.key, settings ? readField(settings.profile, field) : '']));
   const preview = { ...saved };
   for (const field of fields) {
     const value = draft[field.key];
@@ -112,39 +105,24 @@ export function PresentationSettings() {
 
   function change(field: Field, value: string) {
     setMessage('');
-    setDrafts((current) => {
-      const next = { ...current[selected] };
+    setDraft((current) => {
+      const next = { ...current };
       if (value === saved[field.key]) delete next[field.key];
       else next[field.key] = value;
-      return { ...current, [selected]: next };
+      return next;
     });
-  }
-
-  function select(id: number) {
-    setSelected(id);
-    setMessage('');
-  }
-
-  function navigate(event: KeyboardEvent<HTMLButtonElement>) {
-    const next = { ArrowLeft: (selected + 2) % 4 + 1, ArrowRight: selected % 4 + 1, Home: 1, End: 4 }[event.key];
-    if (!next) return;
-    event.preventDefault();
-    select(next);
-    tabs.current[next - 1]?.focus();
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!settings || saving || conflict) return;
-    const activate = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'activate';
-    if (!dirty && !activate) return;
+    if (!settings || !dirty || saving || conflict) return;
     setSaving(true);
     setMessage('');
     setError('');
     try {
-      setSettings(await api.savePresentationPreset(selected, dirty ? writeFields(draft) : undefined, activate, settings.editToken));
-      setDrafts((current) => ({ ...current, [selected]: {} }));
-      setMessage(activate ? `方案${selected}已用于后续录制。` : `方案${selected}已保存。`);
+      setSettings(await api.savePresentationSettings(writeFields(draft), settings.editToken));
+      setDraft({});
+      setMessage('已保存，将用于后续录制。');
     } catch (error) {
       setConflict(error instanceof ApiError && error.status === 409);
       setError((error as Error).message);
@@ -152,30 +130,9 @@ export function PresentationSettings() {
   }
 
   return <section className="panel presentation-settings">
-    <div className="presentation-heading">
-      <div className="presentation-icon"><Clapperboard size={23} aria-hidden="true" /></div>
-      <div><h2>演示表现</h2><p>调整指针节奏、旁白与字幕，在录制前看效果。</p></div>
-      {settings && <div className="presentation-active" data-active={settings.activeId !== null} role="status">
-        <span>当前使用</span>
-        <strong>{settings.activeId ? `方案${settings.activeId}` : '现有配置'}</strong>
-      </div>}
-    </div>
-    {settings && preset &&
-      <div className="presentation-tabs" role="tablist" aria-label="演示表现方案">
-        {settings.presets.map(({ id }) => <button key={id} type="button" role="tab"
-          ref={(node) => { tabs.current[id - 1] = node; }} tabIndex={id === selected ? 0 : -1}
-          id={`presentation-tab-${id}`} aria-controls="presentation-plan" aria-selected={id === selected}
-          onClick={() => select(id)} onKeyDown={navigate}>
-          方案{id}
-          {settings.activeId === id && <Check size={14} aria-label="使用中" />}
-          {Object.keys(drafts[id] ?? {}).length > 0 && <span className="presentation-dot" aria-label="有未保存修改" />}
-        </button>)}
-      </div>
-    }
     <div className="presentation-layout">
       <div className="presentation-column">
-        <RecordingAddressSettings />
-        {settings && preset ? <div id="presentation-plan" role="tabpanel" aria-labelledby={`presentation-tab-${selected}`}>
+        {settings ?
           <form className="presentation-editor" onSubmit={(event) => void save(event)}>
             <fieldset className="presentation-fields" disabled={saving}>
               {groups.map(({ label, icon: Icon, fields }) => <section className="presentation-group" key={label}>
@@ -188,22 +145,22 @@ export function PresentationSettings() {
             </fieldset>
             <div className="presentation-footer">
               <div className="presentation-actions">
-                <button className="button secondary" type="submit" value="save" disabled={!dirty || saving || conflict}>保存方案</button>
-                <button className="button primary" type="submit" value="activate" disabled={active || saving || conflict}>用于后续录制</button>
+                <button className="button primary" type="submit" disabled={!dirty || saving || conflict}>保存设置</button>
                 {dirty && <button className="text-button" type="button" disabled={saving}
-                  onClick={() => { setDrafts((current) => ({ ...current, [selected]: {} })); setMessage('已撤销未保存的修改。'); }}>撤销修改</button>}
+                  onClick={() => { setDraft({}); setMessage('已撤销未保存的修改。'); }}>撤销修改</button>}
               </div>
               {error && <p role="alert">{error}</p>}
-              {conflict && <button className="text-button" type="button" onClick={() => void reload()}>读取最新方案</button>}
+              {conflict && <button className="text-button" type="button" onClick={() => void reload()}>读取最新设置</button>}
               <span className="presentation-message" role="status">{message}</span>
             </div>
           </form>
-        </div> : <div className="handoff-body" role={error ? 'alert' : 'status'}>
-          {error || '正在读取方案…'}
+        : <div className="handoff-body" role={error ? 'alert' : 'status'}>
+          {error || '正在读取设置…'}
           {error && <button className="text-button" type="button" onClick={() => void reload()}>重新读取</button>}
         </div>}
       </div>
-      {settings && preset && <PresentationPreview key={selected} values={preview} />}
+      {settings && <PresentationPreview values={preview} />}
+      <RecordingAddressSettings />
     </div>
   </section>;
 }
@@ -249,14 +206,13 @@ function RecordingAddressSettings() {
     onSubmit={(event) => void save(event)}>
     <h3 id="recording-address-title"><Globe size={17} aria-hidden="true" />录制展示地址</h3>
     <div className="recording-address-row">
-      <label className="presentation-field" htmlFor="recording-hostname">展示域名
-        <input id="recording-hostname" value={hostname} placeholder="ops-demo.test" autoComplete="off" spellCheck={false}
-          maxLength={253} disabled={!saved || saving} aria-describedby="recording-hostname-hint"
-          onChange={(event) => { setHostname(event.currentTarget.value); setNotice(''); setError(''); }} />
-      </label>
+      <input id="recording-hostname" aria-label="展示域名" value={hostname} placeholder="ops-demo.test"
+        autoComplete="off" spellCheck={false} maxLength={253} disabled={!saved || saving}
+        aria-describedby="recording-hostname-hint"
+        onChange={(event) => { setHostname(event.currentTarget.value); setNotice(''); setError(''); }} />
       <button type="submit" className="button primary" disabled={!saved || !changed || saving}>{saving ? '正在保存' : '保存域名'}</button>
     </div>
-    <p id="recording-hostname-hint">所有方案共用，留空使用默认地址。点击「开始录制」后，工作台临时启用此域名。若 Windows 提示授权，请确认。录制结束后自动恢复。</p>
+    <p id="recording-hostname-hint">留空使用默认地址。自定义域名仅在录制期间启用，若 Windows 提示授权，请确认。</p>
     {error ? <p role="alert">{error}</p> : notice && <p role="status">{notice}</p>}
   </form>;
 }

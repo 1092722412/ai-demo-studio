@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { resolveSpeech } from './settings.js';
+import type { EffectiveProfile } from './settings.js';
 
-export type SpeechRenderer = (input: {
-  textPath: string; outputPath: string; speech: ReturnType<typeof resolveSpeech>;
-  subtitlesPath?: string; signal?: AbortSignal;
+type SpeechRenderer = (input: {
+  textPath: string; outputPath: string; speech: EffectiveProfile['tts'];
+  subtitlesPath: string; signal: AbortSignal;
 }) => Promise<void>;
 
 export class SpeechRenderError extends Error {}
@@ -18,7 +18,7 @@ export const renderSpeech: SpeechRenderer = ({ textPath, outputPath, speech, sub
   execFile(command, [
     '--file', textPath, '--write-media', outputPath, '--voice', speech.voice,
     '--rate=' + speech.rate, '--pitch=' + speech.pitch, '--volume=' + speech.volume,
-    ...(subtitlesPath ? ['--write-subtitles', subtitlesPath] : []),
+    '--write-subtitles', subtitlesPath,
   ], { windowsHide: true, timeout: 60_000, signal }, (error) => {
     if (!error) return resolve();
     if ('code' in error && error.code === 'ENOENT') {

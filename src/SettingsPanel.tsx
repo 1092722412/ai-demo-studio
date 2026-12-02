@@ -49,7 +49,6 @@ export function SettingsPanel({ project, busy, onProjectChange }: {
   }
   return <>
     <section className="settings-hub" aria-label="工作台设置">
-      <div className="settings-hub-intro"><h2>工作台设置</h2><p>分别管理演示系统外观、录制表现和 AI 连接。</p></div>
       <div className="settings-hub-tabs" role="tablist" aria-label="设置分类">
         {settingTabs.map(({ id, label, description, icon: Icon }, index) => <button key={id} type="button" role="tab"
           id={`settings-tab-${id}`} aria-controls={`settings-panel-${id}`} aria-selected={activeTab === id}

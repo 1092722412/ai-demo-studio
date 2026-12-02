@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 from capture import desktop_input_args, sync_samples
-from main import prepare_data, StopRequested
+from main import prepare_data, run_steps, StopRequested
 from native import DesktopUnavailable, RecordingScreen
 from observer import EdgeObserver, map_rect, step_end_ms, StepError
 
@@ -63,6 +63,21 @@ class InputBoundaryTests(unittest.TestCase):
         observer.tab = Mock()
         observer._move = Mock()
         return observer
+
+    def test_rehearsal_runs_checks_and_annotation_anchors_without_media_hold(self):
+        control = Mock()
+        observer = Mock()
+        observer.check.return_value = {"passed": True}
+        step = {"id": "read", "actions": [{"op": "observe", "target": "value"}],
+                "checks": [{"op": "value", "target": "value", "expected": "示例"}],
+                "timeoutMs": 1234, "holdMs": 9000}
+        plan = {"steps": [step], "narration": [{"id": "speech", "stepId": "read", "anchor": "verified"}]}
+        run_steps(control, observer, plan, [], [], rehearsal=True)
+        observer.action.assert_called_once_with(step["actions"][0], 1234)
+        observer.check.assert_called_once_with(step["checks"][0])
+        self.assertEqual([call.args for call in observer.rects.call_args_list], [("read", "start"), ("read", "verified")])
+        self.assertEqual([call.args[0] for call in control.emit.call_args_list], ["step.started", "step.verified", "step.finished"])
+        control.pause.assert_not_called()
 
     def test_click_never_dispatches_after_cancel_during_pause(self):
         observer = self.observer()

@@ -1,20 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { rename, rm, stat, writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { attachmentType, AttachmentError, createAttachmentExtractor, maxAttachmentBytes } from '../attachments.js';
 import type { ArtifactRecord, StudioRepository, TaskRecord } from '../store/repository.js';
-import { createSettingsService, resolveSpeech } from '../settings.js';
-import { renderSpeech, SpeechRenderError, type SpeechRenderer } from '../speech.js';
 
-export function createArtifactJobs(repository: StudioRepository, renderer: SpeechRenderer = renderSpeech) {
+export function createArtifactJobs(repository: StudioRepository) {
   const extract = createAttachmentExtractor(repository);
   const jobs = new Map<string, Promise<void>>();
-  function finish(task: TaskRecord, state: 'succeeded' | 'failed' | 'cancelled', payload: Record<string, unknown>, artifact?: ArtifactRecord) {
+  function finish(task: TaskRecord, state: 'succeeded' | 'failed' | 'cancelled', payload: Record<string, unknown>) {
     const now = new Date().toISOString();
     repository.transaction((tx) => {
-      if (artifact) {
-        tx.registerArtifact(artifact);
-        tx.appendEvent({ taskId: task.id, type: 'artifact.created', payload: { artifactId: artifact.id, kind: artifact.kind }, createdAt: now });
-      }
       tx.saveTask({ ...task, state, endedAt: now, ...(state === 'succeeded' ? { result: payload } : { error: payload }) });
       tx.appendEvent({ taskId: task.id, type: 'task.' + state, payload, createdAt: now });
     });
@@ -30,64 +24,6 @@ export function createArtifactJobs(repository: StudioRepository, renderer: Speec
     void job.catch(() => {});
   }
   return {
-    preview(projectId: string, input: Record<string, unknown>) {
-      if (!repository.getProject(projectId)) throw new AttachmentError('VALIDATION_FAILED', '未找到项目。', 404);
-      const { text, ...overrides } = input;
-      if (typeof text !== 'string' || !text.trim() || text.length > 2000) {
-        throw new AttachmentError('VALIDATION_FAILED', '请输入不超过 2000 字的当前试听讲解。', 422);
-      }
-      const profile = createSettingsService(repository).read('project:' + projectId).effective;
-      const speech = resolveSpeech(profile, overrides);
-      const taskId = 't-' + randomUUID();
-      const id = 'a-' + randomUUID();
-      const relativePath = 'media/' + id + '.mp3';
-      const outputPath = repository.getNewArtifactPath(projectId, relativePath);
-      const temporary = outputPath + '.partial';
-      const textPath = outputPath + '.txt';
-      const now = new Date().toISOString();
-      const task: TaskRecord = {
-        id: taskId, projectId, kind: 'render', state: 'running', phase: 'speech_preview',
-        input: { profile: { ...profile, tts: speech } }, request: { operation: 'speech_preview' },
-        requestId: taskId, createdAt: now, startedAt: now,
-      };
-      repository.transaction((tx) => {
-        assertIdle(tx, projectId);
-        tx.saveTask(task);
-        tx.appendEvent({ taskId, type: 'task.started', payload: { state: 'running' }, createdAt: now });
-      });
-      track(taskId, async () => {
-        let published = false;
-        try {
-          await writeFile(textPath, text, { flag: 'wx' });
-          await renderer({ textPath, outputPath: temporary, speech });
-          const bytes = (await stat(temporary)).size;
-          if (!bytes) throw new Error('empty audio');
-          if (repository.getTask(taskId)?.state !== 'cancelling') {
-            await rename(temporary, outputPath);
-            if (repository.getTask(taskId)?.state !== 'cancelling') {
-              finish(task, 'succeeded', { artifactId: id }, {
-                id, projectId, taskId, relativePath, kind: 'media', mime: 'audio/mpeg', bytes, state: 'available',
-                createdAt: new Date().toISOString(), metadata: { subtype: 'speech' },
-              });
-              published = true;
-              return;
-            }
-          }
-          finish(task, 'cancelled', { code: 'TASK_CANCELLED', message: '试听任务已停止。', retryable: false });
-        } catch (error) {
-          if (repository.getTask(taskId)?.state === 'cancelling') {
-            finish(task, 'cancelled', { code: 'TASK_CANCELLED', message: '试听任务已停止。', retryable: false });
-          } else {
-            finish(task, 'failed', { code: 'RENDER_FAILED',
-              message: error instanceof SpeechRenderError ? error.message : '未能生成试听音频。', retryable: true });
-          }
-        } finally {
-          await Promise.allSettled([rm(textPath, { force: true }), rm(temporary, { force: true }),
-            ...(published ? [] : [rm(outputPath, { force: true })])]);
-        }
-      });
-      return { taskId };
-    },
     async upload(projectId: string, name: string, mime: string, bytes: Uint8Array) {
       const type = attachmentType(name, mime);
       if (bytes.byteLength > maxAttachmentBytes) throw new AttachmentError('LIMIT_EXCEEDED', '附件超过 20 MiB 限制。', 413);

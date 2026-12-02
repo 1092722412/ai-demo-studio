@@ -10,7 +10,7 @@ import { initializeStore } from '../dist-server/store/repository.js';
 import { TaskService } from '../dist-server/tasks.js';
 import { resolveConnection } from '../dist-server/connections.js';
 import { currentProfile, validatePlan } from '../dist-server/plans.js';
-import { recoverScriptPublications } from '../dist-server/scripts.js';
+import { recoverScriptPublications, sourceBindingIssue } from '../dist-server/scripts.js';
 import { recoverZipPublications } from '../dist-server/artifacts.js';
 import { conversationInstruction } from '../dist-server/services/projects.js';
 import { checkGeneratedSystem } from './generation-check.mjs';
@@ -68,12 +68,6 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
     provider: 'codex',
     model: process.env.DEMO_STUDIO_CODEX_MODEL || '',
   };
-  const skillText = await readFile(join(applicationRoot, skillRelativePath), 'utf8');
-  const skill = {
-    name: 'bid-demo-system',
-    text: skillText,
-    digest: createHash('sha256').update(skillText).digest('hex'),
-  };
   const adapter = injectedAdapter ?? new CodexAppServerManager({ projectRoot: applicationRoot, systemRoot: applicationRoot });
   const tools = { call: async () => ({ ok: false, error: { code: 'CAPABILITY_UNSUPPORTED', message: '当前工作台未开放此工具。' } }) };
 
@@ -85,10 +79,16 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
       if (typeof draft.projectId === 'string' && draft.projectId !== projectId) {
         issues.push({ path: '/projectId', code: 'REFERENCE_MISSING', message: '方案项目编号应与当前项目一致。' });
       }
+      if (input.purpose === 'plan') {
+        const currentSourceId = repository.getProject(projectId)?.currentSourceId;
+        const source = currentSourceId ? repository.getArtifact(currentSourceId, projectId) : null;
+        const binding = source && sourceBindingIssue(draft, source.metadata);
+        if (binding) issues.push(binding);
+      }
       return issues;
     },
     async checkSystem(delivery, signal, uiPreset) {
-      const issues = await systemGenerationCheck(delivery.project, signal, uiPreset);
+      const issues = await systemGenerationCheck(delivery.project, signal, uiPreset, { requireMockPages: true });
       return issues.map(({ rule, page, element, reason }) => {
         const title = generationRules.find(({ id }) => id === rule)?.title || '生成校验';
         return `${title}（${[page, element].filter(Boolean).join(' / ')}）${reason}`;
@@ -97,8 +97,11 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
     createRuntime: async (input) => {
       const projectRoot = repository.getProjectRoot(input.projectId);
       const task = repository.getTask(input.taskId);
-      const connection = repository.getConnection(task?.connectionId ?? defaultConnection.id);
-      return { connection: connection ? resolveConnection(connection) : defaultConnection, projectRoot, tools };
+      const connection = repository.getConnection(task?.connectionId ?? repository.getProject(input.projectId)?.connectionId ?? defaultConnection.id);
+      return { connection: connection ? resolveConnection(connection) : defaultConnection, projectRoot, tools,
+        recordInput: (entry) => repository.appendAiInput(input.taskId, entry),
+        priorSkill: (threadId, digest) => repository.priorAiSkill(input.projectId, input.conversationId, threadId, digest),
+      };
     },
     onEvent: (taskId, event) => {
       const task = repository.getTask(taskId);
@@ -130,10 +133,11 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
 
   const adapters = {
     defaultConnection,
-    skill,
     systemSourceBuilder,
+    closeProjectAi: (projectId) => adapter.closeProject?.(projectId),
     getProjectRoot(projectId) { return repository.getProjectRoot(projectId); },
-    buildContext(project, _conversation, messages) {
+    async buildContext(project, _conversation, messages) {
+      const skillText = await readFile(join(applicationRoot, skillRelativePath), 'utf8');
       let source;
       if (project.currentSourceId) {
         try { source = repository.getArtifactPath(project.id, project.currentSourceId)?.artifact; }
@@ -150,7 +154,7 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
           .filter((artifact) => artifact.state === 'available' && artifact.taskId && repository.getTask(artifact.taskId)?.state === 'succeeded')
           .map((artifact) => ({ artifactId: artifact.id, path: artifact.relativePath, bytes: artifact.bytes,
             mime: artifact.mime, name: artifact.metadata?.name ?? artifact.id })),
-        skill,
+        skill: { name: 'bid-demo-system', text: skillText, digest: createHash('sha256').update(skillText).digest('hex') },
         toolNames: ['get_demo_brief', 'load_bid_demo_system_skill', 'get_current_source'],
       };
     },

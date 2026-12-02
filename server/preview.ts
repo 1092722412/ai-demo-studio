@@ -1,9 +1,10 @@
 import { statSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { openSourceArchive, sourceArchiveLimit } from './artifacts.js';
 import { PlanError } from './plans.js';
 import type { StudioRepository } from './store/repository.js';
+import type { Preparation } from './scripts.js';
 
 const generatedFiles = ['manifest.json', 'page.html', 'style.css', 'app.js', 'seed/data.json', 'seed/state.json'];
 const componentFiles = ['demo-ui.js', 'demo-ui.css'];
@@ -71,7 +72,7 @@ function getSource(repository: StudioRepository, projectId: string, sourceId: st
   }
 }
 
-async function startPreview(repository: StudioRepository, source: Source): Promise<Preview> {
+async function startPreview(repository: StudioRepository, source: Source, snapshot?: Preview): Promise<Preview> {
   let archive;
   try {
     archive = await readFile(source.path);
@@ -95,6 +96,11 @@ async function startPreview(repository: StudioRepository, source: Source): Promi
     const { createRecordingBridge } = await import(new URL('../template/recording-bridge.mjs', import.meta.url).href);
     const recording = createRecordingBridge() as RecordingBridge;
     const options = { sourceDir: directory, dataDir: join(directory, '.runtime'), recording };
+    if (snapshot) {
+      const runtimeFile = generated ? 'state.json' : 'records.json';
+      await mkdir(options.dataDir);
+      await copyFile(join(snapshot.directory, '.runtime', runtimeFile), join(options.dataDir, runtimeFile));
+    }
     if (generated) {
       const template = await import(new URL('../template/generated-server.mjs', import.meta.url).href);
       server = await template.createGeneratedServer(options) as Preview['server'];
@@ -119,6 +125,7 @@ async function startPreview(repository: StudioRepository, source: Source): Promi
 export function createPreviewService(repository: StudioRepository,
   listenRecording: (server: PreviewServer) => Promise<unknown> = (server) => listen(server, 80)) {
   const active = new Map<string, Preview>();
+  const rehearsals = new Set<() => Promise<void>>();
   const pending = new Map<string, Promise<unknown>>();
   let closing = false;
 
@@ -165,6 +172,20 @@ export function createPreviewService(repository: StudioRepository,
     return preview;
   }
 
+  function recordingSession(preview: Preview, hostname?: string, listener?: PreviewServer) {
+    const { previewUrl, directory, generated, recording } = preview;
+    const { close, ...observer } = recording.open(hostname);
+    return { url: hostname ? 'http://' + hostname + '/' : previewUrl + '/', workerPort: Number(new URL(previewUrl).port),
+      framePath: generated ? '/demo' : null, observer,
+      async close() {
+        close();
+        await closeListener(listener);
+        if (preview.recordingListener === listener) preview.recordingListener = undefined;
+      },
+      ...(generated ? { data: { statePath: join(directory, '.runtime', 'state.json'), seedPath: join(directory, 'seed', 'state.json') } } : {}),
+    };
+  }
+
   return {
     async open(projectId: string) {
       return serialize(projectId, async () => ({ previewUrl: (await openSession(projectId)).previewUrl }));
@@ -172,11 +193,10 @@ export function createPreviewService(repository: StudioRepository,
     async recordingTarget(projectId: string, sourceId: string, hostname?: string) {
       return serialize(projectId, async () => {
         const preview = await openSession(projectId, sourceId);
-        const { previewUrl, directory, generated, recording, server } = preview;
         if (preview.recordingListener?.listening) {
           throw new PlanError('RESOURCE_BUSY', '当前项目已有录制域名正在使用。', 409);
         }
-        const listener = hostname ? server.forRecording(hostname) : undefined;
+        const listener = hostname ? preview.server.forRecording(hostname) : undefined;
         if (listener) {
           try { await listenRecording(listener); }
           catch {
@@ -189,16 +209,29 @@ export function createPreviewService(repository: StudioRepository,
           }
           preview.recordingListener = listener;
         }
-        const { close, ...observer } = recording.open(hostname);
-        return { url: hostname ? 'http://' + hostname + '/' : previewUrl + '/', workerPort: Number(new URL(previewUrl).port),
-          framePath: generated ? '/demo' : null, observer,
-          async close() {
-            close();
-            await closeListener(listener);
-            if (preview.recordingListener === listener) preview.recordingListener = undefined;
-          },
-          ...(generated ? { data: { statePath: join(directory, '.runtime', 'state.json'), seedPath: join(directory, 'seed', 'state.json') } } : {}),
-        };
+        return recordingSession(preview, hostname, listener);
+      });
+    },
+    async rehearsalTarget(projectId: string, sourceId: string, strategy: Preparation['strategy']) {
+      return serialize(projectId, async () => {
+        if (closing) throw previewUnavailable();
+        const stale = () => repository.getProject(projectId)?.currentSourceId !== sourceId;
+        if (stale()) throw new PlanError('PLAN_STALE', '自测所用源码已变更。', 409);
+        const source = getSource(repository, projectId, sourceId);
+        if (!source) sourceUnavailable();
+        const current = active.get(projectId);
+        const snapshot = strategy === 'keep' && current?.sourceId === sourceId ? current : undefined;
+        const preview = await startPreview(repository, source, snapshot);
+        if (closing || stale()) {
+          await dispose(preview.directory, preview.server);
+          throw new PlanError('PLAN_STALE', '自测准备期间工作台状态或源码已变更。', 409);
+        }
+        const target = recordingSession(preview);
+        let disposing: Promise<void> | undefined;
+        const close = () => disposing ??= target.close().then(() => dispose(preview.directory, preview.server))
+          .finally(() => rehearsals.delete(close));
+        rehearsals.add(close);
+        return { ...target, close };
       });
     },
     async retire(projectId: string, force = false) {
@@ -210,7 +243,7 @@ export function createPreviewService(repository: StudioRepository,
     async close() {
       closing = true;
       await Promise.allSettled(pending.values());
-      await Promise.all([...active.keys()].map(stop));
+      await Promise.all([...rehearsals].map((close) => close()).concat([...active.keys()].map(stop)));
     },
   };
 }

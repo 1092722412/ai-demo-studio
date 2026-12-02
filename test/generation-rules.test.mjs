@@ -43,3 +43,36 @@ test('卡片分页复用页码、禁用状态和筛选复位，隐藏控件仍�
   assert.deepEqual((await checkGeneratedSystem({ ...cards, script: '' }, signal, preset)).map(({ rule }) => rule), ['pagination']);
   assert.deepEqual((await checkGeneratedSystem({ ...cards, body }, signal, preset)).map(({ rule }) => rule), ['navigation']);
 });
+
+test('多页系统在侧栏和顶部使用可折叠分组，查询区在两种宽度保持对齐', async () => {
+  const signal = new AbortController().signal;
+  const entries = '<button type="button" id="open-first" data-studio-view="first">台账</button>' +
+    '<button type="button" id="open-second" data-studio-view="second">监控</button>';
+  const group = '<div data-studio-nav-group><button type="button" aria-controls="assets" aria-expanded="false">资源管理</button>' +
+    `<div id="assets">${entries}</div></div>`;
+  const fields = ['名称', '编号', '区域', '状态'].map((name) =>
+    `<label data-demo-filter-field>${name}<input type="search"></label>`).join('');
+  const body = `<div data-demo-shell><nav>${group}</nav><main><section id="first" data-studio-panel>资源台账</section>
+    <section id="second" data-studio-panel><form id="search" data-demo-filters>${fields}
+    <div data-demo-filter-actions><button type="submit" data-demo-primary>查询</button><button type="reset" data-demo-secondary>重置</button></div>
+    </form></section></main></div>`;
+  const project = { ...candidate, body, css: '', script: '' };
+  const sidebar = { version: 1, paletteId: 'mint', styleId: 'classic-ledger' };
+  const top = { ...sidebar, styleId: 'list-detail' };
+  assert.deepEqual(await checkGeneratedSystem(project, signal, sidebar), []);
+  assert.deepEqual(await checkGeneratedSystem(project, signal, top), []);
+  const flat = await checkGeneratedSystem({ ...project, body: body.replace(group, entries) }, signal, sidebar);
+  assert.ok(flat.some(({ rule, element }) => rule === 'navigation' && element === 'nav'));
+  const misaligned = await checkGeneratedSystem({ ...project,
+    css: '[data-demo-filter-actions] { transform: translateY(-8px) }' }, signal, top);
+  assert.ok(misaligned.some(({ rule, element }) => rule === 'filters' && element === 'search'));
+  const detached = await checkGeneratedSystem({ ...project,
+    css: '[data-demo-filter-actions] { transform: translateY(-40px) }' }, signal, top);
+  assert.ok(detached.some(({ rule, element }) => rule === 'filters' && element === 'search'));
+  const overflow = await checkGeneratedSystem({ ...project,
+    css: '@media (max-width: 800px) { #search { min-width: 900px; } }' }, signal, sidebar);
+  assert.ok(overflow.some(({ rule, reason }) => rule === 'filters' && reason.includes('窄宽')), JSON.stringify(overflow));
+  const unmarked = await checkGeneratedSystem({ ...project, body: body.replace('<form id="search" data-demo-filters>', '<div id="search">')
+    .replace('</form>', '</div>').replaceAll('type="search"', 'type="text"') }, signal, top);
+  assert.ok(unmarked.some(({ rule, element }) => rule === 'filters' && element === 'search'));
+});

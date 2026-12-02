@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AiInput, AiPurpose, ResolvedConnection, ToolCallContext } from '../ai/contracts.js';
+import type { AiInput, AiInputEntry, AiPurpose, ContextBundle, ResolvedConnection, ToolCallContext } from '../ai/contracts.js';
 import { AiTaskError } from '../ai/contracts.js';
 import type {
   ArtifactRecord,
@@ -19,6 +19,7 @@ import { applyScopeAnalysis, confirmedScope, scopeToken as scopeEditToken, sourc
 import type { ScopeItem } from '../store/repository.js';
 import { resolveDemoUiSnapshot } from '../demo-ui-presets.js';
 import { parseDemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
+import { operationSourceBinding } from '../operation-plans.js';
 
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
 const supportedPurposes = new Set<AiPurpose>(['discuss', 'requirements', 'system', 'plan']);
@@ -38,11 +39,25 @@ export type ProjectAdapterContext = {
   getProjectRoot?: (projectId: string) => string;
   skill?: { name: string; text: string; digest: string };
   systemSourceBuilder?: typeof buildSystemSource;
+  closeProjectAi?: (projectId: string) => Promise<void>;
   buildContext?: (project: ProjectRecord, conversation: ConversationRecord, messages: MessageRecord[]) => AiInput['context'] | Promise<AiInput['context']>;
   tools?: { call(name: string, args: unknown, context: ToolCallContext): Promise<{ ok: boolean; data?: unknown; error?: { code: string; message: string } }> };
 };
 
 export type ProjectsService = ReturnType<typeof createProjectsService>;
+
+type OperationPlanInput = {
+  source: NonNullable<ContextBundle['sourceBinding']>;
+  featureId?: string;
+  currentPlan?: Record<string, unknown>;
+  instruction: string;
+};
+type OperationPlanRequest = OperationPlanInput & {
+  requestId: string;
+  editToken?: string;
+  assertCurrent(repository: StudioRepository): void;
+  apply(repository: StudioRepository, draft: Record<string, unknown>): void;
+};
 
 export function createProjectsService(
   repository: StudioRepository,
@@ -53,10 +68,11 @@ export function createProjectsService(
   const defaultConnection: ResolvedConnection = adapters.defaultConnection ?? {
     id: 'codex-local', kind: 'codex', provider: 'codex', model: '',
   };
+  const deletingProjects = new Set<string>();
   ensureDefaultConnection(repository, defaultConnection);
   const artifacts = createArtifactService(repository);
 
-  return {
+  const service = {
     createProject(body: unknown) {
       const input = asRecord(body);
       const title = requiredText(input.title, 'title', 80);
@@ -90,14 +106,20 @@ export function createProjectsService(
     async deleteProject(projectId: string) {
       const current = repository.getProject(projectId);
       if (!current) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
-      if (repository.listTasks(projectId).some((task) => activeStates.has(task.state))) {
+      if (deletingProjects.has(projectId) || repository.listTasks(projectId).some((task) => activeStates.has(task.state))) {
         throw httpError('RESOURCE_BUSY', 409, '项目有任务正在执行，暂时不能删除。');
       }
-      await retirePreview?.(projectId, true);
-      if (repository.listTasks(projectId).some((task) => activeStates.has(task.state))) {
-        throw httpError('RESOURCE_BUSY', 409, '项目有任务正在执行，暂时不能删除。');
+      deletingProjects.add(projectId);
+      try {
+        await retirePreview?.(projectId, true);
+        await adapters.closeProjectAi?.(projectId);
+        if (repository.listTasks(projectId).some((task) => activeStates.has(task.state))) {
+          throw httpError('RESOURCE_BUSY', 409, '项目有任务正在执行，暂时不能删除。');
+        }
+        await repository.deleteProject(projectId);
+      } finally {
+        deletingProjects.delete(projectId);
       }
-      await repository.deleteProject(projectId);
     },
 
     updateProject(projectId: string, body: unknown) {
@@ -144,7 +166,8 @@ export function createProjectsService(
       return { conversationId, items, nextAfterId: items.at(-1)?.id ?? null };
     },
 
-    async postMessage(projectId: string, body: unknown) {
+    async postMessage(projectId: string, body: unknown, operation?: OperationPlanRequest) {
+      if (deletingProjects.has(projectId)) throw httpError('RESOURCE_BUSY', 409, '项目正在删除。');
       const project = repository.getProject(projectId);
       if (!project) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
       const input = asRecord(body);
@@ -154,6 +177,10 @@ export function createProjectsService(
       }
       const purpose = input.purpose as AiPurpose;
       const text = requiredText(input.text, 'text', 12_000);
+      const textSource = input.textSource;
+      if (textSource !== undefined && textSource !== 'user' && textSource !== 'project' && textSource !== 'action') {
+        throw httpError('VALIDATION_FAILED', 422, '消息来源无效。', 'textSource');
+      }
       const scopeItemId = input.scopeItemId === undefined ? undefined : requiredId(input.scopeItemId, 'scopeItemId', 128);
       const scopeAnswers = parseScopeAnswers(input.scopeAnswers);
       const scopeItemIds = scopeAnswers?.map(({ id }) => id) ?? (scopeItemId ? [scopeItemId] : []);
@@ -165,10 +192,13 @@ export function createProjectsService(
         conversationId: input.conversationId ?? null,
         purpose,
         text,
+        ...(textSource ? { textSource } : {}),
         connectionId: input.connectionId ?? null,
         ...(scopeItemId ? { scopeItemId } : {}),
         ...(scopeAnswers ? { scopeAnswers } : {}),
         ...(input.scopeToken !== undefined ? { scopeToken: input.scopeToken } : {}),
+        ...(operation ? { operationPlan: operation.featureId ? 'feedback' : 'confirm', sourceId: operation.source.sourceId,
+          operationFeatureId: operation.featureId, operationEditToken: operation.editToken } : {}),
       };
       const existing = repository.getTaskByRequest(projectId, requestId);
       if (existing) {
@@ -187,6 +217,9 @@ export function createProjectsService(
       if (scope && purpose === 'system' && (!scopeToken || input.scopeToken !== scopeToken)) {
         throw httpError('SCOPE_UNCONFIRMED', 409, '请先确认当前需求对应表，再生成演示系统。');
       }
+      const scopeRevision = scope && purpose === 'discuss' && project.currentSourceId
+        ? (scopeToken && sourceScope(repository, projectId).token === scopeToken ? 'allowed' : 'stale') : undefined;
+      const scopedSystem = scope && (purpose === 'system' || scopeRevision === 'allowed');
       const scopeItems = scope?.items.filter((item) => !item.excluded) ?? [];
       if (scopeItemId && (purpose !== 'requirements' || !scopeItems.some((item) => item.id === scopeItemId))) {
         throw httpError('VALIDATION_FAILED', 422, '待更正的需求条目不存在或已排除。', 'scopeItemId');
@@ -231,24 +264,35 @@ export function createProjectsService(
         requestId, request, createdAt: now, startedAt: null, endedAt: null,
       };
       const messages = [...repository.listRecentMessages(conversation.id, 49), { ...message, taskId: task.id }];
-      const plan = purpose === 'plan' || (scope && purpose === 'system') ? repository.getPlan(projectId) : null;
+      const plan = purpose === 'plan' || scopedSystem ? repository.getPlan(projectId) : null;
       const context = await buildContext(adapters, project, conversation, messages);
       context.requirements = (purpose === 'plan' ? requirements.filter(({ confirmed }) => confirmed) : requirements)
         .map(({ id, text, outcome, sourceRef }) => ({ id, text, outcome, sourceRef }));
       if (scope) context.scopeReview = true;
-      if (scope && purpose === 'requirements') context.requirements = scopeItems;
-      if (scope && purpose === 'system') context.requirements = scopeItems;
+      if (scopeRevision) context.scopeRevision = scopeRevision;
+      if (scope && purpose === 'discuss') context.scopeConfirmed = Boolean(scopeToken);
+      if (scope && (purpose === 'requirements' || purpose === 'discuss')) context.requirements = scopeItems;
+      if (scopedSystem) context.requirements = scopeItems;
       if (plan) context.currentPlan = plan.body;
+      if (scopeRevision === 'allowed' && !Object.keys(planObject(plan?.body) ?? {}).length) {
+        context.currentPlan = sourceScope(repository, projectId).proposal ?? context.currentPlan;
+      }
       if (scope && purpose === 'plan' && project.currentSourceId) {
         const binding = sourceScope(repository, projectId);
         if (binding.token) context.requirements = binding.items;
         if (!Object.keys(planObject(plan?.body) ?? {}).length && binding.proposal) context.currentPlan = binding.proposal;
+      }
+      if (purpose === 'plan') context.sourceBinding = operation?.source ?? operationSourceBinding(repository, projectId, project.currentSourceId);
+      if (operation) {
+        context.currentPlan = operation.currentPlan;
+        context.operationPlan = { mode: operation.featureId ? 'feedback' : 'confirm', featureId: operation.featureId };
       }
       const aiInput: AiInput = {
         taskId: task.id,
         projectId,
         conversationId: conversation.id,
         purpose,
+        textSource,
         ...(scopeItemIds.length ? { scopeItemIds } : {}),
         messageId: message.id,
         context,
@@ -262,9 +306,13 @@ export function createProjectsService(
         ...(purpose === 'plan' ? { sourceArtifactId: project.currentSourceId, planEditToken: plan?.editToken } : {}),
         ...(scopeItemIds.length ? { scopeItemIds } : {}),
         ...(scope ? { scopeReview: true } : {}),
-        ...(scope && purpose === 'system' ? { scopeToken, scopeItems } : {}),
+        ...(scopedSystem ? { scopeToken, scopeItems } : {}),
+        ...(scopeRevision === 'allowed' ? { sourceArtifactId: project.currentSourceId } : {}),
         ...(purpose === 'system' ? { requirements: context.requirements } : {}) };
+      if (operation) task.input = { ...planObject(task.input), operationPlan: operation.featureId ? 'feedback' : 'confirm',
+        operationFeatureId: operation.featureId, operationEditToken: operation.editToken };
       const duplicate = repository.transaction((tx) => {
+        if (deletingProjects.has(projectId)) throw httpError('RESOURCE_BUSY', 409, '项目正在删除。');
         const previous = tx.getTaskByRequest(projectId, requestId);
         if (previous) {
           if (stableStringify(previous.request) !== stableStringify(request)) {
@@ -278,7 +326,8 @@ export function createProjectsService(
         if (tx.listTasks(projectId).some((entry) => activeStates.has(entry.state))) {
           throw httpError('RESOURCE_BUSY', 409, '该项目已有任务正在执行。');
         }
-        const latestProject = tx.getProject(projectId)!;
+        const latestProject = tx.getProject(projectId);
+        if (!latestProject) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
         if (JSON.stringify(tx.getScope(projectId)) !== JSON.stringify(scope) || (scopeAnswers && latestProject.brief !== project.brief)) {
           throw httpError('EDIT_CONFLICT', 409, '需求对应表已变更，请重新发起任务。');
         }
@@ -290,7 +339,8 @@ export function createProjectsService(
         if (plan && (latestProject.currentSourceId !== project.currentSourceId || tx.getPlan(projectId)?.editToken !== plan.editToken)) {
           throw httpError('PLAN_STALE', 409, '当前方案或源码已改变，请重新读取。');
         }
-        if (canPublishSystem(purpose) && !(scope && purpose === 'discuss')) {
+        operation?.assertCurrent(tx);
+        if (canPublishSystem(purpose) && (!scope || scopedSystem)) {
           const uiPreset = resolveDemoUiSnapshot(tx, latestProject);
           context.uiPreset = uiPreset;
           task.input = { ...planObject(task.input), uiPreset };
@@ -315,7 +365,7 @@ export function createProjectsService(
         };
         repository.saveTask(runningTask);
         void finishTask(repository, tasks, artifacts, adapters.systemSourceBuilder ?? buildSystemSource, runningTask, conversation, message,
-          retirePreview);
+          retirePreview, operation);
         return acceptedTask(runningTask);
       } catch (error) {
         const failure = mapTaskError(error);
@@ -329,10 +379,60 @@ export function createProjectsService(
       }
     },
 
+    async requestOperationPlan(projectId: string, operation: OperationPlanRequest): Promise<void> {
+      await service.postMessage(projectId, { purpose: 'plan', text: operation.instruction,
+        textSource: operation.featureId ? 'user' : 'action', requestId: operation.requestId }, operation);
+    },
+
+    async repairOperationPlan(projectId: string, operation: OperationPlanInput & {
+      taskId: string; body: Record<string, unknown>; signal?: AbortSignal; mode?: 'prepare' | 'repair';
+    }): Promise<Record<string, unknown> | null> {
+      const project = repository.getProject(projectId);
+      const parent = repository.getTask(operation.taskId);
+      if (!project || project.currentSourceId !== operation.source.sourceId || parent?.projectId !== projectId ||
+          parent.kind !== 'script' || parent.purpose !== 'rehearsal' || parent.state !== 'running') {
+        throw new PlanError('PLAN_STALE', '脚本任务或当前系统已改变。', 409);
+      }
+      const connectionId = project.connectionId ?? defaultConnection.id;
+      const connection = repository.getConnection(connectionId);
+      if (!connection?.enabled || connection.kind !== 'codex_app_server') throw httpError('CONNECTION_UNAVAILABLE', 503, '所选连接不可用。');
+      const now = new Date().toISOString();
+      const conversation: ConversationRecord = { id: 'c-' + randomUUID(), projectId, connectionId, nativeSessionRef: null,
+        contextSummary: null, createdAt: now, updatedAt: now };
+      const message: MessageRecord = { id: 'm-' + randomUUID(), conversationId: conversation.id, taskId: parent.id,
+        role: 'user', text: operation.instruction, toolCallId: null, state: 'complete', createdAt: now };
+      const context = await buildContext(adapters, project, conversation, [message]);
+      const source = sourceScope(repository, projectId);
+      context.requirements = source.token ? source.items : repository.listRequirements(projectId).filter(({ confirmed }) => confirmed);
+      context.currentPlan = operation.body;
+      context.sourceBinding = operation.source;
+      context.operationPlan = { mode: operation.mode ?? 'repair', featureId: operation.featureId };
+      const result = await tasks.executeOperationPlanRepair({
+        taskId: parent.id, projectId, conversationId: conversation.id, messageId: message.id,
+        purpose: 'plan', textSource: 'action', context, nativeSessionRef: null, limits: { maxSteps: 30, maxOutputBytes: 1_048_576 },
+      }, operation.signal);
+      return result.delivery?.kind === 'plan' ? result.delivery.draft : null;
+    },
+
     getTask(taskId: string) {
       const task = repository.getTask(taskId);
       if (!task) throw httpError('VALIDATION_FAILED', 404, '找不到此任务。');
       return taskDto(repository, task);
+    },
+
+    getAiInput(projectId: string, taskId: string) {
+      const task = repository.getTask(taskId);
+      if (!task || task.projectId !== projectId || task.kind !== 'ai') throw httpError('VALIDATION_FAILED', 404, '未找到此项目的 AI 任务。');
+      const turns = new Map<string, Extract<AiInputEntry, { kind: 'request' }> & {
+        acknowledged: boolean; tools: Extract<AiInputEntry, { kind: 'tool' }>[];
+      }>();
+      for (const entry of repository.listAiInput(taskId)) {
+        if (entry.kind === 'request') turns.set(entry.turnKey, { ...entry, acknowledged: false, tools: [] });
+        const turn = turns.get(entry.turnKey);
+        if (entry.kind === 'acknowledged' && turn) turn.acknowledged = true;
+        if (entry.kind === 'tool' && turn) turn.tools.push(entry);
+      }
+      return { state: task.state, turns: [...turns.values()] };
     },
 
     async respondInput(taskId: string, body: unknown) {
@@ -387,6 +487,7 @@ export function createProjectsService(
         throw httpError('VALIDATION_FAILED', 422, '成果类型无效。', 'kind');
       }
       const plan = repository.getPlan(projectId);
+      const operation = repository.getOperationDraft(projectId);
       return repository.listArtifacts(projectId, kind as ArtifactRecord['kind'] | undefined)
         .filter((artifact) => artifact.kind !== 'source' || artifact.state !== 'available' || artifact.id === project.currentSourceId)
         .map((artifact) => {
@@ -397,7 +498,8 @@ export function createProjectsService(
           if (artifact.kind === 'script') {
             const metadata = planObject(artifact.metadata);
             const stale = plan?.state !== 'ready' || metadata?.planToken !== plan.editToken
-              || !project.currentSourceId || metadata?.sourceArtifactId !== project.currentSourceId;
+              || !project.currentSourceId || metadata?.sourceArtifactId !== project.currentSourceId
+              || Boolean(operation && (operation.sourceId !== project.currentSourceId || metadata.operationPlanToken !== operation.editToken));
             return { ...dto, stale };
           }
           if (artifact.kind !== 'attachment' || !artifact.taskId) return dto;
@@ -416,6 +518,7 @@ export function createProjectsService(
       return file;
     },
   };
+  return service;
 }
 
 async function buildContext(
@@ -445,6 +548,7 @@ async function finishTask(
   conversation: ConversationRecord,
   userMessage: MessageRecord,
   retirePreview?: (projectId: string) => Promise<void>,
+  operation?: OperationPlanRequest,
 ): Promise<void> {
   try {
     const summary = await tasks.wait(task.id);
@@ -467,7 +571,7 @@ async function finishTask(
       const systemDelivery = result.delivery?.kind === 'system' ? result.delivery : null;
       const generatedPlan = planObject(systemDelivery?.planDraft);
       const planDraft = generatedPlan ? { ...generatedPlan, projectId: task.projectId } : null;
-      const complete = (tx: StudioRepository, sourceArtifactId?: string) => {
+      const complete = (tx: StudioRepository, sourceArtifactId?: string, scopeChanged = false) => {
         const completedAt = new Date().toISOString();
         const current = tx.getTask(task.id)!;
         tx.saveConversation({ ...conversation, nativeSessionRef: result.nativeSessionRef || conversation.nativeSessionRef, updatedAt: completedAt });
@@ -475,13 +579,22 @@ async function finishTask(
         tx.saveMessage(assistant);
         tx.saveTask({ ...current, state: 'succeeded', phase: 'complete', waitingInput: null,
           result: sourceArtifactId ? { reply: result.reply, sourceArtifactId,
-            ...(scoped ? { planDraft, planIssues: result.planIssues } : {}) } : result, endedAt: completedAt });
+            ...(scoped ? { planDraft, planIssues: result.planIssues } : {}) }
+            : scopeChanged ? { ...result, scopeChanged } : result, endedAt: completedAt });
         tx.appendEvent({ taskId: task.id, type: 'task.succeeded',
-          payload: { messageId: assistant.id, ...(sourceArtifactId ? { sourceArtifactId } : {}) }, createdAt: completedAt });
+          payload: { messageId: assistant.id, ...(sourceArtifactId ? { sourceArtifactId } : {}),
+            ...(scopeChanged ? { scopeChanged } : {}) }, createdAt: completedAt });
       };
       if (task.purpose !== 'system' && result.delivery?.kind !== 'system') {
         try {
           repository.transaction((tx) => {
+            if (tx.getTask(task.id)?.state !== 'running') throw new PlanError('TASK_CANCELLED', '任务已停止。');
+            if (operation) {
+              const operationDraft = result.delivery?.kind === 'plan' ? result.delivery.draft : null;
+              if (!operationDraft) throw new PlanError('OUTPUT_INVALID', 'AI 未返回可审核的操作方案。');
+              operation.assertCurrent(tx);
+              operation.apply(tx, operationDraft);
+            }
             const targetIds = Array.isArray(taskInput?.scopeItemIds) ? taskInput.scopeItemIds : [];
             if (targetIds.length) {
               const edits = result.delivery?.kind === 'requirements' ? result.delivery.items : [];
@@ -489,14 +602,14 @@ async function finishTask(
                 throw new PlanError('OUTPUT_INVALID', 'AI 未完整返回本批条目。需求表已保留，可重试提交。');
               }
             }
-            if (scoped && task.purpose === 'requirements' && result.delivery?.kind === 'requirements') {
-              applyScopeAnalysis(tx, task.projectId, result.delivery.items);
-            }
-            complete(tx);
+            const scopeChanged = scoped && (task.purpose === 'requirements' || task.purpose === 'discuss') &&
+              result.delivery?.kind === 'requirements' && applyScopeAnalysis(tx, task.projectId, result.delivery.items);
+            complete(tx, undefined, scopeChanged);
           });
           return;
         } catch (error) {
-          failure = { code: 'OUTPUT_INVALID', message: error instanceof PlanError ? error.message : '无法保存需求分析结果。', retryable: true };
+          failure = { code: error instanceof PlanError ? error.code : 'OUTPUT_INVALID',
+            message: error instanceof PlanError ? error.message : operation ? '无法保存操作方案。' : '无法保存需求分析结果。', retryable: true };
           state = 'failed';
         }
       }
@@ -505,9 +618,7 @@ async function finishTask(
           if (!canPublishSystem(task.purpose) || result.delivery?.kind !== 'system') {
             throw new PlanError('OUTPUT_INVALID', '本轮缺少可发布的系统交付。');
           }
-          if (scoped && (task.purpose !== 'system' || typeof taskInput?.scopeToken !== 'string')) {
-            throw new PlanError('SCOPE_UNCONFIRMED', '请从已确认的需求表发起生成。');
-          }
+          assertScopedPublication(repository, task, taskInput);
           repository.transaction((tx) => {
             tx.saveTask({ ...tx.getTask(task.id)!, phase: 'build_system' });
             tx.appendEvent({ taskId: task.id, type: 'task.phase',
@@ -518,6 +629,7 @@ async function finishTask(
             previewTargets: validatedPreviewTargets(result.delivery.previewTargets,
               taskInput?.scopeItems as ScopeItem[], result.delivery.project.controls) };
           if (repository.getTask(task.id)?.state === 'running') {
+            assertScopedPublication(repository, task, taskInput);
             const artifact = await artifacts.publishArtifact(task.id, file, (tx, entry) => complete(tx, entry.id));
             if (artifact.state === 'available') {
               await retirePreview?.(task.projectId).catch(() => {
@@ -548,6 +660,17 @@ async function finishTask(
     });
   } catch {
     // 终态持久化失败时保持原任务记录，后续 GET/SSE 可继续揭示最后一次成功写入。
+  }
+}
+
+function assertScopedPublication(repository: StudioRepository, task: TaskRecord, input: ReturnType<typeof planObject>) {
+  if (input?.scopeReview !== true) return;
+  const project = repository.getProject(task.projectId)!;
+  const token = confirmedScope(project, repository.getScope(task.projectId));
+  if (!token || input.scopeToken !== token || (task.purpose === 'discuss' &&
+      (typeof input.sourceArtifactId !== 'string' || project.currentSourceId !== input.sourceArtifactId ||
+        sourceScope(repository, task.projectId).token !== token))) {
+    throw new PlanError('SCOPE_UNCONFIRMED', '请确认需求范围，并从范围页更新演示系统后再修改。');
   }
 }
 
@@ -605,6 +728,7 @@ function taskDto(repository: StudioRepository, task: TaskRecord) {
     purpose: task.purpose ?? null,
     state: task.state,
     phase: task.phase,
+    ...(task.kind === 'script' && task.purpose === 'rehearsal' ? { waitingInput: task.waitingInput ?? null } : {}),
     uiPreset: parseDemoUiSnapshot(planObject(task.input)?.uiPreset),
     result: task.result,
     error: task.error,

@@ -217,9 +217,12 @@ test('原生线程被占用时用工作台上下文继续，并记住替代线�
   t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
 
   const events = [];
-  const first = await adapter.execute(input, makeRuntime(input, events));
+  const entries = [];
+  const first = await adapter.execute(input, { ...makeRuntime(input, events), recordInput: (entry) => entries.push(entry),
+    priorSkill: (threadId) => threadId === input.nativeSessionRef ? { taskId: 'old-task', turnKey: 'old-turn' } : null });
   const second = await adapter.execute(input, makeRuntime(input, events));
   assert.equal(first.nativeSessionRef, 'thread-new');
+  assert.equal(entries.find(({ kind }) => kind === 'request').reusedFrom, null);
   assert.equal(second.nativeSessionRef, first.nativeSessionRef);
   const requests = (await trace(traceFile)).filter(({ event, method }) => event === 'request' && /^(thread\/|turn\/start$)/.test(method));
   assert.deepEqual(requests.map(({ method }) => method), ['thread/resume', 'thread/start', 'turn/start', 'turn/start']);
@@ -263,6 +266,25 @@ test('缺少当前任务的技能或需求读取 receipt 时拒绝结果', async
   const { adapter, dataRoot } = await createAdapter('missing-receipt', input);
   t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
   await assert.rejects(adapter.execute(input, makeRuntime(input, [])), { code: 'SOURCE_CHECK_FAILED' });
+});
+
+test('复用技能后发生上下文压缩时，重新读取后才接受本轮结果', async (t) => {
+  const input = makeInput({ purpose: 'discuss' });
+  const { adapter, dataRoot } = await createAdapter('compaction', input);
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  const entries = [];
+  const runtime = {
+    ...makeRuntime(input, []),
+    recordInput: (entry) => entries.push(entry),
+    priorSkill: (threadId, digest) => {
+      const latest = entries.findLast((entry) => entry.kind === 'skill-state' && entry.threadId === threadId);
+      return latest?.digest === digest ? { taskId: input.taskId, turnKey: latest.turnKey } : null;
+    },
+  };
+  const first = await adapter.execute(input, runtime);
+  await adapter.execute({ ...input, nativeSessionRef: first.nativeSessionRef }, runtime);
+  assert.deepEqual(entries.filter((entry) => entry.kind === 'request').map(({ reason }) => reason), ['initial', 'initial', 'skill-reload']);
+  assert.equal(entries.filter((entry) => entry.kind === 'tool' && entry.name === 'load_bid_demo_system_skill').length, 2);
 });
 
 test('已有源码被列入读取索引时，必须取得本轮源码读取 receipt', async (t) => {

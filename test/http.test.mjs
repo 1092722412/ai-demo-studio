@@ -42,6 +42,21 @@ function post(url, payload) {
   return { method: 'POST', url, payload };
 }
 
+test('实际 AI 输入记录按项目隔离', async () => withApp(async ({ app, repository }) => {
+  const project = await createProject(app);
+  const other = await createProject(app, '另一合成项目');
+  const payload = { requestId: 'actual-input', purpose: 'discuss', text: '请核对这条合成需求。' };
+  const accepted = await injectHttp(app, post(`/api/v1/projects/${project.id}/messages`, payload));
+  const { taskId } = accepted.json().data;
+  await waitFor(() => repository.getTask(taskId)?.state === 'succeeded');
+  const url = (id) => `/api/v1/tasks/${taskId}/ai-input?projectId=${id}`;
+  const actual = await injectHttp(app, { method: 'GET', url: url(project.id) });
+  assert.equal(actual.statusCode, 200);
+  assert.deepEqual(actual.json().data.turns, []);
+  const denied = await injectHttp(app, { method: 'GET', url: url(other.id) });
+  assert.equal(denied.statusCode, 404);
+}));
+
 async function createProject(app, title = 'HTTP 测试项目') {
   const response = await injectHttp(app, post('/api/v1/projects', { title, brief: '合成需求内容' }));
   assert.equal(response.statusCode, 201);

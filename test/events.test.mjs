@@ -86,6 +86,20 @@ async function waitFor(predicate) {
   assert.equal(predicate(), true, '状态在限定时间内没有完成');
 }
 
+test('SSE 有积压时连续回放多个批次，直到终态', async () => withStore(async ({ app, repository }) => {
+  repository.saveProject(project());
+  repository.saveTask(task());
+  repository.transaction((tx) => {
+    for (let index = 0; index < 400; index++) append(tx, 't-events', 'message.delta');
+    append(tx, 't-events', 'task.succeeded');
+    tx.saveTask({ ...task('t-events', 'succeeded'), endedAt: new Date().toISOString() });
+  });
+  const events = [];
+  for await (const event of app.subscribe('t-events', 0, AbortSignal.timeout(1000), 60_000)) events.push(event);
+  assert.deepEqual(events.map(({ seq }) => seq), Array.from({ length: 401 }, (_, index) => index + 1));
+  assert.equal(events.at(-1).type, 'task.succeeded');
+}));
+
 test('SSE 游标在回放期间补到新事件，断线重连只收到后续 seq', async () => withStore(async ({ app, repository }) => {
   repository.saveProject(project());
   repository.saveTask(task());

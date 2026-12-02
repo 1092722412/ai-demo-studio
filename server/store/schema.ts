@@ -79,6 +79,16 @@ CREATE TABLE IF NOT EXISTS plan (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS operation_draft (
+  project_id TEXT PRIMARY KEY REFERENCES project(id) ON DELETE CASCADE,
+  source_artifact_id TEXT NOT NULL REFERENCES artifact(id) ON DELETE CASCADE,
+  edit_token TEXT NOT NULL,
+  body_json TEXT NOT NULL,
+  generated_json TEXT NOT NULL,
+  pending_ids_json TEXT NOT NULL,
+  changed_feature_id TEXT
+);
+
 CREATE TABLE IF NOT EXISTS settings (
   scope TEXT PRIMARY KEY,
   values_json TEXT NOT NULL,
@@ -109,6 +119,13 @@ CREATE TABLE IF NOT EXISTS task (
   UNIQUE (id, project_id),
   FOREIGN KEY (conversation_id, project_id) REFERENCES conversation(id, project_id)
 );
+
+CREATE TABLE IF NOT EXISTS ai_input_entry (
+  id INTEGER PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+  entry_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_input_entry_task ON ai_input_entry(task_id, id);
 
 CREATE TABLE IF NOT EXISTS event (
   task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,

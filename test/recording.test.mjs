@@ -8,11 +8,45 @@ import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { createArtifactService } from '../dist-server/artifacts.js';
 import { createHttpApp } from '../dist-server/http.js';
 import { probeCapture, readCues } from '../dist-server/recording-media.js';
+import { currentProfile } from '../dist-server/plans.js';
+import { createRecordingService } from '../dist-server/recording.js';
+import { scopeToken } from '../dist-server/scope.js';
+import { compileInputs } from '../dist-server/scripts.js';
 import { createStudio } from '../server/studio.mjs';
 import { injectHttp } from '../test-support/http-inject.mjs';
 import { fixture, makePlan, runningTask, sourceZip, waitForTask } from '../test-support/plan-fixture.mjs';
 
 const worker = fileURLToPath(new URL('../test-support/fake-desktop-worker.mjs', import.meta.url));
+
+test('桌面自测校验实际结果与步骤顺序，无语音或媒体成果，且清理每次会话', async (t) => {
+  const ctx = await fixture(t);
+  const draft = makePlan(ctx.id);
+  const input = compileInputs(draft, { projectId: ctx.id, artifactId: 'a-synthetic', planToken: 'token', kind: 'imported',
+    adapterId: 'synthetic', archive: sourceZip() }, currentProfile(ctx.repository, ctx.id));
+  let mode = 'success';
+  let cleaned = 0;
+  const steps = [];
+  const recordings = createRecordingService(ctx.repository, async () => assert.fail('自测不能使用正式录制会话'), {
+    spawnSpec: () => ({ command: process.execPath, args: [worker, mode, join(ctx.root, 'rehearsal.log')] }),
+    resolveRehearsalTarget: async () => ({ url: 'http://127.0.0.1:12345/', workerPort: 12345, framePath: null, close: () => { cleaned++; } }),
+    prepareSpeech: async () => assert.fail('自测不能合成语音'),
+    timings: { pingMs: 100, timeoutMs: 6000, stopMs: 250 },
+  });
+  t.after(() => recordings.close());
+  const run = () => recordings.rehearse(ctx.id, 't-rehearsal', input, new AbortController().signal, (stepId) => steps.push(stepId));
+  assert.deepEqual(await run(), { ok: true });
+  assert.deepEqual(steps, ['read']);
+  mode = 'wrong-result';
+  const failed = await run();
+  assert.equal(failed.code, 'STEP_FAILED');
+  assert.equal(failed.stepId, 'read');
+  assert.equal(failed.checks[0].actual, '坏值');
+  mode = 'rehearsal-empty';
+  assert.equal((await run()).code, 'OUTPUT_INVALID');
+  assert.equal((await recordings.rehearse(ctx.id, 't-aborted', input, AbortSignal.abort(), () => {})).code, 'TASK_CANCELLED');
+  assert.equal(cleaned, 3);
+  assert.deepEqual(ctx.repository.listArtifacts(ctx.id), []);
+});
 
 test('媒体探测器缺失时指出找不到 ffprobe', async (t) => {
   const original = process.env.DEMO_STUDIO_FFPROBE;
@@ -38,17 +72,19 @@ async function prepareProject(ctx, id = ctx.id, scoped = false) {
   const request = (method, path, body, headers) => ctx.send(method, '/api/v1/projects/' + id + path, body, headers);
   const task = runningTask(ctx.repository, id, 'source-' + id);
   const draft = makePlan(id);
+  let confirmedToken;
   if (scoped) {
     const row = { id: 'r-synthetic', text: '核对测试值', system: '测试系统', demonstration: '查看测试值', outcome: '显示测试值',
       sourceRef: null, origin: 'user', question: '', excluded: false };
-    ctx.repository.saveScope(id, { items: [row], confirmedToken: 'scope-test' });
+    confirmedToken = scopeToken(ctx.repository.getProject(id), [row]);
+    ctx.repository.saveScope(id, { items: [row], confirmedToken });
     task.input = { scopeItems: [row] };
     draft.features[0].requirementId = row.id;
     ctx.repository.saveTask(task);
   }
   await createArtifactService(ctx.repository).publishArtifact(task.id, {
     kind: 'source', extension: '.zip', mime: 'application/zip', bytes: sourceZip(),
-    metadata: { sourceKind: 'imported', adapterId: 'synthetic', ...(scoped ? { scopeToken: 'scope-test' } : {}) },
+    metadata: { sourceKind: 'imported', adapterId: 'synthetic', ...(confirmedToken ? { scopeToken: confirmedToken } : {}) },
   });
   ctx.repository.saveTask({ ...task, state: 'succeeded' });
   const plan = await request('GET', '/plan');
@@ -80,7 +116,7 @@ async function setup(t, { mode = 'success', audio, probe, timings, render, acqui
     probeCapture: probe ?? (async () => ({ durationMs: 950, widthPx: 1920, heightPx: 1080 })),
     timings,
   };
-  ctx = await fixture(t, undefined, undefined, options, {
+  ctx = await fixture(t, undefined, options, {
     render: render ?? (async ({ outputPath }) => writeFile(outputPath, '合成成片')),
     probeVideo: async () => ({ durationMs: 950, widthPx: 1920, heightPx: 1080 }),
   });

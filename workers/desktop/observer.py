@@ -275,7 +275,11 @@ class EdgeObserver:
         left, top, _, _ = self.screen.bounds
         result = []
         for target in targets:
-            box, _ = self._position(target)
+            try:
+                box, _ = self._position(target)
+            except StepError as error:
+                raise StepError([{"target": target, "op": "annotation", "expected": "可定位", "actual": None,
+                                  "passed": False}]) from error
             result.append({"target": target, "rectPx": {**box, "x": box["x"] - left, "y": box["y"] - top}})
         return result
 

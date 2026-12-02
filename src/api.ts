@@ -27,6 +27,16 @@ export type Message = {
   createdAt: string;
 };
 
+export type AiMessageRequest = { requestId: string; conversationId?: string; purpose: 'discuss' | 'requirements' | 'system' | 'plan';
+  text: string; textSource?: 'user' | 'project' | 'action'; scopeToken?: string; scopeAnswers?: ScopeAnswer[] };
+export type AiRequestDetails = { prompt: string; userMessage: string; model: string | null; outputSchema: unknown;
+  purpose: AiMessageRequest['purpose']; textSource: AiMessageRequest['textSource']; reason: 'initial' | 'system-repair' | 'plan-repair' | 'skill-reload';
+  reusedFrom: { taskId: string; turnKey: string } | null };
+export type AiInputRecord = { state: Task['state']; turns: Array<AiRequestDetails & {
+  turnKey: string; acknowledged: boolean;
+  tools: Array<{ name: string; callId: string; args: Record<string, unknown>; ok: boolean; text: string }>;
+}> };
+
 export type Task = {
   uiPreset?: DemoUiSnapshot | null;
   taskId: string;
@@ -36,8 +46,9 @@ export type Task = {
   purpose: string | null;
   state: 'queued' | 'running' | 'waiting_input' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
   phase: string;
+  waitingInput?: { confirmationId: string } | null;
   result: unknown;
-  error: { code: string; message: string; retryable: boolean; field?: string; lastCompletedStepId?: string;
+  error: { code: string; message: string; retryable: boolean; field?: string; lastCompletedStepId?: string; stepId?: string; featureId?: string;
     checks?: Array<{ target: string; expected: string | number | boolean | null; actual: string | number | boolean | null }> } | null;
   lastSeq: number;
   createdAt: string;
@@ -57,9 +68,8 @@ export type SettingsValue = string | number | null;
 export type SettingsValues = Record<string, SettingsValue | Record<string, SettingsValue>>;
 export type Settings = { values: SettingsValues; effective: SettingsValues; sources: Record<string, string>; editToken: string };
 export type SavedDemoUiPreset = DemoUiPreset & { editToken: string };
-export type PresentationPresets = {
-  activeId: number | null;
-  presets: Array<{ id: number; profile: SettingsValues }>;
+export type SavedPresentationSettings = {
+  profile: SettingsValues;
   editToken: string;
 };
 export type ConnectionProbe = { available: boolean; capabilities: { purposes: string[] }; detail: string };
@@ -90,9 +100,15 @@ export type Plan = {
   issues: PlanIssue[]; editToken: string;
   sourceArtifactId: string | null; updatedAt: string;
 };
+export type OperationPlan = {
+  sourceId: string | null;
+  draft: { sourceId: string; editToken: string; body: PlanDraft; issues: PlanIssue[]; changedFeatureId?: string } | null;
+  taskId: string | null;
+  scriptTaskId?: string | null;
+};
 export type ScriptArtifact = {
   id: string; state: 'available' | 'partial' | 'missing'; stale: boolean; createdAt: string;
-  metadata?: { planToken?: string; sourceArtifactId?: string };
+  metadata?: { planToken?: string; sourceArtifactId?: string; operationPlanToken?: string };
 };
 export type CaptureArtifact = Pick<ScriptArtifact, 'id' | 'state' | 'createdAt'> & {
   metadata?: { captureArtifactId?: string };
@@ -147,10 +163,10 @@ export const api = {
     request<{ hostname: string | null; editToken: string }>('/api/v1/recording-address', {
       ...json({ hostname }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${editToken}"` },
     }),
-  readPresentationPresets: () => request<PresentationPresets>('/api/v1/presentation-presets'),
-  savePresentationPreset: (id: number, values: SettingsValues | undefined, activate: boolean, token: string) =>
-    request<PresentationPresets>('/api/v1/presentation-presets', {
-      ...json({ id, values, activate }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
+  readPresentationSettings: () => request<SavedPresentationSettings>('/api/v1/presentation-settings'),
+  savePresentationSettings: (values: SettingsValues, token: string) =>
+    request<SavedPresentationSettings>('/api/v1/presentation-settings', {
+      ...json({ values }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
     }),
   listAttachments: (id: string) => request<Attachment[]>(`/api/v1/projects/${encodeURIComponent(id)}/artifacts?kind=attachment`),
   uploadAttachment: (id: string, file: File) => {
@@ -173,15 +189,24 @@ export const api = {
       ...json({ items, confirm }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
     }),
   getPlan: (id: string) => request<Plan>(`/api/v1/projects/${encodeURIComponent(id)}/plan`),
+  getOperationPlan: (id: string) => request<OperationPlan>(`/api/v1/projects/${encodeURIComponent(id)}/operation-plan`),
+  confirmOperationPlan: (id: string, sourceId: string) => request<OperationPlan>(
+    `/api/v1/projects/${encodeURIComponent(id)}/operation-plan/confirm`, json({ sourceId, requestId: crypto.randomUUID() })),
+  saveOperationPlan: (id: string, editToken: string, body: PlanDraft) => request<OperationPlan>(
+    `/api/v1/projects/${encodeURIComponent(id)}/operation-plan`, json({ editToken, body }, 'PUT')),
+  sendOperationPlanFeedback: (id: string, editToken: string, featureId: string, instruction: string) => request<OperationPlan>(
+    `/api/v1/projects/${encodeURIComponent(id)}/operation-plan/feedback`, json({ editToken, featureId, instruction, requestId: crypto.randomUUID() })),
   savePlan: (id: string, draft: PlanDraft, editToken: string) =>
     request<Plan>(`/api/v1/projects/${encodeURIComponent(id)}/plan`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json', 'If-Match': `"${editToken}"` },
       body: JSON.stringify({ draft }),
     }),
-  previewSpeech: (id: string, text: string) =>
-    request<{ taskId: string }>(`/api/v1/projects/${encodeURIComponent(id)}/speech-preview`, json({ text })),
   generateScripts: (id: string, requestId: string, submission?: { draft: PlanDraft; editToken: string }) =>
     request<{ taskId: string }>(`/api/v1/projects/${encodeURIComponent(id)}/scripts`, json({ requestId, ...submission })),
+  generateOperationScripts: (id: string, operationPlanToken: string) => request<{ taskId: string }>(
+    `/api/v1/projects/${encodeURIComponent(id)}/scripts`, json({ operationPlanToken, requestId: crypto.randomUUID() })),
+  confirmRehearsal: (id: string, taskId: string, confirmationId: string) => request<Task>(
+    `/api/v1/projects/${encodeURIComponent(id)}/scripts/${encodeURIComponent(taskId)}/confirm`, json({ confirmationId })),
   listScripts: (id: string) => request<ScriptArtifact[]>(`/api/v1/projects/${encodeURIComponent(id)}/artifacts?kind=script`),
   startRecording: (id: string, body: { requestId: string; planToken: string; scriptArtifactId: string }) =>
     request<{ taskId: string }>(`/api/v1/projects/${encodeURIComponent(id)}/recordings`, json(body)),
@@ -212,10 +237,12 @@ export const api = {
     if (conversationId) query.set('conversationId', conversationId);
     return request<{ conversationId?: string; items: Message[]; nextAfterId: string | null }>(`/api/v1/projects/${encodeURIComponent(projectId)}/messages?${query}`);
   },
-  postMessage: (projectId: string, body: { requestId: string; conversationId?: string; purpose: 'discuss' | 'requirements' | 'system' | 'plan'; text: string; scopeToken?: string; scopeAnswers?: ScopeAnswer[] }) =>
+  postMessage: (projectId: string, body: AiMessageRequest) =>
     request<{ taskId: string; projectId: string; conversationId: string; state: Task['state']; requestId: string }>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/messages`, json(body),
     ),
+  getAiInput: (projectId: string, taskId: string) => request<AiInputRecord>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/ai-input?${new URLSearchParams({ projectId })}`),
   getTask: (taskId: string) => request<Task>(`/api/v1/tasks/${encodeURIComponent(taskId)}`),
   respondInput: (taskId: string, body: { requestId: string; choice?: string; text?: string; response?: Record<string, unknown> }) =>
     request<Task>(`/api/v1/tasks/${encodeURIComponent(taskId)}/input`, json(body)),

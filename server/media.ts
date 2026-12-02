@@ -7,7 +7,7 @@ import { mediaCanvas, writeMediaProject } from './media-project.js';
 import { captureDocument, compileTimeline, renderStyles, type RenderManifest } from './media-timeline.js';
 import { createMediaStudio, readStudioEdits, type StudioLauncher } from './media-studio.js';
 import { checkRenderManifest, planObject, PlanError } from './plans.js';
-import { probeRenderedVideo, type CaptureProbe } from './recording-media.js';
+import { MediaProbeError, probeRenderedVideo, type CaptureProbe } from './recording-media.js';
 import type { ArtifactRecord, StudioRepository, TaskRecord } from './store/repository.js';
 
 export const activeMediaStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
@@ -15,6 +15,19 @@ const now = () => new Date().toISOString();
 const internalRequest = (captureArtifactId: string) => 'media:' + captureArtifactId;
 export const isMediaTask = (task: TaskRecord) => task.kind === 'render' && planObject(task.request)?.operation === 'render';
 const workerModule = new URL('../workers/media.mjs', import.meta.url).href;
+const renderToolErrors: Record<string, string> = {
+  HYPERFRAMES_UNAVAILABLE: '找不到 HyperFrames CLI，请安装后重试，或配置 DEMO_STUDIO_HYPERFRAMES。',
+  RENDER_TIMEOUT: 'HyperFrames 渲染超时。原片可用于重新渲染。',
+  RENDER_DISK_FULL: '渲染临时目录所在磁盘空间不足。释放空间后可使用原片重新渲染。',
+  RENDER_BROWSER_FAILED: 'HyperFrames 渲染浏览器启动失败或连接中断。原片可用于重新渲染。',
+  RENDER_FFMPEG_FAILED: 'HyperFrames 调用 FFmpeg 处理视频失败。原片可用于重新渲染。',
+  RENDER_TOOL_FAILED: 'HyperFrames 异常退出。原片可用于重新渲染。',
+  ENOSPC: '后期制作磁盘空间不足。释放空间后可使用原片重新渲染。',
+};
+const renderStageNames: Record<string, string> = {
+  compile: '编译工程', extract_video: '提取原片帧', process_audio: '处理旁白',
+  capture: '渲染画面', encode: '编码成片', assemble: '合并音视频', render_complete: '渲染已完成',
+};
 type RenderInput = { captureArtifactId: string; settingsOverride?: unknown; editedManifest?: RenderManifest };
 type Renderer = (input: { projectDir: string; outputPath: string; fps: number; signal: AbortSignal }) => Promise<void>;
 type Archiver = (outputPath: string, projectDir: string, files: string[], signal: AbortSignal) => Promise<void>;
@@ -221,9 +234,20 @@ export function createMediaService(repository: StudioRepository, options: MediaO
       });
       committed = true;
     } catch (error) {
-      const failure = error instanceof PlanError ? error : planObject(error)?.code === 'HYPERFRAMES_UNAVAILABLE'
-        ? new PlanError('HYPERFRAMES_UNAVAILABLE', '找不到 HyperFrames CLI，请安装后重试，或配置 DEMO_STUDIO_HYPERFRAMES。')
-        : new PlanError('RENDER_FAILED', '后期制作失败，请检查 HyperFrames、FFmpeg、ffprobe 及可用空间。');
+      const toolError = planObject(error);
+      const toolCode = toolError?.code;
+      const stage = toolError?.renderStage;
+      const exitCode = toolError?.exitCode;
+      const signalName = toolError?.signalName;
+      const location = typeof stage === 'string' && Object.hasOwn(renderStageNames, stage) ? renderStageNames[stage] : '';
+      const exit = Number.isSafeInteger(exitCode) ? `退出码 ${exitCode}`
+        : typeof signalName === 'string' && /^SIG[A-Z0-9]+$/.test(signalName) ? `退出信号 ${signalName}` : '';
+      const detail = [location, exit].filter(Boolean).join('，');
+      const failure = error instanceof PlanError ? error
+        : error instanceof MediaProbeError ? new PlanError('RENDER_PROBE_FAILED', error.message)
+        : typeof toolCode === 'string' && Object.hasOwn(renderToolErrors, toolCode)
+          ? new PlanError(toolCode === 'ENOSPC' ? 'RENDER_DISK_FULL' : toolCode, renderToolErrors[toolCode]! + (detail ? `（${detail}）` : ''))
+          : new PlanError('RENDER_FAILED', '后期制作未完成。原片可用于重新渲染。');
       repository.transaction((tx) => {
         const current = tx.getTask(task.id)!;
         const cancelled = signal.aborted || current.state === 'cancelling';

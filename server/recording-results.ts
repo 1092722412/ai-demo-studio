@@ -15,7 +15,7 @@ export type RecordingPlan = {
 export type Audio = PreparedSpeech & { narrationId: string; artifactId: string };
 const anchors = { 'step.started': 'start', 'step.verified': 'verified', 'step.finished': 'end' } as const;
 
-export function recordingResults(plan: RecordingPlan, audio: Audio[]) {
+export function recordingResults(plan: RecordingPlan, audio: Audio[], rehearsal = false) {
   const events: Array<{ stepId: string; anchor: string; monotonicMs: number; rects?: unknown[] }> = [];
   const checks: Array<Record<string, unknown>> = [];
   let samples: Array<{ monotonicMs: number; videoMs: number }> = [];
@@ -31,6 +31,10 @@ export function recordingResults(plan: RecordingPlan, audio: Audio[]) {
 
   return {
     accept({ type, payload }: WorkerEvent) {
+      if (type === 'rehearsal.finished') {
+        if (!rehearsal || stepIndex !== plan.steps.length) invalid();
+        return;
+      }
       if (type === 'capture.started') {
         firstFrame = time(payload.monotonicMs);
         const widthPx = time(payload.widthPx);
@@ -57,7 +61,7 @@ export function recordingResults(plan: RecordingPlan, audio: Audio[]) {
       const step = plan.steps[stepIndex];
       const monotonicMs = time(payload.monotonicMs);
       if (!step || payload.stepId !== step.id || anchor !== Object.values(anchors)[anchorIndex] ||
-          firstFrame === undefined || monotonicMs < (events.at(-1)?.monotonicMs ?? firstFrame)) invalid();
+          (!rehearsal && firstFrame === undefined) || monotonicMs < (events.at(-1)?.monotonicMs ?? firstFrame ?? 0)) invalid();
       const { rects } = payload;
       if (rects !== undefined && (!Array.isArray(rects) || rects.some((rect) =>
         !plan.elements.some(({ id }) => id === planObject(rect)?.target)))) invalid();
@@ -86,7 +90,7 @@ export function recordingResults(plan: RecordingPlan, audio: Audio[]) {
           .reduce((total, line) => total + (audio.find((clip) => clip.narrationId === line.id)?.durationMs ?? 0), 0);
         const started = events.at(-2)!.monotonicMs;
         const verified = events.at(-1)!.monotonicMs;
-        if (monotonicMs < Math.max(started + span('start'), verified + span('verified'), verified + step.holdMs)) {
+        if (!rehearsal && monotonicMs < Math.max(started + span('start'), verified + span('verified'), verified + step.holdMs)) {
           invalid('原片步骤的保留时间短于讲解或方案要求。');
         }
         stepIndex++;

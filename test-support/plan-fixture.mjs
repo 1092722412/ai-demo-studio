@@ -24,7 +24,7 @@ export function makePlan(projectId = 'p-synthetic') {
   };
 }
 
-export async function fixture(t, execute = async () => ({ reply: '已给出草稿。', delivery: null }), speechRenderer, recordingOptions, mediaOptions, openFolder) {
+export async function fixture(t, execute = async () => ({ reply: '已给出草稿。', delivery: null }), recordingOptions, mediaOptions, openFolder) {
   const root = await mkdtemp(join(tmpdir(), 'studio-item5-'));
   const repository = await initializeStore(root);
   const connection = { id: 'codex-local', kind: 'codex', provider: 'codex', model: 'fake' };
@@ -32,7 +32,7 @@ export async function fixture(t, execute = async () => ({ reply: '已给出草�
     adapter: { execute, probe: async () => ({ available: true, capabilities: { purposes: ['plan'] } }) },
     createRuntime: () => ({ connection, projectRoot: root, tools: { call: async () => ({ ok: false }) } }),
   });
-  const app = createHttpApp({ repository, tasks, speechRenderer, recordingOptions, mediaOptions, openFolder });
+  const app = createHttpApp({ repository, tasks, recordingOptions, mediaOptions, openFolder });
   t.after(async () => { await app.close(); repository.close(); await rm(root, { recursive: true, force: true }); });
   const send = (method, url, payload, headers) => injectHttp(app, { method, url, payload, headers });
   const response = await send('POST', '/api/v1/projects', { title: '合成项目', brief: '独立工程测试' });

@@ -1,18 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHttpApp } from '../dist-server/http.js';
 import { resolveProfile } from '../dist-server/settings.js';
 import { initializeStore } from '../dist-server/store/repository.js';
 import { injectHttp } from '../test-support/http-inject.mjs';
-import { waitForTask } from '../test-support/plan-fixture.mjs';
 
-async function fixture(t, speechRenderer) {
+async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'studio-settings-'));
   const repository = await initializeStore(root);
-  const app = createHttpApp({ repository, tasks: {}, speechRenderer });
+  const app = createHttpApp({ repository, tasks: {} });
   t.after(async () => {
     await app.close();
     repository.close();
@@ -142,97 +141,49 @@ test('HTTP 设置保存要求 If-Match，过期令牌和无效字段均不覆盖
   assert.equal((await read(path)).json().data.effective.moveMs, 800);
 });
 
-test('首次试听即使用默认值，任务固定开始时的配置且不阻塞其他项目', async (t) => {
-  let enter;
-  let resume;
-  const entered = new Promise((resolve) => { enter = resolve; });
-  const release = new Promise((resolve) => { resume = resolve; });
-  const { app, repository, projectPath, read, save } = await fixture(t, async ({ textPath, speech }) => {
-    enter({ speech, text: await readFile(textPath, 'utf8') });
-    await release;
-    throw new Error('合成试听失败');
-  });
-  t.after(() => resume());
-  const audio = () => injectHttp(app, { method: 'POST', url: projectPath + '/speech-preview', payload: { text: '合成讲解' } });
-  const path = projectPath + '/settings';
-  const first = await read(path);
-  const accepted = await audio();
-  if (accepted.statusCode !== 202) resume();
-  assert.equal(accepted.statusCode, 202);
-  try {
-    const started = await entered;
-    assert.equal(started.text, '合成讲解');
-    assert.equal(started.speech.voice, 'zh-CN-XiaoxiaoNeural');
-    assert.equal((await save(path, { tts: { voice: 'zh-CN-YunxiNeural' } }, first.headers.etag)).statusCode, 200);
-    const other = await injectHttp(app, { method: 'POST', url: '/api/v1/projects', payload: { title: '独立项目', brief: '合成输入' } });
-    assert.equal(other.statusCode, 201);
-    const task = repository.getTask(accepted.json().data.taskId);
-    assert.equal(task.kind, 'render');
-    assert.equal(task.phase, 'speech_preview');
-    assert.equal(task.input.profile.tts.voice, 'zh-CN-XiaoxiaoNeural');
-  } finally { resume(); }
-  let state;
-  for (let tries = 0; tries < 100; tries++) {
-    state = (await read('/api/v1/tasks/' + accepted.json().data.taskId)).json().data;
-    if (state.state === 'failed') break;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  assert.equal(state.error?.code, 'RENDER_FAILED');
-  assert.deepEqual(repository.listArtifacts(state.projectId, 'media'), []);
-});
-
-test('试听依赖缺失时指出 edge-tts 未能启动', async (t) => {
-  const { root, app, projectPath, read } = await fixture(t);
-  const original = process.env.DEMO_STUDIO_EDGE_TTS;
-  process.env.DEMO_STUDIO_EDGE_TTS = join(root, 'missing-edge-tts');
-  t.after(() => {
-    if (original === undefined) delete process.env.DEMO_STUDIO_EDGE_TTS;
-    else process.env.DEMO_STUDIO_EDGE_TTS = original;
-  });
-  const accepted = await injectHttp(app, { method: 'POST', url: projectPath + '/speech-preview', payload: { text: '合成讲解' } });
-  assert.equal(accepted.statusCode, 202);
-  const done = await waitForTask((_method, url) => read(url), accepted.json().data.taskId);
-  assert.equal(done.error.code, 'RENDER_FAILED');
-  assert.match(done.error.message, /找不到 edge-tts/);
-});
-
-test('四套表现方案独立保存，启用后替换项目的生效配置', async (t) => {
+test('保存唯一演示表现配置后立即用于项目，并防止覆盖并发修改', async (t) => {
   const { app, projectPath, read, save } = await fixture(t);
-  const path = '/api/v1/presentation-presets';
+  const path = '/api/v1/presentation-settings';
   const legacy = projectPath + '/settings';
+  const global = '/api/v1/settings';
+  await save(global, { output: { fps: 24 } }, (await read(global)).headers.etag);
   await save(legacy, { moveMs: 810 }, (await read(legacy)).headers.etag);
   const first = await read(path);
   assert.equal(first.statusCode, 200);
   const initial = first.json().data;
-  assert.deepEqual(initial.presets.map(({ id }) => id), [1, 2, 3, 4]);
-  assert.equal(new Set(initial.presets.map(({ profile }) => profile.moveMs)).size, 4);
-  const update = (payload, token) => injectHttp(app, { method: 'PUT', url: path, payload, headers: { 'if-match': token } });
-  const saved = await update({ id: 2, values: { moveMs: 1700, subtitle: { sizePx: 64 } } }, first.headers.etag);
-  assert.equal(saved.statusCode, 200);
-  assert.equal(saved.json().data.activeId, null);
-  assert.deepEqual(saved.json().data.presets[0], initial.presets[0]);
+  assert.deepEqual(Object.keys(initial).sort(), ['editToken', 'profile']);
+  assert.equal(initial.profile.output.fps, 24);
   assert.equal((await read(legacy)).json().data.effective.moveMs, 810);
-  assert.equal((await update({ id: 2, activate: true }, first.headers.etag)).statusCode, 409);
-  assert.equal((await update({ id: 5, activate: true }, saved.headers.etag)).statusCode, 422);
-  const active = await update({ id: 2, activate: true }, saved.headers.etag);
-  assert.equal(active.json().data.activeId, 2);
-  assert.equal((await read(legacy)).json().data.effective.moveMs, 1700);
-  assert.equal((await read(legacy)).json().data.effective.subtitle.sizePx, 64);
+  const saved = await save(path, { moveMs: 1700, subtitle: { sizePx: 64 } }, first.headers.etag);
+  assert.equal(saved.statusCode, 200);
+  assert.equal((await save(path, { moveMs: 900 }, first.headers.etag)).statusCode, 409);
+  const effective = (await read(legacy)).json().data.effective;
+  assert.equal(effective.moveMs, 1700);
+  assert.equal(effective.subtitle.sizePx, 64);
+  assert.equal(effective.output.fps, 24);
 });
 
-test('表现方案只允许修改音色，旧方案中的语速、音高和音量使用默认值', async (t) => {
-  const { app, repository, projectPath, read } = await fixture(t);
-  const path = '/api/v1/presentation-presets';
-  const first = await read(path);
-  assert.equal(first.json().data.presets[1].profile.tts.rate, '+0%');
-  const rejected = await injectHttp(app, { method: 'PUT', url: path, headers: { 'if-match': first.headers.etag },
-    payload: { id: 2, values: { tts: { rate: '+5%' } } } });
-  assert.equal(rejected.statusCode, 422);
+test('唯一演示表现配置继承旧版启用方案的预设和修改，旁白仍只允许修改音色', async (t) => {
+  const { repository, projectPath, read, save } = await fixture(t);
+  const path = '/api/v1/presentation-settings';
   const scope = 'presentation-presets';
-  repository.compareAndSaveSettings({ scope, expectedEditToken: first.json().data.editToken,
-    values: { activeId: 2, overrides: { 2: { tts: { voice: 'zh-CN-YunxiNeural', rate: '+15%', pitch: '-5Hz', volume: '-8%' } } } },
+  repository.compareAndSaveSettings({ scope, expectedEditToken: repository.ensureSettings(scope).editToken,
+    values: { activeId: 4, overrides: { 2: { moveMs: 1500 }, 4: { moveMs: 1100, tts: { voice: 'zh-CN-YunxiNeural', rate: '+15%' } } } },
     updatedAt: new Date().toISOString() });
+  const first = await read(path);
+  assert.equal(first.statusCode, 200);
+  const { profile } = first.json().data;
+  assert.equal(profile.moveMs, 1100);
+  assert.equal(profile.output.fps, 25);
+  assert.equal(profile.subtitle.position, 'upperSafe');
   const expected = { voice: 'zh-CN-YunxiNeural', rate: '+0%', pitch: '+0Hz', volume: '+0%' };
-  assert.deepEqual((await read(path)).json().data.presets[1].profile.tts, expected);
-  assert.deepEqual((await read(projectPath + '/settings')).json().data.effective.tts, expected);
+  assert.deepEqual(profile.tts, expected);
+  assert.equal((await save(path, { tts: { rate: '+5%' } }, first.headers.etag)).statusCode, 422);
+  const saved = await save(path, { subtitle: { sizePx: 52 } }, first.headers.etag);
+  assert.equal(saved.statusCode, 200);
+  const effective = (await read(projectPath + '/settings')).json().data.effective;
+  assert.equal(effective.moveMs, 1100);
+  assert.equal(effective.output.fps, 25);
+  assert.equal(effective.subtitle.sizePx, 52);
+  assert.deepEqual(effective.tts, expected);
 });

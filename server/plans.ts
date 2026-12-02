@@ -125,8 +125,9 @@ export function validatePlan(draft: unknown): Issue[] {
   const narrations = entries(plan.narration);
   for (const [i, narration] of narrations) {
     reference(narration.stepId, steps, '/narration/' + i + '/stepId');
-    if (narration.anchor === 'start' && typeof narration.text === 'string' && resultStatement.test(narration.text)) {
-      add('/narration/' + i + '/anchor', 'RESULT_TOO_EARLY', '结果性讲解必须在结果验证后出现。');
+    if (narration.anchor === 'start' && [narration.text, narration.subtitleText].some((text) =>
+      typeof text === 'string' && resultStatement.test(text))) {
+      add('/narration/' + i + '/anchor', 'RESULT_TOO_EARLY', '结果性讲解或字幕必须在结果验证后出现。');
     }
   }
 

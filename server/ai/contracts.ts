@@ -2,6 +2,7 @@ import type { DemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
 import type { Issue } from '../plans.js';
 
 export type AiPurpose = 'discuss' | 'requirements' | 'system' | 'plan';
+export type AiTextSource = 'user' | 'project' | 'action';
 
 export type AiCapabilities = {
   streamText: boolean;
@@ -28,7 +29,11 @@ export type ContextBundle = {
   messages: Array<{ role: 'user' | 'assistant'; text: string }>;
   fileIndex: Array<{ artifactId: string; path: string; bytes: number }>;
   currentPlan?: unknown;
+  sourceBinding?: { sourceId: string; kind: 'generated' | 'imported'; adapterId: string } | null;
+  operationPlan?: { mode: 'confirm' | 'feedback' | 'prepare' | 'repair'; featureId?: string };
   scopeReview?: boolean;
+  scopeConfirmed?: boolean;
+  scopeRevision?: 'allowed' | 'stale';
   uiPreset?: DemoUiSnapshot | null;
   generationFeedback?: string[];
   planFeedback?: string[];
@@ -52,11 +57,17 @@ export type AiInput = {
   conversationId: string;
   purpose: AiPurpose;
   scopeItemIds?: string[];
+  textSource?: AiTextSource;
   messageId: string;
   context: ContextBundle;
   nativeSessionRef: string | null;
   limits: { maxSteps: number; maxOutputBytes: number };
 };
+
+export function isScopedSystemTurn({ purpose, context }: AiInput): boolean {
+  return context?.scopeReview === true && (purpose === 'system' ||
+    (purpose === 'discuss' && context.scopeRevision === 'allowed'));
+}
 
 export type AiEvent =
   | { type: 'session.bound'; nativeSessionRef: string }
@@ -94,7 +105,18 @@ export type AiRuntime = {
   emit(event: AiEvent): Promise<void>;
   tools: ToolGateway;
   awaitPermission?(event: Extract<AiEvent, { type: 'permission.requested' }>): Promise<unknown>;
+  recordInput?(entry: AiInputEntry): void;
+  priorSkill?(threadId: string, digest: string): SkillReadRef | null;
 };
+
+export type SkillReadRef = { taskId: string; turnKey: string };
+export type AiInputEntry = { turnKey: string } & (
+  | { kind: 'request'; prompt: string; model: string | null; outputSchema: unknown; purpose: AiPurpose;
+      reason: 'initial' | 'system-repair' | 'plan-repair' | 'skill-reload'; reusedFrom: SkillReadRef | null; userMessage: string; textSource: AiTextSource }
+  | { kind: 'acknowledged' }
+  | { kind: 'tool'; name: string; callId: string; args: Record<string, unknown>; ok: boolean; text: string }
+  | { kind: 'skill-state'; threadId: string; digest: string | null }
+);
 
 export type SystemDelivery = {
   kind: 'system';

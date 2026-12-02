@@ -23,7 +23,6 @@ type Props = {
   plan: Plan | null;
   busy: boolean;
   analysisStatus?: string;
-  briefChanged: boolean;
   hasSource: boolean;
   selectedId: string;
   onSelect: (id: string) => void;
@@ -36,7 +35,7 @@ type Props = {
   onSteps: (id: string) => void;
 };
 
-export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, briefChanged, hasSource, selectedId, onSelect, onPreview, onDraftChange, onSaved, onAnalyze, onAnswers, onGenerate, onSteps }: Props) {
+export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, hasSource, selectedId, onSelect, onPreview, onDraftChange, onSaved, onAnalyze, onAnswers, onGenerate, onSteps }: Props) {
   const [changes, setChanges] = useState<{ items: ScopeRow[]; token: string } | null>(null);
   const [editing, setEditing] = useState<{ index: number; row: ScopeRow } | null>(null);
   const [localSelection, setLocalSelection] = useState<number | null>(null);
@@ -105,13 +104,12 @@ export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, brief
   const target = rowId && sourceMatches ? scope.previewTargets[rowId] : '';
   const steps = rowId && sourceMatches ? stepsForScope(proposal, rowId) : [];
   const locked = busy || saving;
-  const batchLocked = locked || briefChanged || hasDraft;
+  const batchLocked = locked || hasDraft;
   const invalid = rows.some((row) => !row.text.trim());
   const footerNote = editing ? '请先完成当前条目的编辑。'
-    : busy ? 'AI 正在重新分析需求，完成后会更新此表。'
+    : busy ? '项目正在处理，需求表暂时不可编辑。'
     : analysisStatus ||
-    (briefChanged ? '确认前，请返回填写需求并重新分析。'
-    : !active.length ? '至少保留一条需求。'
+    (!active.length ? '至少保留一条需求。'
     : pending ? `还有 ${pending} 项待确认，处理后可继续。`
     : reviewing ? '需求信息已齐全，可以确认范围。'
     : hasSource && !sourceMatches ? '当前预览来自上一次生成。'
@@ -230,15 +228,15 @@ export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, brief
     </div>}
     <footer className="scope-footer workbench-footer">
       <small role="status">{filter === 'pending' && pending && !busy
-        ? hasDraft ? '请先保存需求草稿。' : briefChanged ? '请先保存并分析已修改的项目描述。' : `已填写 ${prepared.length} / ${pending} 项，空白项保留待确认。`
+        ? hasDraft ? '请先保存需求草稿。' : `已填写 ${prepared.length} / ${pending} 项，空白项保留待确认。`
         : footerNote}</small>
       {changes && <button type="button" className="button secondary" disabled={locked || Boolean(editing) || invalid}
         onClick={() => void save(false)}>保存草稿</button>}
       {filter === 'pending' && pending > 0 ? <button type="button" className="button primary" disabled={batchLocked || !prepared.length}
         onClick={() => onAnswers(prepared)}>{busy ? '正在整理…' : prepared.length ? `提交 ${prepared.length} 项补充` : '提交补充'}</button>
-      : reviewing ? <button type="button" className="button primary" disabled={locked || briefChanged || Boolean(editing) || !active.length || pending > 0 || invalid}
+      : reviewing ? <button type="button" className="button primary" disabled={locked || Boolean(editing) || !active.length || pending > 0 || invalid}
         onClick={() => void save(true)}>确认演示范围</button>
-      : <button type="button" className="button primary" disabled={locked || briefChanged || Boolean(editing)}
+      : <button type="button" className="button primary" disabled={locked || Boolean(editing)}
         onClick={() => hasSource && sourceMatches ? onPreview('') : onGenerate(scope.editToken)}>
         {hasSource ? sourceMatches ? '查看系统预览' : '更新演示系统' : '生成演示系统'}</button>}
     </footer>

@@ -1,5 +1,6 @@
 import {
   AiTaskError,
+  isScopedSystemTurn,
   type AiAdapter,
   type ContextBundle,
   type AiEvent,
@@ -116,6 +117,19 @@ export class TaskService {
     return this.requireRun(taskId).result;
   }
 
+  async executeOperationPlanRepair(input: AiInput, signal = new AbortController().signal): Promise<AiResult> {
+    signal.throwIfAborted();
+    const dependencies = await this.options.createRuntime(input);
+    return this.options.adapter.execute(input, {
+      ...dependencies, signal,
+      emit: async (event) => {
+        if (!signal.aborted && (event.type === 'tool.started' || event.type === 'tool.finished')) {
+          await this.options.onEvent?.(input.taskId, event);
+        }
+      },
+    });
+  }
+
   private async execute(run: TaskRun): Promise<void> {
     const { input } = run;
     if (run.controller.signal.aborted) {
@@ -168,7 +182,7 @@ export class TaskService {
   private async runWithSystemChecks(input: AiInput, runtime: AiRuntime): Promise<AiResult> {
     const { adapter, checkSystem } = this.options;
     let result = await adapter.execute(input, runtime);
-    if (!checkSystem || (input.purpose === 'discuss' && input.context.scopeReview)) return result;
+    if (!checkSystem || (input.context.scopeReview && !isScopedSystemTurn(input))) return result;
 
     const maxRepairs = 2;
     for (let attempt = 0; result.delivery?.kind === 'system'; attempt += 1) {
@@ -186,7 +200,7 @@ export class TaskService {
         throw new AiTaskError('GENERATION_CHECK_UNAVAILABLE', summary, true);
       }
       runtime.signal.throwIfAborted();
-      const summary = issues.length ? issues.join('；') : '站内导航和分页检查通过';
+      const summary = issues.length ? issues.join('；') : '演示系统生成检查通过';
       await runtime.emit({ type: 'tool.finished', callId, ok: issues.length === 0, summary });
       if (!issues.length) return result;
       if (attempt === maxRepairs) throw new AiTaskError('GENERATION_CHECK_FAILED', summary, true);
@@ -205,7 +219,7 @@ export class TaskService {
 
   private async runWithPlanCheck(input: AiInput, runtime: AiRuntime, initial: AiResult): Promise<AiResult> {
     const { adapter, checkPlan } = this.options;
-    const system = input.purpose === 'system' && input.context.scopeReview && initial.delivery?.kind === 'system'
+    const system = isScopedSystemTurn(input) && initial.delivery?.kind === 'system'
       ? initial.delivery : null;
     if (!checkPlan || (!system && input.purpose !== 'plan')) return initial;
 

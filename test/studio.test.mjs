@@ -6,10 +6,76 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import { createCodexAppServerAdapter } from '../dist-server/ai/codex-app-server.js';
 import { AiTaskError } from '../dist-server/ai/contracts.js';
 import { createStudio } from '../server/studio.mjs';
 import { injectHttp } from '../test-support/http-inject.mjs';
+
+test('AI 输入记录对应实际请求，重启后复用同线程的技能并随项目删除', async (t) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'studio-ai-input-'));
+  t.after(() => rm(dataRoot, { recursive: true, force: true }));
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const fixture = fileURLToPath(new URL('../test-support/fake-codex-app-server.mjs', import.meta.url));
+  const skill = await readFile(join(root, '.agents/skills/bid-demo-system/SKILL.md'), 'utf8');
+  const digest = createHash('sha256').update(skill).digest('hex');
+  const trace = join(dataRoot, 'trace.jsonl');
+  const open = () => createStudio({ dataRoot, adapter: createCodexAppServerAdapter({
+    projectRoot: root, systemRoot: root,
+    buildLaunch: (context) => ({ command: process.execPath, args: [fixture, context] }),
+    spawnProcess: (command, args, options) => spawn(command, args, {
+      ...options, env: { ...options.env, FAKE_CODEX_SKILL: skill, FAKE_CODEX_TRACE: trace },
+    }),
+  }) });
+  const post = (studio, url, payload) => injectHttp(studio.app, { method: 'POST', url, payload });
+  async function send(studio, projectId, payload) {
+    const response = await post(studio, `/api/v1/projects/${projectId}/messages`, payload);
+    assert.equal(response.statusCode, 202, response.body);
+    const accepted = response.json().data;
+    await studio.tasks.wait(accepted.taskId);
+    await waitFor(() => studio.repository.getTask(accepted.taskId)?.state === 'succeeded');
+    return accepted;
+  }
+  async function record(studio, projectId, taskId) {
+    const response = await injectHttp(studio.app, { method: 'GET', url: `/api/v1/tasks/${taskId}/ai-input?projectId=${projectId}` });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().data.turns[0];
+  }
+  let first, projectId, initial;
+  const firstStudio = await open();
+  try {
+    projectId = (await post(firstStudio, '/api/v1/projects', { title: '输入记录合成项目', brief: '初始需求' })).json().data.id;
+    const payload = { requestId: 'first', purpose: 'discuss', text: '核对第一轮内容。' };
+    first = await send(firstStudio, projectId, payload);
+    initial = await record(firstStudio, projectId, first.taskId);
+    assert.equal(initial.userMessage, payload.text);
+    assert.equal(initial.acknowledged, true);
+    assert.deepEqual(initial.tools.map(({ name }) => name), ['load_bid_demo_system_skill', 'get_demo_brief']);
+    assert.equal(initial.tools[0].text, skill);
+  } finally { await firstStudio.close(); }
+
+  const resumed = await open();
+  try {
+    const thread = resumed.repository.getConversation(first.conversationId).nativeSessionRef;
+    assert.equal(resumed.repository.priorAiSkill(projectId, first.conversationId, thread, '0'.repeat(64)), null);
+    assert.equal(resumed.repository.priorAiSkill(projectId, first.conversationId, 'different-thread', digest), null);
+    const payload = { requestId: 'second', conversationId: first.conversationId, purpose: 'discuss', text: '核对第二轮内容。' };
+    const second = await send(resumed, projectId, payload);
+    const actual = await record(resumed, projectId, second.taskId);
+    assert.equal(actual.userMessage, payload.text);
+    assert.deepEqual(actual.reusedFrom, { taskId: first.taskId, turnKey: initial.turnKey });
+    assert.deepEqual(actual.tools.map(({ name }) => name), ['get_demo_brief']);
+    assert.equal((await record(resumed, projectId, first.taskId)).tools[0].text, skill);
+    const rpc = (await readFile(trace, 'utf8')).trim().split('\n').map(JSON.parse)
+      .filter(({ method }) => method === 'turn/start').at(-1).params;
+    assert.equal(actual.prompt, rpc.input[0].text);
+    assert.deepEqual(actual.outputSchema, rpc.outputSchema);
+    const deleted = await resumed.app.inject({ method: 'DELETE', url: `/api/v1/projects/${projectId}`,
+      headers: { host: '127.0.0.1:17860', origin: 'http://127.0.0.1:17860' } });
+    assert.equal(deleted.statusCode, 204, deleted.body);
+    assert.deepEqual(resumed.repository.listAiInput(first.taskId), []);
+  } finally { await resumed.close(); }
+});
 
 test('启动迁移旧项目目录，保留成果及项目编号并跳过已占用的标题', async (t) => {
   const dataRoot = await mkdtemp(join(tmpdir(), 'studio-project-directory-'));
