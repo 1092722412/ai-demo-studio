@@ -19,7 +19,10 @@ import {
   type SkillReadRef,
 } from './contracts.js';
 import { JsonRpcClient, RpcRemoteError, type RpcId } from './rpc-client.js';
-import { mapPlanOutput, mapRequirementsOutput, planOutputSchema, requirementsOutputSchema, scopedRequirementsOutputSchema } from './output-schemas.js';
+import {
+  mapPlanOutput, mapRequirementsOutput, mapStoryboardOutput, planOutputSchema,
+  requirementsOutputSchema, scopedRequirementsOutputSchema, storyboardOutputSchema,
+} from './output-schemas.js';
 import type { SourceRef } from '../attachments.js';
 
 type SpawnOptions = {
@@ -688,11 +691,15 @@ class CodexSession {
       if (!turn.receipts.brief || !turn.receipts.skill) {
         throw new AiTaskError('SOURCE_CHECK_FAILED', '缺少需求或工程技能的成功读取记录。');
       }
-      if (input.purpose === 'requirements' && (!input.context.scopeReview || input.context.attachmentIndex?.length) && !turn.receipts.attachments.length) {
+      if (input.purpose === 'requirements' && !input.context.storyboardFeedback &&
+          (!input.context.scopeReview || input.context.attachmentIndex?.length) && !turn.receipts.attachments.length) {
         throw new AiTaskError('SOURCE_CHECK_FAILED', '缺少需求、工程技能或附件原文的成功读取记录。');
       }
-      const result = input.purpose === 'requirements'
-        ? mapRequirementsOutput(output, turn.receipts.attachments, input.context.scopeReview) : mapPlanOutput(output);
+      const targetId = input.context.storyboardFeedback?.itemId;
+      const storedSource = targetId ? input.context.requirements.find(({ id }) => id === targetId)?.sourceRef : undefined;
+      const result = input.purpose === 'plan' ? mapPlanOutput(output)
+        : targetId ? mapStoryboardOutput(output, turn.receipts.attachments, targetId, storedSource)
+        : mapRequirementsOutput(output, turn.receipts.attachments, input.context.scopeReview);
       if (input.purpose === 'plan' && result.delivery && input.context.fileIndex.length && !turn.receipts.sources.size) {
         throw new AiTaskError('SOURCE_CHECK_FAILED', '生成方案前须成功读取当前项目的源码。');
       }
@@ -1016,6 +1023,7 @@ function describeAiRequest(input: AiInput, model: string, conversationSchema: un
   const latest = [...input.context.messages].reverse().find((message) => message.role === 'user');
   if (!latest?.text.trim()) throw new AiTaskError('VALIDATION_FAILED', '本轮缺少用户消息。');
   const scopedSystem = isScopedSystemTurn(input);
+  const storyboardFeedback = input.purpose === 'requirements' ? input.context.storyboardFeedback : undefined;
   const prompt = [
     '你是 AI Demo Studio 的 Codex 助手。只能依据当前项目和任务上下文工作；不要启动正式录制或操作桌面。',
     reusedFrom ? '沿用本会话已读取的 bid-demo-system 技能。如上下文中已无技能原文，先调用 load_bid_demo_system_skill 重新读取。调用 get_demo_brief 读取本轮上下文。若当前项目有源码，修改系统前先调用 get_current_source 读取相关文件。'
@@ -1049,15 +1057,24 @@ function describeAiRequest(input: AiInput, model: string, conversationSchema: un
       '同时输出 planDraftJson（JSON 对象序列化文本）。按方案 Schema 写实际控件、操作、结果校验、讲解和标注；features[*].requirementId 填确认表对应 ID，一个需求可以有多个功能。每项应有步骤与结果检查，缺项如实说明。源码包实际文件为 page.html、app.js、style.css、seed/data.json、seed/state.json 等。已有 currentPlan 时保留未受影响的条目和人工内容。',
       '输出 previewTargetsJson（JSON 对象序列化文本），键为需求 ID，值为可打开该需求页面的稳定 HTML id，须在 controls 中声明。若页面分区默认隐藏，实现读取 location.hash 后打开对应分区；无法对应的条目省略。',
     ] : []),
-    ...(input.purpose === 'requirements' || (input.context.scopeReview && input.purpose === 'discuss')
+    ...((input.purpose === 'requirements' && !storyboardFeedback) || (input.context.scopeReview && input.purpose === 'discuss')
       ? ['更新需求时通过 read_attachment 读取本轮材料。引用必须使用工具返回的 artifactId、locator 和原文摘录。来自用户直接描述的条目使用 null；不得编造引用。'] : []),
-    ...(input.context.scopeReview && (input.purpose === 'requirements' || input.purpose === 'discuss') ? [
+    ...(input.context.scopeReview && !storyboardFeedback && (input.purpose === 'requirements' || input.purpose === 'discuss') ? [
       '结合项目文字、附件和用户对话维护需求对应表。每条包含 id（修改已有条目时原样返回其 ID）、text、system（系统功能）、demonstration（演示方式）、outcome（预期可见结果）、question（仍需用户确认的问题，无问题时为空字符串）、recommendation（对问题的建议答复，无问题时为空字符串）。提问时应同时给出你建议采用的方案，避免只抛问题。重新分析时只返回新增条目和确有修正的已有条目；未返回的条目由工作台保留。没有附件时直接按文字分析。',
       '新条目的 id 填 null。修改已有条目时使用当前需求表中该条目的 id。',
+      '自动为能呈现业务动作和可见变化的条目起草 scene。首版优先围绕同一流程选最关键的 1–3 条，其余条目或信息不足时可填 null。已有分镜按业务反馈修订，保留仍然适用的画面。',
       ...(input.scopeItemIds?.length ? [
         `本轮用户补充只涉及这些需求编号：${input.scopeItemIds.join('、')}。请在同一次回复中逐项整理，每个编号恰好返回一次，保留原 id，不输出其他条目。`,
         '结合当前需求表和每个编号对应的用户补充，修正系统功能、演示方式和预期结果。能解决的问题清空 question 和 recommendation，仍有歧义时给出下一步问题和建议。用户原话属于上下文，系统功能应描述可演示的业务行为。',
       ] : []),
+    ] : []),
+    ...(storyboardFeedback ? [
+      `本轮只处理需求编号 ${storyboardFeedback.itemId}。读取 get_demo_brief 的 storyboardFeedback、对应需求与当前分镜，按本轮反馈返回完整的新 scene。当前分镜为空时，根据该需求补写一幕。`,
+      '只调整样片角色称呼、演示数据、画面、节奏或措辞时，以及为原需求补写样片时，requirement 填 null。只有用户明确新增或修改了该条的业务规则、功能或可见结果时，才返回更新后的完整 requirement，保留原编号、出处和未涉及的字段。请在 reply 中说明变动，业务变更须提示重新确认。',
+      '仅调整停留时间时只修改 durationMs，其他字段沿用当前分镜。画面调整和补写样片可直接依据关联需求。沿用已保存的出处时原样返回。新引用或修改引用时，先用 read_attachment 读取对应片段，再按本轮工具返回的 artifactId、locator 和 quote 填写 sourceRef。',
+    ] : []),
+    ...(input.context.scopeReview && (input.purpose === 'requirements' || input.purpose === 'discuss') ? [
+      '分镜是一幕可播放的界面草图。title 写画面主题，role 写操作者，template 从 list、form、detail 选择，action 写用户可看懂的具体操作。fields 用 1–8 个短标签和合成值展示操作前 before 与操作后 after，至少一侧有内容。durationMs 用 1500–60000 的整数毫秒，按可读性安排时长。assumption 用于说明样例角色、数据和表现方式上的假设，无假设时填空字符串。全部字段只写文本，样片假设不能进入需求。',
     ] : []),
     ...(input.purpose === 'system' ? ['本轮是显式生成请求，信息足够时交付完整 project 对象。'] : []),
     ...(input.purpose === 'plan' ? ['依据 get_demo_brief 提供的方案 Schema 核对草稿。draftJson 为序列化的 JSON 对象，若无需给出草稿则为 null。先用 get_current_source 核对源码和页面目标。sourceRef 填已核对的包内路径，也可用“路径#原文片段”。requirementId 填对应需求编号。保留已存在方案的未受影响部分和人工内容，优先解释和修正具体缺项。'] : []),
@@ -1071,6 +1088,7 @@ function describeAiRequest(input: AiInput, model: string, conversationSchema: un
       ] : []),
     ] : []),
     ...(input.purpose === 'plan' || scopedSystem ? [
+      'get_demo_brief 的 storyboardReferences 按需求关联展示主题及动作。参考其动作顺序和展示侧重点，以已确认的业务规则及可见结果为准；样片假设和示例值不构成新增需求。',
       '对于筛选、切换页面或打开弹窗后才出现的动态控件，使用 availableWhen 描述出现条件。把使其出现的动作和点击它的动作拆成两步，在前一步的 checks 中用目标控件自己的 ID 检查 visible 为 true。检查列表有结果不能替代检查待点击控件可见，当前步骤的 checks 在动作之后执行。',
     ] : []),
     ...(input.context.generationFeedback?.length ? [
@@ -1085,7 +1103,8 @@ function describeAiRequest(input: AiInput, model: string, conversationSchema: un
     `任务目的：${input.purpose}`,
     `本轮用户消息：\n${latest.text}`,
   ].join('\n\n');
-  let outputSchema = input.purpose === 'requirements' ? (input.context.scopeReview ? scopedRequirementsOutputSchema : requirementsOutputSchema)
+  let outputSchema = storyboardFeedback ? storyboardOutputSchema(storyboardFeedback.itemId)
+    : input.purpose === 'requirements' ? (input.context.scopeReview ? scopedRequirementsOutputSchema : requirementsOutputSchema)
     : input.purpose === 'plan' ? planOutputSchema
     : scopedSystem ? scopedSystemSchema(conversationSchema, input.purpose === 'discuss') : conversationSchema;
   if (input.purpose === 'discuss' && input.context.scopeReview) {

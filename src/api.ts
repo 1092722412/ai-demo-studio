@@ -1,4 +1,5 @@
 import type { DemoUiPreset, DemoUiSnapshot } from '../shared/demo-ui-presets.mjs';
+import type { StoryboardScene } from '../shared/storyboard.mjs';
 
 export type Project = {
   id: string;
@@ -28,7 +29,8 @@ export type Message = {
 };
 
 export type AiMessageRequest = { requestId: string; conversationId?: string; purpose: 'discuss' | 'requirements' | 'system' | 'plan';
-  text: string; textSource?: 'user' | 'project' | 'action'; scopeToken?: string; scopeAnswers?: ScopeAnswer[] };
+  text: string; textSource?: 'user' | 'project' | 'action'; scopeToken?: string; scopeAnswers?: ScopeAnswer[];
+  storyboardFeedback?: { itemId: string; token: string } };
 export type AiRequestDetails = { prompt: string; userMessage: string; model: string | null; outputSchema: unknown;
   purpose: AiMessageRequest['purpose']; textSource: AiMessageRequest['textSource']; reason: 'initial' | 'system-repair' | 'plan-repair' | 'skill-reload';
   reusedFrom: { taskId: string; turnKey: string } | null };
@@ -78,6 +80,8 @@ export type Attachment = { id: string; taskId: string | null; metadata?: { name?
 export type PlanDraft = Record<string, unknown>;
 export type ScopeRow = {
   id?: string;
+  scene?: StoryboardScene | null;
+  sceneToken?: string;
   text: string;
   system: string;
   demonstration: string;

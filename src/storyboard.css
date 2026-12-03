@@ -1,0 +1,92 @@
+.storyboard { min-height: 0; overflow: auto; scrollbar-width: thin; container-type: inline-size; }
+.storyboard[hidden] { display: none; }
+.storyboard .panel-head h2, .story-appbar span, .story-action, .story-result {
+  display: flex; align-items: center; gap: 7px;
+}
+.storyboard .panel-head h2 svg { color: var(--accent); }
+.storyboard small, .story-empty { color: var(--muted); }
+.story-empty { padding: 8px 16px; }
+.story-chapters {
+  display: flex; gap: 7px; overflow-x: auto; padding: 10px 16px;
+  border-bottom: 1px solid var(--line); scrollbar-width: thin;
+}
+.story-chapters button {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 7px; max-width: 225px;
+  padding: 5px 10px; min-height: 34px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface);
+}
+.story-chapters strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.story-chapters button > span, .story-position small { font-variant-numeric: tabular-nums; }
+.story-chapters button > span { font-size: 12px; color: var(--muted); }
+.story-chapters button small { flex: none; }
+.story-chapters button[aria-current] { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); }
+.story-player { padding: 14px 16px 10px; }
+.story-screen { border: 1px solid var(--field-line); border-radius: 8px; overflow: hidden; background: var(--subtle); }
+.story-appbar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 14px;
+  padding: 7px 12px; background: var(--ink); color: var(--surface); font-size: 12px;
+}
+.story-appbar svg, .story-action svg, .story-result svg { flex: none; }
+.story-appbar span, .story-sheet, .story-context { min-width: 0; overflow-wrap: anywhere; }
+.story-sheet { margin: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+.story-sheet h3 { margin: 0 0 12px; line-height: 1.4; font-size: 17px; }
+.story-table-scroll { overflow-x: auto; scrollbar-width: thin; }
+.story-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.story-table :is(th, td) { text-align: left; min-width: 6em; padding: 7px 9px; border: 1px solid var(--line); }
+.story-table th { background: var(--shade); color: var(--muted); }
+.story-fields { display: grid; margin: 0; font-size: 13px; }
+.story-fields dd { margin: 0; }
+.story-form { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.story-form dt, .story-detail dt, .story-context dt { color: var(--muted); }
+.story-form dd { min-height: 31px; margin-top: 3px; padding: 4px 8px; border: 1px solid var(--field-line); border-radius: 4px; }
+.story-detail > div { display: grid; grid-template-columns: minmax(70px, .65fr) minmax(0, 1.35fr); border-bottom: 1px solid var(--line); }
+.story-detail :is(dt, dd) { padding: 6px 9px; }
+.story-detail dt { background: var(--subtle); }
+.story-sheet .story-changed { background: var(--accent-soft); color: var(--accent); }
+.story-action-row { display: flex; justify-content: flex-end; margin-top: 12px; }
+.story-action {
+  width: fit-content; padding: 4px 9px; border: 1px solid var(--accent-line); border-radius: 5px;
+  color: var(--accent); font-size: 13px; line-height: 1.4; background: var(--surface);
+}
+.story-phase-1 .story-action { background: var(--accent); color: var(--on-accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.story-phase-1 .story-action svg { animation: story-click .45s ease-out both; }
+@keyframes story-click { from { transform: translate(7px, 5px); } to { transform: translate(0, 0); } }
+@media (prefers-reduced-motion: reduce) { .story-phase-1 .story-action svg { animation: none; } }
+.story-result { margin: 0 12px 12px; align-items: flex-start; font-size: 13px; color: var(--success); overflow-wrap: anywhere; }
+.story-result svg { margin-top: 2px; }
+.story-position { display: flex; align-items: center; gap: 10px; margin: 10px 0; font-size: 12px; }
+.story-position span, .story-position small { flex: none; }
+.story-position span { color: var(--accent); font-weight: 650; }
+.story-position progress { flex: 1; width: 0; height: 5px; accent-color: var(--accent); }
+.story-position small { font-size: inherit; }
+.story-controls, .story-submit { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.story-controls .button { min-height: 32px; padding: 4px 9px; font-size: 13px; }
+.story-controls .text-button { margin-left: auto; font-size: 13px; }
+.story-missing {
+  min-height: 136px; display: grid; place-content: center; justify-items: center; gap: 6px; margin-bottom: 10px;
+  border: 1px dashed var(--field-line); border-radius: 8px; background: var(--subtle); color: var(--muted);
+}
+.story-context { padding: 0 16px 14px; }
+.story-context dl {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px;
+  margin: 0 0 12px; padding: 10px 0; border-block: 1px solid var(--line); font-size: 13px;
+}
+.story-context dd { margin: 0; white-space: pre-line; }
+.story-review { margin: 0 0 12px; padding: 7px 10px; background: var(--warning-soft); border-radius: 6px; font-size: 13px; }
+.story-review summary { cursor: pointer; font-weight: 650; }
+.story-review dl { display: block; border: 0; margin: 0; padding: 5px 0; }
+.story-review dl > div { display: grid; grid-template-columns: 7em minmax(0, 1fr); }
+.story-context label { display: grid; gap: 4px; font-size: 13px; font-weight: 650; }
+.story-context textarea {
+  width: 100%; resize: vertical; min-height: 45px; border: 1px solid var(--field-line); border-radius: 6px;
+  padding: 6px 8px; background: var(--surface); color: var(--ink); font-weight: 400;
+}
+.story-submit { justify-content: flex-end; margin-top: 6px; }
+.story-submit span { margin-right: auto; font-size: 13px; color: var(--danger); }
+@media (min-width: 971px) {
+  #workspace-storyboard:not([hidden]) { min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr); }
+}
+@container (max-width: 370px) {
+  .story-player, .story-context, .story-chapters { padding-inline: 10px; }
+  .story-form { grid-template-columns: minmax(0, 1fr); }
+  .story-controls .text-button { margin-left: 0; }
+}

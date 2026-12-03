@@ -8,12 +8,15 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { strToU8, zipSync } from 'fflate';
 import { createCodexAppServerAdapter } from '../dist-server/ai/codex-app-server.js';
+import * as outputSchemas from '../dist-server/ai/output-schemas.js';
 import { TaskService } from '../dist-server/tasks.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixture = fileURLToPath(new URL('../test-support/fake-codex-app-server.mjs', import.meta.url));
 const skillText = await readFile(join(root, '.agents/skills/bid-demo-system/SKILL.md'), 'utf8');
 const skillDigest = createHash('sha256').update(skillText).digest('hex');
+const scene = { title: '核对测试值', role: '审核员', template: 'detail', action: '点击核对',
+  fields: [{ label: '状态', before: '待核对', after: '已核对' }], assumption: '', durationMs: 6000 };
 const project = {
   title: '合成演示',
   body: '<h1>演示</h1>',
@@ -168,7 +171,7 @@ test('requirements 使用独立原生输出 Schema，保留已读取的原文引
 test('新项目需求分析使用完整的 Codex 严格输出格式，允许新条目没有 ID', async (t) => {
   const input = makeInput({ purpose: 'requirements', context: { scopeReview: true } });
   const item = { id: null, text: '合成需求', sourceRef: null, system: '审批页面', demonstration: '提交申请',
-    outcome: '显示审批状态', question: '由谁审批？', recommendation: '由部门负责人审批' };
+    outcome: '显示审批状态', question: '由谁审批？', recommendation: '由部门负责人审批', scene };
   const { adapter, dataRoot, traceFile } = await createAdapter('success', input, {
     FAKE_CODEX_OUTPUT: JSON.stringify({ reply: '已起草需求。', items: [item] }),
   });
@@ -178,8 +181,73 @@ test('新项目需求分析使用完整的 Codex 严格输出格式，允许新�
   const schema = started.outputSchema.properties.items.items;
   assert.deepEqual([...schema.required].sort(), Object.keys(schema.properties).sort());
   assert.deepEqual(schema.properties.id.type, ['string', 'null']);
+  assert.ok(schema.required.includes('scene'));
   const { id, ...row } = item;
   assert.deepEqual(result.delivery.items, [{ ...row, confirmed: false }]);
+});
+
+test('单条分镜反馈使用专用原生回复格式，纯样片反馈保留需求', async (t) => {
+  const target = 'r-synthetic';
+  const input = makeInput({ purpose: 'requirements', context: { scopeReview: true,
+    requirements: [{ id: target, text: '核对测试值', outcome: '显示核对状态', sourceRef: null }],
+    storyboardFeedback: { itemId: target, scene: null } } });
+  const { adapter, dataRoot, traceFile } = await createAdapter('success', input, {
+    FAKE_CODEX_OUTPUT: JSON.stringify({ reply: '已补充分镜。', scene, requirement: null }),
+  });
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  const result = await adapter.execute(input, makeRuntime(input, []));
+  assert.deepEqual(result.delivery, { kind: 'storyboard', scene, requirement: null });
+  const request = (await trace(traceFile)).find(({ method }) => method === 'turn/start').params;
+  assert.deepEqual(request.outputSchema.required, ['reply', 'scene', 'requirement']);
+  const row = request.outputSchema.properties.requirement.anyOf[0];
+  assert.deepEqual(row.properties.id.enum, [target]);
+  assert.equal(Object.hasOwn(row.properties, 'scene'), false);
+  assert.ok(request.input[0].text.includes(target));
+});
+
+test('已有附件时单幕节奏反馈可以沿用原需求，无须再次读取附件', async (t) => {
+  const sourceRef = { artifactId: 'a-example', locator: 'line:1', quote: '显示核对状态' };
+  const input = makeInput({ purpose: 'requirements', context: { scopeReview: true,
+    attachmentIndex: [{ artifactId: sourceRef.artifactId, path: 'attachments/example.txt', name: '示例.txt', mime: 'text/plain', bytes: 100 }],
+    requirements: [{ id: 'r-existing', text: '核对示例', outcome: sourceRef.quote, sourceRef }],
+    messages: [{ role: 'user', text: '本幕多停留两秒。' }], storyboardFeedback: { itemId: 'r-existing', scene } } });
+  const updated = { ...scene, durationMs: scene.durationMs + 2000 };
+  const { adapter, dataRoot } = await createAdapter('success', input, {
+    FAKE_CODEX_OUTPUT: JSON.stringify({ reply: '已延长两秒。', scene: updated, requirement: null }),
+  });
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  const events = [];
+  const result = await adapter.execute(input, makeRuntime(input, events));
+  assert.deepEqual(result.delivery, { kind: 'storyboard', scene: updated, requirement: null });
+  assert.ok(!events.some(({ type, name }) => type === 'tool.started' && name === 'read_attachment'));
+});
+
+test('定向业务修订只接受当前编号和本轮附件原文，分镜交付拒绝越界数据', () => {
+  const source = { artifactId: 'a-synthetic', locator: 'line:1', quote: '显示测试数据' };
+  const requirement = { id: 'r-synthetic', text: '核对测试值', outcome: '显示测试数据', sourceRef: source,
+    system: '核对状态', demonstration: '点击核对', question: '', recommendation: '' };
+  const reply = '已修订该条需求。';
+  const parse = (scene, row = requirement) => outputSchemas.mapStoryboardOutput({ reply, scene, requirement: row }, [source], requirement.id);
+  assert.deepEqual(parse(scene).delivery, { kind: 'storyboard', scene, requirement: { ...requirement, confirmed: false } });
+  assert.throws(() => outputSchemas.mapStoryboardOutput({ reply, scene, requirement }, [], requirement.id), { code: 'OUTPUT_INVALID' });
+  const withSavedSource = (row) => outputSchemas.mapStoryboardOutput({ reply, scene, requirement: row }, [], requirement.id, source);
+  assert.deepEqual(withSavedSource(requirement).delivery.requirement.sourceRef, source);
+  assert.throws(() => withSavedSource({ ...requirement, sourceRef: { ...source, quote: '测试数据' } }), { code: 'OUTPUT_INVALID' });
+  for (const invalidRow of [{ ...requirement, id: 'r-other' }, { ...requirement, id: null },
+    { ...requirement, sourceRef: { ...source, quote: '杜撰' } }, { ...requirement, scene }]) {
+    assert.throws(() => parse(scene, invalidRow), { code: 'OUTPUT_INVALID' });
+  }
+  for (const invalidScene of [null, { ...scene, template: 'html' }, { ...scene, durationMs: 1499 },
+    { ...scene, durationMs: 60001 }, { ...scene, durationMs: 3000.1 }, { ...scene, fields: [] },
+    { ...scene, fields: Array(9).fill(scene.fields[0]) }, { ...scene, fields: [{ label: '值', before: '', after: '' }] },
+    { ...scene, title: '过长'.repeat(500) }, { ...scene, action: ' ' }, { ...scene, script: '任意代码' }]) {
+    assert.throws(() => parse(invalidScene), { code: 'OUTPUT_INVALID' });
+  }
+  for (const durationMs of [1500, 60000]) assert.equal(parse({ ...scene, durationMs }).delivery.scene.durationMs, durationMs);
+  const analyze = (row) => outputSchemas.mapRequirementsOutput({ reply, items: [row] }, [source], true);
+  assert.equal(Object.hasOwn(analyze(requirement).delivery.items[0], 'scene'), false);
+  assert.equal(analyze({ ...requirement, scene: null }).delivery.items[0].scene, null);
+  assert.throws(() => analyze({ ...requirement, scene: {} }), { code: 'OUTPUT_INVALID' });
 });
 
 test('plan 使用原生草稿 Schema；有当前源码时须取得读取记录', async (t) => {

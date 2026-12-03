@@ -1,16 +1,25 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { isStoryboardScene } from '../shared/storyboard.mjs';
 import { PlanError, planObject, type Issue } from './plans.js';
-import type { ProjectRecord, ProjectScope, ScopeItem, StudioRepository } from './store/repository.js';
+import { stableStringify, type ProjectRecord, type ProjectScope, type ScopeItem, type StudioRepository } from './store/repository.js';
 
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
 const previewTarget = /^[A-Za-z][A-Za-z0-9_-]{0,59}$/;
 
-export function scopeToken(project: ProjectRecord, items: ScopeItem[]) {
-  return createHash('sha256').update(JSON.stringify([project.brief, items.map((item) => [
+function scopeContent(item: ScopeItem) {
+  return [
     item.id, item.text, item.system, item.demonstration, item.outcome, item.origin, item.question, item.recommendation, item.excluded,
     item.sourceRef && [item.sourceRef.artifactId, item.sourceRef.locator, item.sourceRef.quote],
-  ])])).digest('hex');
+  ];
+}
+
+export function scopeToken(project: ProjectRecord, items: ScopeItem[]) {
+  return createHash('sha256').update(JSON.stringify([project.brief, items.map(scopeContent)])).digest('hex');
+}
+
+export function storyboardToken(item: ScopeItem): string {
+  return createHash('sha256').update(stableStringify([scopeContent(item), item.scene ?? null])).digest('hex');
 }
 
 function fieldText(value: unknown, path: string, limit: number, optional = false) {
@@ -46,17 +55,26 @@ function normalizeItems(repository: StudioRepository, projectId: string, values:
       sourceRef = { artifactId, locator: fieldText(ref?.locator, path + '/sourceRef/locator', 200),
         quote: fieldText(ref?.quote, path + '/sourceRef/quote', 2_000) };
     }
-    return { id, sourceRef, origin: old?.origin ?? (analysis ? 'analysis' : 'user'), excluded: item.excluded === true,
+    const normalized: ScopeItem = { id, sourceRef, origin: old?.origin ?? (analysis ? 'analysis' : 'user'), excluded: item.excluded === true,
       text: fieldText(item.text, path + '/text', 12_000), system: fieldText(item.system, path + '/system', 2_000, true),
       demonstration: fieldText(item.demonstration, path + '/demonstration', 4_000, true),
       outcome: fieldText(item.outcome, path + '/outcome', 4_000, true), question: fieldText(item.question, path + '/question', 2_000, true),
       recommendation: fieldText(item.recommendation, path + '/recommendation', 2_000, true) };
+    // 旧行可能没有建议字段，保留原表示以兼容已确认的范围令牌。
+    if (old && old.recommendation === undefined && !normalized.recommendation) delete normalized.recommendation;
+    if (analysis && item.scene != null) {
+      if (!isStoryboardScene(item.scene)) throw new PlanError('OUTPUT_INVALID', '需求样片未通过结构校验。', 422, path + '/scene');
+      normalized.scene = item.scene;
+    } else if (old?.scene && isDeepStrictEqual(scopeContent(old), scopeContent({ ...normalized, excluded: old.excluded }))) {
+      normalized.scene = old.scene;
+    }
+    return normalized;
   });
 }
 
 export function applyScopeAnalysis(repository: StudioRepository, projectId: string, values: unknown) {
   const scope = repository.getScope(projectId);
-  if (!scope) return false;
+  if (!scope) return { scopeChanged: false, storyboardChanged: false };
   const available = new Set(scope.items.filter(({ excluded }) => !excluded).map(({ id }) => id));
   if (Array.isArray(values)) for (const value of values) {
     const id = planObject(value)?.id;
@@ -82,10 +100,35 @@ export function applyScopeAnalysis(repository: StudioRepository, projectId: stri
     const replaced = new Map(replacements.map((item) => [item.id, item]));
     const items = [...scope.items.map((item) => replaced.get(item.id) ?? item), ...additions];
     if (items.length > 200) throw new PlanError('VALIDATION_FAILED', '需求表最多支持 200 项。', 422, '/items');
-    repository.saveScope(projectId, { items, confirmedToken: null });
-    return true;
+    const scopeChanged = additions.length > 0 || replacements.some((item) =>
+      !isDeepStrictEqual(scopeContent(previous.get(item.id)!), scopeContent(item)));
+    const storyboardChanged = additions.some((item) => item.scene != null) || replacements.some((item) =>
+      !isDeepStrictEqual(previous.get(item.id)?.scene ?? null, item.scene ?? null));
+    repository.saveScope(projectId, { items, confirmedToken: scopeChanged ? null : scope.confirmedToken });
+    return { scopeChanged, storyboardChanged };
   }
-  return false;
+  return { scopeChanged: false, storyboardChanged: false };
+}
+
+export function applyStoryboardFeedback(repository: StudioRepository, projectId: string, itemId: string, expectedToken: string,
+  scene: unknown, requirement: unknown): boolean {
+  const scope = repository.getScope(projectId);
+  const current = scope?.items.find((item) => item.id === itemId);
+  if (!scope || !current || current.excluded || storyboardToken(current) !== expectedToken) {
+    throw new PlanError('EDIT_CONFLICT', '该需求或样片已有变更，请刷新后重试。', 409);
+  }
+  if (!isStoryboardScene(scene)) throw new PlanError('OUTPUT_INVALID', '单项反馈未返回有效样片。');
+  let next = { ...current, scene };
+  if (requirement !== null) {
+    const update = planObject(requirement);
+    if (update?.id !== itemId || update.excluded === true) throw new PlanError('OUTPUT_INVALID', '样片反馈只能更新当前需求。');
+    const [item] = normalizeItems(repository, projectId, [{ ...update, scene }], [current], true);
+    next = { ...item, scene };
+  }
+  const scopeChanged = !isDeepStrictEqual(scopeContent(current), scopeContent(next));
+  repository.saveScope(projectId, { items: scope.items.map((item) => item.id === itemId ? next : item),
+    confirmedToken: scopeChanged ? null : scope.confirmedToken });
+  return scopeChanged;
 }
 
 export function confirmedScope(project: ProjectRecord, scope: ProjectScope | null) {
@@ -103,7 +146,8 @@ export function createScopeService(repository: StudioRepository) {
     }));
     const editToken = scopeToken(project, items);
     const binding = sourceScope(repository, projectId);
-    return { enabled: Boolean(scope), items, editToken, confirmed: Boolean(scope?.confirmedToken === editToken),
+    return { enabled: Boolean(scope), items: items.map((item) => scope && !item.excluded ? { ...item, sceneToken: storyboardToken(item) } : item),
+      editToken, confirmed: Boolean(scope?.confirmedToken === editToken),
       publishedToken: binding.token, previewTargets: binding.previewTargets };
   }
 
@@ -118,9 +162,11 @@ export function createScopeService(repository: StudioRepository) {
       if (tx.listTasks(projectId).some(({ state }) => activeStates.has(state))) {
         throw new PlanError('RESOURCE_BUSY', '项目有任务正在执行，暂时不能修改需求表。', 409);
       }
-      const items = normalizeItems(tx, projectId, input?.items, current.items);
+      const prior = tx.getScope(projectId);
+      const previous = prior?.items ?? current.items;
+      const items = normalizeItems(tx, projectId, input?.items, previous);
       const retained = new Set(items.map(({ id }) => id));
-      items.push(...current.items.filter((item) => item.origin === 'analysis' && !retained.has(item.id))
+      items.push(...previous.filter((item) => item.origin === 'analysis' && !retained.has(item.id))
         .map((item) => ({ ...item, excluded: true })));
       if (items.length > 200) throw new PlanError('VALIDATION_FAILED', '需求表最多支持 200 项。', 422, '/items');
       const active = items.filter(({ excluded }) => !excluded);
@@ -128,7 +174,6 @@ export function createScopeService(repository: StudioRepository) {
         !item.system || !item.demonstration || !item.outcome || item.question))) {
         throw new PlanError('SCOPE_INCOMPLETE', '请补齐系统功能、演示方式、预期结果，并处理待确认项。', 422, '/items');
       }
-      const prior = tx.getScope(projectId);
       tx.saveScope(projectId, { items, confirmedToken: input?.confirm === true
         ? scopeToken(tx.getProject(projectId)!, items) : prior?.confirmedToken ?? null });
       const project = tx.getProject(projectId)!;

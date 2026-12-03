@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync
 import { rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { StoryboardScene } from '../../shared/storyboard.mjs';
 import { STORE_SCHEMA_SQL } from './schema.js';
 
 export type ProjectRecord = {
@@ -36,6 +37,7 @@ export type ScopeItem = {
   origin: 'analysis' | 'user';
   question: string;
   recommendation?: string;
+  scene?: StoryboardScene | null;
   excluded: boolean;
 };
 
@@ -1082,7 +1084,7 @@ function artifactFromRow(row: DbRow): ArtifactRecord {
   };
 }
 
-function stableStringify(value: unknown): string {
+export function stableStringify(value: unknown): string {
   return JSON.stringify(sortValue(value));
 }
 

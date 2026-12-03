@@ -1,4 +1,5 @@
 import type { DemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
+import type { StoryboardScene } from '../../shared/storyboard.mjs';
 import type { Issue } from '../plans.js';
 
 export type AiPurpose = 'discuss' | 'requirements' | 'system' | 'plan';
@@ -24,6 +25,7 @@ export type ContextBundle = {
     demonstration?: string;
     question?: string;
     recommendation?: string;
+    scene?: StoryboardScene | null;
     sourceRef: { artifactId: string; locator: string; quote: string } | null;
   }>;
   messages: Array<{ role: 'user' | 'assistant'; text: string }>;
@@ -34,6 +36,7 @@ export type ContextBundle = {
   scopeReview?: boolean;
   scopeConfirmed?: boolean;
   scopeRevision?: 'allowed' | 'stale';
+  storyboardFeedback?: { itemId: string; scene: StoryboardScene | null };
   uiPreset?: DemoUiSnapshot | null;
   generationFeedback?: string[];
   planFeedback?: string[];
@@ -126,23 +129,31 @@ export type SystemDelivery = {
   previewTargets?: unknown;
 };
 
+export type RequirementItem = {
+  id?: string;
+  text: string;
+  sourceRef?: { artifactId: string; locator: string; quote: string } | null;
+  outcome: string;
+  system?: string;
+  demonstration?: string;
+  question?: string;
+  recommendation?: string;
+  confirmed: false;
+};
+
 export type RequirementsDelivery = {
   kind: 'requirements';
-  items: Array<{
-    id?: string;
-    text: string;
-    sourceRef?: { artifactId: string; locator: string; quote: string } | null;
-    outcome: string;
-    system?: string;
-    demonstration?: string;
-    question?: string;
-    recommendation?: string;
-    confirmed: false;
-  }>;
+  items: Array<RequirementItem & { scene?: StoryboardScene | null }>;
+};
+
+export type StoryboardDelivery = {
+  kind: 'storyboard';
+  scene: StoryboardScene;
+  requirement: (RequirementItem & { id: string }) | null;
 };
 
 export type PlanDelivery = { kind: 'plan'; draft: Record<string, unknown> };
-export type AiDelivery = SystemDelivery | RequirementsDelivery | PlanDelivery | null;
+export type AiDelivery = SystemDelivery | RequirementsDelivery | StoryboardDelivery | PlanDelivery | null;
 
 export type AiResult = {
   reply: string;

@@ -19,6 +19,7 @@
 | 连接管理、探测及凭据 | `server/connections.ts`、`server/credentials.ts` | `/api/v1/connections` 的列出、创建、修改、探测及独立凭据删除。 `test/credentials.test.mjs` |
 | 上传、提取与需求来源 | `server/attachments.ts`、`server/services/artifact-jobs.ts`、`server/ai/context-mcp.mjs`、`server/ai/output-schemas.ts` | POST `/api/v1/projects/:id/attachments`，`read_attachment`，消息 `purpose=requirements`。 `test/attachments.test.mjs`、`test/ai-adapter.test.mjs` |
 | 历史条款兼容 | `server/requirements.ts`、`server/store/repository.ts` | GET/PUT `/api/v1/projects/:id/requirements`，PUT 要求 If-Match。 `test/system-publication.test.mjs` |
+| 需求样片与逐幕反馈 | `src/StoryboardPanel.tsx`、`shared/storyboard.mjs`、`server/scope.ts` | 样片数据随需求对应表保存。GET `/api/v1/projects/:id/scope` 返回分镜及单幕令牌。POST `/api/v1/projects/:id/messages` 通过 `requirements` 任务与 `storyboardFeedback` 提交目标条目和令牌。业务草稿和分镜在同一事务保存，样片使用固定的 React 组件播放。 |
 | 需求对应表与确认 | `src/ScopePanel.tsx`、`server/scope.ts`、`server/services/projects.ts`、`server/ai/codex-app-server.ts` | `POST /api/v1/projects/:id/messages` 的 `requirements` 任务接收一批 `scopeAnswers`，校验 `scopeToken` 和条目归属。结果须按原编号完整返回本批条目，才会在同一事务更新需求表。普通重新分析应用明确返回的新增或修正项。GET/PUT `/api/v1/projects/:id/scope`，PUT 用 If-Match，确认固定当前内容令牌。`test/http.test.mjs`、`test/system-publication.test.mjs` |
 | 对话、生成与当前源码 | `src/main.tsx`、`server/services/projects.ts`、`server/ai/codex-app-server.ts` | 左侧对话与右侧成果共用项目状态。启用需求表的 `purpose=discuss` 支持纯回复、需求更新、系统修订。需求变化随消息事务保存，任务成功事件的 `scopeChanged` 刷新范围。系统生成绑定确认范围，系统修订另绑定已发布源码，发布前再复核并使用 `sourceArtifactId` 刷新预览。未启用需求表的项目沿用历史对话发布路径。`test/system-publication.test.mjs` |
 | 当前方案与 Codex 方案提案 | `server/plans.ts`、`server/tasks.ts`、`server/ai/codex-app-server.ts` | GET/PUT `/api/v1/projects/:id/plan`，PUT 要求 If-Match。系统附带方案与 `purpose=plan` 提案由 `TaskService` 检查，使用同一原生会话最多修正一轮。原源码通过检查后只接受修正轮返回的方案。GET 返回按当前源码与方案版本绑定的核对提案及问题。`test/plans.test.mjs`、`test/task-service.test.mjs`、`test/system-publication.test.mjs` |
@@ -44,6 +45,7 @@
 
 - **工作台与任务。** `server/studio.mjs` 启动本机 HTTP 服务并装配 `createHttpApp`、SQLite Repository、TaskService 和 Codex app-server。任务状态和事件会更新 SQLite；TaskService 进程内持有活动执行与取消句柄。新任务从 Repository 取得项目文件夹作为 AI 工作目录，适配器校验器和 MCP helper 从应用根目录加载。启动 app-server 时从子进程环境移除 `CODEX_APP_TOOLS_PIPE_PATH`，避免接入启动者的 Codex 桌面工具。AI 任务等待回复或人工输入期间没有固定总时限，连接请求与停止确认各有等待期限。失败且标记为 `TIMEOUT` 的旧讨论记录仍可在同一工作台对话续聊，由新 Codex 线程读取已保存的消息。
 - **Codex 会话恢复。** 原生线程恢复明确报告已有写入者时，适配器新建线程，通过项目上下文提供已保存的消息、方案和当前源码索引。任务成功后保存新线程引用。其他恢复错误按原错误流程处理。
+- **样片到正式交付。** 有样片记录的项目显式生成系统或方案时从新的原生线程开始，简报提供本轮指令、对应的已确认需求、当前源码或方案及分镜主题和动作。同一任务内的交付修复沿用该次线程。
 - **前端版本。** 本机进程启动时读取 `dist/index.html` 和页面引用的 JS、CSS。进程服务这一份资源，重新构建的前端随下次启动与后端路由一起加载。
 - **存储与事件。** `server/store/` 使用 Node 内置 `node:sqlite`，启用外键和 WAL。Repository 保存项目、条款、会话、消息、任务、事件、成果及 requestId 幂等键。SSE 按数据库游标连续回放积压批次，追平后轮询，客户端按 seq 去重。启动时把中断的对话、系统生成和脚本打包标为 interrupted，并按文件状态收尾待发布 ZIP。工作台持有独立的 `instance.sqlite` 排他事务，避免同一数据根被多实例同时处理。
 - **项目目录。** `project_directory` 保存项目编号与目录名的映射。创建时按标题生成 Windows 兼容目录名，重名追加编号，之后编辑标题保留原目录路径。持有实例锁的启动流程将旧编号目录整体改名，活动任务或目录锁定会延至下次启动。删除项目时先将已校验的项目目录重命名到项目根内的临时删除名，再级联删除数据库记录，最后递归移除目录；失败时恢复目录名。成果保持项目内相对路径，预览、AI 工作目录和下载统一通过 Repository 解析。

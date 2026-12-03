@@ -15,7 +15,8 @@ import { artifactAvailability, createArtifactService } from '../artifacts.js';
 import { invalidatePlan, PlanError, planObject } from '../plans.js';
 import { buildSystemSource } from '../system-source.js';
 import { isMediaTask } from '../media.js';
-import { applyScopeAnalysis, confirmedScope, scopeToken as scopeEditToken, sourceScope, validatedPreviewTargets } from '../scope.js';
+import { applyScopeAnalysis, applyStoryboardFeedback, confirmedScope, scopeToken as scopeEditToken, sourceScope,
+  storyboardToken, validatedPreviewTargets } from '../scope.js';
 import type { ScopeItem } from '../store/repository.js';
 import { resolveDemoUiSnapshot } from '../demo-ui-presets.js';
 import { parseDemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
@@ -183,6 +184,10 @@ export function createProjectsService(
       }
       const scopeItemId = input.scopeItemId === undefined ? undefined : requiredId(input.scopeItemId, 'scopeItemId', 128);
       const scopeAnswers = parseScopeAnswers(input.scopeAnswers);
+      const storyboard = parseStoryboardFeedback(input.storyboardFeedback);
+      if (storyboard && (purpose !== 'requirements' || scopeAnswers || scopeItemId)) {
+        throw httpError('VALIDATION_FAILED', 422, '分镜反馈只能单独提交到需求分析。', 'storyboardFeedback');
+      }
       const scopeItemIds = scopeAnswers?.map(({ id }) => id) ?? (scopeItemId ? [scopeItemId] : []);
       const connectionId = optionalId(input.connectionId, 'connectionId') ?? project.connectionId ?? defaultConnection.id;
       const connection = repository.getConnection(connectionId);
@@ -196,6 +201,7 @@ export function createProjectsService(
         connectionId: input.connectionId ?? null,
         ...(scopeItemId ? { scopeItemId } : {}),
         ...(scopeAnswers ? { scopeAnswers } : {}),
+        ...(storyboard ? { storyboardFeedback: storyboard } : {}),
         ...(input.scopeToken !== undefined ? { scopeToken: input.scopeToken } : {}),
         ...(operation ? { operationPlan: operation.featureId ? 'feedback' : 'confirm', sourceId: operation.source.sourceId,
           operationFeatureId: operation.featureId, operationEditToken: operation.editToken } : {}),
@@ -221,6 +227,10 @@ export function createProjectsService(
         ? (scopeToken && sourceScope(repository, projectId).token === scopeToken ? 'allowed' : 'stale') : undefined;
       const scopedSystem = scope && (purpose === 'system' || scopeRevision === 'allowed');
       const scopeItems = scope?.items.filter((item) => !item.excluded) ?? [];
+      const sceneItem = storyboard ? scopeItems.find((item) => item.id === storyboard.itemId) : undefined;
+      if (storyboard && (!sceneItem || storyboardToken(sceneItem) !== storyboard.token)) {
+        throw httpError('EDIT_CONFLICT', 409, '这一幕或对应需求已更新，请重新读取后再修改。', 'storyboardFeedback');
+      }
       if (scopeItemId && (purpose !== 'requirements' || !scopeItems.some((item) => item.id === scopeItemId))) {
         throw httpError('VALIDATION_FAILED', 422, '待更正的需求条目不存在或已排除。', 'scopeItemId');
       }
@@ -263,7 +273,10 @@ export function createProjectsService(
         runtime: null, result: null, error: null, waitingInput: null,
         requestId, request, createdAt: now, startedAt: null, endedAt: null,
       };
-      const messages = [...repository.listRecentMessages(conversation.id, 49), { ...message, taskId: task.id }];
+      const formalFromStoryboard = scope && (purpose === 'system' || purpose === 'plan') &&
+        (scopeItems.some(({ scene }) => scene) || projectTasks.some(({ result }) => planObject(result)?.storyboardChanged === true));
+      const history = formalFromStoryboard ? [] : repository.listRecentMessages(conversation.id, 49);
+      const messages = [...history, { ...message, taskId: task.id }];
       const plan = purpose === 'plan' || scopedSystem ? repository.getPlan(projectId) : null;
       const context = await buildContext(adapters, project, conversation, messages);
       context.requirements = (purpose === 'plan' ? requirements.filter(({ confirmed }) => confirmed) : requirements)
@@ -272,6 +285,10 @@ export function createProjectsService(
       if (scopeRevision) context.scopeRevision = scopeRevision;
       if (scope && purpose === 'discuss') context.scopeConfirmed = Boolean(scopeToken);
       if (scope && (purpose === 'requirements' || purpose === 'discuss')) context.requirements = scopeItems;
+      if (sceneItem) {
+        context.storyboardFeedback = { itemId: sceneItem.id, scene: sceneItem.scene ?? null };
+        context.requirements = [sceneItem];
+      }
       if (scopedSystem) context.requirements = scopeItems;
       if (plan) context.currentPlan = plan.body;
       if (scopeRevision === 'allowed' && !Object.keys(planObject(plan?.body) ?? {}).length) {
@@ -296,13 +313,14 @@ export function createProjectsService(
         ...(scopeItemIds.length ? { scopeItemIds } : {}),
         messageId: message.id,
         context,
-        nativeSessionRef: conversation.nativeSessionRef,
+        nativeSessionRef: formalFromStoryboard ? null : conversation.nativeSessionRef,
         limits: { maxSteps: 30, maxOutputBytes: 1_048_576 },
       };
       if (!scope && purpose === 'requirements' && !aiInput.context.attachmentIndex?.length) {
         throw httpError('VALIDATION_FAILED', 422, '请先上传附件并等待提取成功。');
       }
       task.input = { messageId: message.id, purpose, text,
+        ...(storyboard ? { storyboardFeedback: storyboard } : {}),
         ...(purpose === 'plan' ? { sourceArtifactId: project.currentSourceId, planEditToken: plan?.editToken } : {}),
         ...(scopeItemIds.length ? { scopeItemIds } : {}),
         ...(scope ? { scopeReview: true } : {}),
@@ -328,7 +346,7 @@ export function createProjectsService(
         }
         const latestProject = tx.getProject(projectId);
         if (!latestProject) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
-        if (JSON.stringify(tx.getScope(projectId)) !== JSON.stringify(scope) || (scopeAnswers && latestProject.brief !== project.brief)) {
+        if (JSON.stringify(tx.getScope(projectId)) !== JSON.stringify(scope) || ((scopeAnswers || storyboard) && latestProject.brief !== project.brief)) {
           throw httpError('EDIT_CONFLICT', 409, '需求对应表已变更，请重新发起任务。');
         }
         if (canPublishSystem(purpose) && (latestProject.brief !== project.brief
@@ -571,24 +589,36 @@ async function finishTask(
       const systemDelivery = result.delivery?.kind === 'system' ? result.delivery : null;
       const generatedPlan = planObject(systemDelivery?.planDraft);
       const planDraft = generatedPlan ? { ...generatedPlan, projectId: task.projectId } : null;
-      const complete = (tx: StudioRepository, sourceArtifactId?: string, scopeChanged = false) => {
+      const complete = (tx: StudioRepository, sourceArtifactId?: string, scopeChanged = false, storyboardChanged = false) => {
         const completedAt = new Date().toISOString();
         const current = tx.getTask(task.id)!;
+        const changes = { ...(scopeChanged ? { scopeChanged } : {}), ...(storyboardChanged ? { storyboardChanged } : {}) };
         tx.saveConversation({ ...conversation, nativeSessionRef: result.nativeSessionRef || conversation.nativeSessionRef, updatedAt: completedAt });
         tx.saveMessage({ ...userMessage, taskId: task.id, state: 'complete' });
         tx.saveMessage(assistant);
         tx.saveTask({ ...current, state: 'succeeded', phase: 'complete', waitingInput: null,
           result: sourceArtifactId ? { reply: result.reply, sourceArtifactId,
             ...(scoped ? { planDraft, planIssues: result.planIssues } : {}) }
-            : scopeChanged ? { ...result, scopeChanged } : result, endedAt: completedAt });
+            : { ...result, ...changes }, endedAt: completedAt });
         tx.appendEvent({ taskId: task.id, type: 'task.succeeded',
           payload: { messageId: assistant.id, ...(sourceArtifactId ? { sourceArtifactId } : {}),
-            ...(scopeChanged ? { scopeChanged } : {}) }, createdAt: completedAt });
+            ...changes }, createdAt: completedAt });
       };
       if (task.purpose !== 'system' && result.delivery?.kind !== 'system') {
         try {
           repository.transaction((tx) => {
             if (tx.getTask(task.id)?.state !== 'running') throw new PlanError('TASK_CANCELLED', '任务已停止。');
+            const storyboard = planObject(taskInput?.storyboardFeedback);
+            if (storyboard || result.delivery?.kind === 'storyboard') {
+              if (typeof storyboard?.itemId !== 'string' || typeof storyboard.token !== 'string' ||
+                  result.delivery?.kind !== 'storyboard' || task.purpose !== 'requirements') {
+                throw new PlanError('OUTPUT_INVALID', '本轮未返回与目标分镜匹配的修改。');
+              }
+              const changed = applyStoryboardFeedback(tx, task.projectId, storyboard.itemId, storyboard.token,
+                result.delivery.scene, result.delivery.requirement);
+              complete(tx, undefined, changed, true);
+              return;
+            }
             if (operation) {
               const operationDraft = result.delivery?.kind === 'plan' ? result.delivery.draft : null;
               if (!operationDraft) throw new PlanError('OUTPUT_INVALID', 'AI 未返回可审核的操作方案。');
@@ -602,9 +632,10 @@ async function finishTask(
                 throw new PlanError('OUTPUT_INVALID', 'AI 未完整返回本批条目。需求表已保留，可重试提交。');
               }
             }
-            const scopeChanged = scoped && (task.purpose === 'requirements' || task.purpose === 'discuss') &&
-              result.delivery?.kind === 'requirements' && applyScopeAnalysis(tx, task.projectId, result.delivery.items);
-            complete(tx, undefined, scopeChanged);
+            const analysis = scoped && (task.purpose === 'requirements' || task.purpose === 'discuss') &&
+              result.delivery?.kind === 'requirements' ? result.delivery : null;
+            const changes = analysis ? applyScopeAnalysis(tx, task.projectId, analysis.items) : null;
+            complete(tx, undefined, changes?.scopeChanged, changes?.storyboardChanged);
           });
           return;
         } catch (error) {
@@ -808,6 +839,13 @@ function parseScopeAnswers(value: unknown) {
     throw httpError('VALIDATION_FAILED', 422, '同一条目只能提交一次补充。', 'scopeAnswers');
   }
   return answers;
+}
+
+function parseStoryboardFeedback(value: unknown) {
+  if (value === undefined) return undefined;
+  const data = asRecord(value);
+  return { itemId: requiredId(data.itemId, 'storyboardFeedback.itemId', 128),
+    token: requiredId(data.token, 'storyboardFeedback.token', 128) };
 }
 
 function requiredText(value: unknown, field: string, max: number): string {

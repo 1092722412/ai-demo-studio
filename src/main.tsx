@@ -14,11 +14,12 @@ import { SettingsPanel } from './SettingsPanel';
 import { HandoffPanel, handoffTaskName } from './HandoffPanel';
 import { useTaskEvents } from './useTaskEvents';
 import { ScopePanel } from './ScopePanel';
+import { StoryboardPanel } from './StoryboardPanel';
 import './style.css';
 
 type Activity = { callId: string | null; label: string; status: 'running' | 'done' | 'failed'; detail?: string };
 type View = 'build' | 'handoff' | 'settings';
-const workspacePanels = [['review', '确认范围'], ['preview', '系统预览']] as const;
+const workspacePanels = [['review', '确认范围'], ['storyboard', '需求样片'], ['preview', '系统预览']] as const;
 type WorkspacePanel = typeof workspacePanels[number][0];
 type WaitingInput = {
   requestId: string;
@@ -233,6 +234,9 @@ function App() {
   const [seenSourceId, setSeenSourceId] = useState<string | null>(null);
   const [scopeUpdateId, setScopeUpdateId] = useState<string | null>(null);
   const [seenScopeUpdateId, setSeenScopeUpdateId] = useState<string | null>(null);
+  const [storyboardUpdateId, setStoryboardUpdateId] = useState<string | null>(null);
+  const [seenStoryboardUpdateId, setSeenStoryboardUpdateId] = useState<string | null>(null);
+  const [sceneToRefresh, setSceneToRefresh] = useState<string | null>(null);
   const [loadedScopeUpdateId, setLoadedScopeUpdateId] = useState<string | null>(null);
   const [scopeReadError, setScopeReadError] = useState('');
   const [scopeReadAttempt, setScopeReadAttempt] = useState(0);
@@ -249,11 +253,13 @@ function App() {
   const [respondingRehearsal, setRespondingRehearsal] = useState(false);
   const [scopeData, setScopeData] = useState<{ id: string; scope: ProjectScope; plan: Plan | null } | null>(null);
   const [selectedScopeId, setSelectedScopeId] = useState('');
+  const [scopeReveal, setScopeReveal] = useState<{ id: string } | null>(null);
   const [previewScopeId, setPreviewScopeId] = useState('');
   const [scopeDraft, setScopeDraft] = useState(false);
   const [scopeJump, setScopeJump] = useState<{ id: string } | null>(null);
   const selectedToken = useRef(0);
   const taskRef = useRef<Task | null>(null);
+  const pendingScene = useRef<{ taskId: string; resolve: (applied: boolean) => void } | null>(null);
   const operationRead = useRef(0);
   const rehearsalDialog = useRef<HTMLDialogElement>(null);
 
@@ -305,13 +311,18 @@ function App() {
   }, [projectToDelete]);
 
   useEffect(() => {
-    if (!projectId || view !== 'build') return;
+    const pending = sceneToRefresh && pendingScene.current?.taskId === sceneToRefresh ? pendingScene.current : null;
+    if (!projectId || (view !== 'build' && !pending)) return;
     let alive = true;
     setScopeReadError('');
     void api.getScope(projectId).then(async (snapshot) => {
       if (!alive) return;
       setScopeData((previous) => ({ id: projectId, scope: snapshot, plan: previous?.id === projectId ? previous.plan : null }));
       setLoadedScopeUpdateId(scopeUpdateId);
+      if (pending && pendingScene.current === pending) {
+        pendingScene.current = null;
+        pending.resolve(true);
+      }
       if (snapshot.enabled && projectSource) {
         const plan = await api.getPlan(projectId).catch((reason) => {
           if (alive) setError(errorMessage(reason));
@@ -319,10 +330,27 @@ function App() {
         });
         if (alive) setScopeData((previous) => previous?.id === projectId ? { ...previous, plan } : previous);
       }
-    }).catch((reason) => { if (alive) setScopeReadError(errorMessage(reason)); });
+    }).catch((reason) => {
+      if (!alive) return;
+      setScopeReadError(errorMessage(reason));
+    });
     return () => { alive = false; };
-  }, [projectId, projectSource, projectUpdated, view, analysisDone, scopeUpdateId, scopeReadAttempt]);
+  }, [projectId, projectSource, projectUpdated, view, analysisDone, sceneToRefresh, scopeUpdateId, scopeReadAttempt]);
+  useEffect(() => () => {
+    pendingScene.current?.resolve(false);
+    pendingScene.current = null;
+  }, [projectId]);
   useEffect(() => { taskRef.current = task; }, [task]);
+
+  const finishScene = useCallback((taskId: string, succeeded: boolean) => {
+    const pending = pendingScene.current;
+    if (pending?.taskId !== taskId) return;
+    if (succeeded) setSceneToRefresh(taskId);
+    else {
+      pendingScene.current = null;
+      pending.resolve(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!scope || workspacePanel) return;
@@ -335,10 +363,12 @@ function App() {
     if (panel === 'preview') {
       setPreviewVisited(true);
       if (publishedSourceId) setSeenSourceId(publishedSourceId);
-    } else if (scopeUpdateId) {
+    } else if (panel === 'review' && scopeUpdateId) {
       setSeenScopeUpdateId(scopeUpdateId);
+    } else if (panel === 'storyboard' && storyboardUpdateId) {
+      setSeenStoryboardUpdateId(storyboardUpdateId);
     }
-  }, [view, panel, publishedSourceId, scopeUpdateId]);
+  }, [view, panel, publishedSourceId, scopeUpdateId, storyboardUpdateId]);
 
   const refreshMessages = useCallback(async (projectId: string, conversationId?: string | null) => {
     const selection = selectedToken.current;
@@ -424,6 +454,7 @@ function App() {
       };
       taskRef.current = finished;
       setTask(finished);
+      finishScene(event.taskId, state === 'succeeded');
       const showError = (reason: unknown) => {
         if (selection === selectedToken.current && taskRef.current?.taskId === event.taskId) setError(errorMessage(reason));
       };
@@ -434,6 +465,8 @@ function App() {
       setActivity((current) => current.map((item) => item.status === 'running' ? { ...item, status: state === 'failed' || state === 'interrupted' ? 'failed' : 'done' } : item));
       if (state === 'succeeded' && currentTask?.conversationId) {
         if (event.payload.scopeChanged === true) setScopeUpdateId(event.taskId);
+        else if (event.payload.storyboardChanged === true && currentTask.purpose !== 'requirements') setScopeReadAttempt((n) => n + 1);
+        if (event.payload.storyboardChanged === true) setStoryboardUpdateId(event.taskId);
         void refreshMessages(currentTask.projectId, currentTask.conversationId).catch(showError);
         if (typeof event.payload.sourceArtifactId === 'string') {
           setPublishedSourceId(event.payload.sourceArtifactId);
@@ -445,7 +478,7 @@ function App() {
       }
       setWaitingInput(null);
     }
-  }, [refreshMessages, refreshOperationPlan, refreshProject]);
+  }, [finishScene, refreshMessages, refreshOperationPlan, refreshProject]);
 
   useTaskEvents(task && (!handoffTaskName(task) || isTaskActive(task.state)) ? task.taskId : null, onTaskEvent);
 
@@ -483,6 +516,7 @@ function App() {
     }
     const token = ++selectedToken.current;
     setSelectedScopeId('');
+    setScopeReveal(null);
     setPreviewScopeId('');
     setScopeDraft(false);
     setWorkspacePanel(null);
@@ -490,6 +524,9 @@ function App() {
     setSeenSourceId(null);
     setScopeUpdateId(null);
     setSeenScopeUpdateId(null);
+    setStoryboardUpdateId(null);
+    setSeenStoryboardUpdateId(null);
+    setSceneToRefresh(null);
     setLoadedScopeUpdateId(null);
     setScopeReadError('');
     setScopeData(null);
@@ -533,6 +570,7 @@ function App() {
   function newProject() {
     selectedToken.current++;
     setSelectedScopeId('');
+    setScopeReveal(null);
     setPreviewScopeId('');
     setScopeDraft(false);
     setWorkspacePanel(null);
@@ -540,6 +578,9 @@ function App() {
     setSeenSourceId(null);
     setScopeUpdateId(null);
     setSeenScopeUpdateId(null);
+    setStoryboardUpdateId(null);
+    setSeenStoryboardUpdateId(null);
+    setSceneToRefresh(null);
     setLoadedScopeUpdateId(null);
     setScopeReadError('');
     setScopeData(null);
@@ -580,10 +621,12 @@ function App() {
 
   async function submitMessage(text: string, currentProject: Project, conversationId?: string | null,
     purpose: AiMessageRequest['purpose'] = 'discuss', scopeToken?: string, scopeAnswers?: ScopeAnswer[],
-    textSource: AiMessageRequest['textSource'] = purpose === 'discuss' ? 'user' : 'action'): Promise<boolean> {
+    textSource: AiMessageRequest['textSource'] = purpose === 'discuss' ? 'user' : 'action',
+    storyboardFeedback?: AiMessageRequest['storyboardFeedback']): Promise<boolean> {
     const selection = selectedToken.current;
     const request: AiMessageRequest = { requestId: crypto.randomUUID(), ...(conversationId ? { conversationId } : {}),
-      purpose, text, textSource, ...(scopeToken ? { scopeToken } : {}), ...(scopeAnswers ? { scopeAnswers } : {}) };
+      purpose, text, textSource, ...(scopeToken ? { scopeToken } : {}), ...(scopeAnswers ? { scopeAnswers } : {}),
+      ...(storyboardFeedback ? { storyboardFeedback } : {}) };
     setSubmitting(true);
     setError('');
     try {
@@ -594,14 +637,21 @@ function App() {
       if (selection !== selectedToken.current) return false;
       setProject(updatedProject);
       setProjects((items) => [updatedProject, ...items.filter((item) => item.id !== updatedProject.id)]);
-      await refreshMessages(currentProject.id, accepted.conversationId);
+      await refreshMessages(currentProject.id, accepted.conversationId).catch((reason) => {
+        if (selection === selectedToken.current) setError(errorMessage(reason));
+      });
       const nextTask = await api.getTask(accepted.taskId);
       if (selection !== selectedToken.current) return false;
+      const sceneFinished = storyboardFeedback
+        ? new Promise<boolean>((resolve) => { pendingScene.current = { taskId: nextTask.taskId, resolve }; }) : null;
       taskRef.current = nextTask;
       setTask(nextTask);
+      if (nextTask.endedAt) finishScene(nextTask.taskId, nextTask.state === 'succeeded');
       if (nextTask.state === 'succeeded') {
-        const result = nextTask.result as { sourceArtifactId?: string; scopeChanged?: boolean } | null;
+        const result = nextTask.result as { sourceArtifactId?: string; scopeChanged?: boolean; storyboardChanged?: boolean } | null;
         if (result?.scopeChanged) setScopeUpdateId(nextTask.taskId);
+        else if (result?.storyboardChanged && purpose !== 'requirements') setScopeReadAttempt((n) => n + 1);
+        if (result?.storyboardChanged) setStoryboardUpdateId(nextTask.taskId);
         if (result?.sourceArtifactId) {
           setPublishedSourceId(result.sourceArtifactId);
           void refreshProject(currentProject.id).catch((reason) => {
@@ -612,10 +662,11 @@ function App() {
           if (selection === selectedToken.current) setError(errorMessage(reason));
         });
       }
-      return true;
+      return sceneFinished ?? true;
     } catch (reason) {
       if (selection !== selectedToken.current) return false;
       setError(errorMessage(reason));
+      if (storyboardFeedback) setScopeReadAttempt((attempt) => attempt + 1);
       setActivity((items) => items.map((item) => item.status === 'running' ? { ...item, status: 'failed' } : item));
       return false;
     } finally {
@@ -947,6 +998,7 @@ function App() {
             <nav className="workspace-switch" aria-label="右侧工作区">
               {workspacePanels.map(([id, label]) => {
                 const updated = id === 'review' ? scopeUpdateId && scopeUpdateId !== seenScopeUpdateId
+                  : id === 'storyboard' ? storyboardUpdateId && storyboardUpdateId !== seenStoryboardUpdateId
                   : publishedSourceId && publishedSourceId !== seenSourceId;
                 return <button key={id} type="button" aria-pressed={id === panel} aria-controls={`workspace-${id}`}
                   onClick={() => setWorkspacePanel(id)}>{label}{updated && id !== panel && <small>有更新</small>}</button>;
@@ -960,7 +1012,7 @@ function App() {
                 busy={busy || scopeSyncing}
                 analysisStatus={task?.purpose === 'requirements' && task.state === 'succeeded'
                   ? '本轮需求分析已完成；如果表格未变化，表示没有发现需要新增或更正的条目。' : undefined}
-                hasSource={Boolean(projectSource)} selectedId={selectedScopeId}
+                hasSource={Boolean(projectSource)} selectedId={selectedScopeId} reveal={scopeReveal}
                 onSelect={setSelectedScopeId} onPreview={showPreview} onDraftChange={setScopeDraft} onSaved={(next) => {
                   setScopeData((previous) => ({ id: project.id, scope: next, plan: previous?.id === project.id ? previous.plan : null }));
                   void refreshProject(project.id).catch((reason) => setError(errorMessage(reason)));
@@ -969,6 +1021,19 @@ function App() {
                 onSteps={(id) => { setSelectedScopeId(id); setScopeJump({ id }); setView('handoff'); }} />
                 : <section className="panel empty-stage" role="status">{!project ? '发送需求后，Codex 会在这里整理演示范围。'
                   : scopeReadError ? '需求范围暂时无法加载。' : '正在读取需求范围…'}</section>}
+            </div>
+            <div id="workspace-storyboard" hidden={panel !== 'storyboard'}>
+              {project && scope?.enabled ? <StoryboardPanel key={project.id} scope={scope}
+                visible={view === 'build' && panel === 'storyboard'} busy={busy || scopeDraft || scopeSyncing || Boolean(scopeReadError)}
+                onReview={(itemId) => { setSelectedScopeId(itemId); setScopeReveal({ id: itemId }); setWorkspacePanel('review'); }}
+                onFeedback={(item, text) => item.id && item.sceneToken && !busy && !scopeDraft && !scopeSyncing
+                  ? submitMessage(text, project, project.currentConversationId, 'requirements', undefined, undefined, 'user',
+                    { itemId: item.id, token: item.sceneToken }) : Promise.resolve(false)} />
+                : <section className="panel empty-stage" role="status">{!project ? '发送需求后可在这里查看样片。'
+                  : scope && !scope.enabled ? '请在「确认范围」启用需求对应表后查看样片。' : '正在读取需求样片…'}</section>}
+              {scopeDraft && <p className="notice">保存或取消需求表中的编辑后，即可修改样片。</p>}
+              {scopeReadError && <p className="notice" role="alert">{scopeReadError}
+                <button type="button" className="text-button" onClick={() => setScopeReadAttempt(n => n + 1)}>重试读取样片</button></p>}
             </div>
             <section id="workspace-preview" className="panel stage" aria-labelledby="preview" hidden={panel !== 'preview'}>
               {sourceSyncing && <p className="preview-version" role="status">

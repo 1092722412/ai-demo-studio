@@ -25,6 +25,7 @@ type Props = {
   analysisStatus?: string;
   hasSource: boolean;
   selectedId: string;
+  reveal?: { id: string } | null;
   onSelect: (id: string) => void;
   onPreview: (id: string) => void;
   onDraftChange: (dirty: boolean) => void;
@@ -35,7 +36,7 @@ type Props = {
   onSteps: (id: string) => void;
 };
 
-export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, hasSource, selectedId, onSelect, onPreview, onDraftChange, onSaved, onAnalyze, onAnswers, onGenerate, onSteps }: Props) {
+export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, hasSource, selectedId, reveal, onSelect, onPreview, onDraftChange, onSaved, onAnalyze, onAnswers, onGenerate, onSteps }: Props) {
   const [changes, setChanges] = useState<{ items: ScopeRow[]; token: string } | null>(null);
   const [editing, setEditing] = useState<{ index: number; row: ScopeRow } | null>(null);
   const [localSelection, setLocalSelection] = useState<number | null>(null);
@@ -59,6 +60,7 @@ export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, hasSo
   const missing = sourceMatches ? active.filter((row) => row.id && !stepsForScope(proposal, row.id).some(({ checks }) => checks)).length : 0;
   const hasDraft = Boolean(changes || editing);
   useEffect(() => onDraftChange(hasDraft), [hasDraft, onDraftChange]);
+  useEffect(() => { if (reveal) setFilter('all'); }, [reveal]);
   useEffect(() => {
     const pendingKeys = new Set(scope.items.filter((row) => !row.excluded && incomplete(row)).map(answerKey));
     setAnswers((current) => Object.fromEntries(Object.entries(current).filter(([key]) => pendingKeys.has(key))));
