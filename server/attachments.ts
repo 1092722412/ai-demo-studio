@@ -124,7 +124,8 @@ async function readDocx(bytes: Uint8Array) {
     return false;
   } });
   const { default: mammoth } = await import('mammoth');
-  return (await mammoth.extractRawText({ buffer: Buffer.from(bytes) })).value;
+  const buffer = Buffer.from(bytes) as Extract<Parameters<typeof mammoth.extractRawText>[0], { buffer: unknown }>['buffer'];
+  return (await mammoth.extractRawText({ buffer })).value;
 }
 
 function tooLarge(): never {

@@ -54,7 +54,8 @@ export async function createGeneratedServer({ sourceDir = root, dataDir = join(r
   const hasMockPages = metadata.mockPages !== undefined;
   const seedData = hasMockPages ? JSON.parse(seed) : null;
   const mockRoutes = hasMockPages ? compileMockPages(metadata.mockPages, seedData, JSON.parse(initial)) : new Map();
-  const mockScript = hasMockPages ? mockBrowserScript(metadata.mockPages) : null;
+  const mockScript = hasMockPages ? mockBrowserScript(metadata.mockPages)
+    : verification?.checkUiWithoutMockRoutes ? mockBrowserScript([], true) : null;
   // 旧版源码通过固定路径读取样例。转换在沙箱内完成，继续使用现有令牌校验。
   const needsLegacySeed = /seed\/(data|state)\.json/.test(script);
   const title = escape(metadata.title);

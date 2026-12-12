@@ -109,3 +109,50 @@ test('连接保存失败回收新凭据并保留原引用', async (t) => {
   assert.equal(deleted.length, 1);
   assert.equal(repository.getConnection(id).credentialRef, previous);
 });
+
+test('Pi 弹窗可检查未保存配置，且已保存的 Key 只发往原服务', async (t) => {
+  const { call, repository, entries, received } = await fixture(t);
+  const draft = '/api/v1/connections/probe-draft';
+  const apiKey = randomUUID();
+  const fields = { provider: 'openai-compatible', model: 'sample', baseUrl: 'https://model.example/v1' };
+  const count = repository.listConnections().length;
+  const checked = await call('POST', draft, { ...fields, apiKey });
+  assert.equal(checked.statusCode, 200, checked.body);
+  assert.equal(checked.body.includes(apiKey), false);
+  assert.equal(received(), apiKey);
+  assert.equal(entries.size, 0);
+  assert.equal(repository.listConnections().length, count);
+  assert.equal((await call('POST', draft, { ...fields, baseUrl: null, apiKey })).statusCode, 422);
+
+  const saved = (await call('POST', '/api/v1/connections', { ...fields, name: '测试接口', kind: 'api_key', apiKey })).json().data;
+  const replacement = randomUUID();
+  assert.equal((await call('POST', draft, { ...fields, model: 'another', connectionId: saved.id })).statusCode, 200);
+  assert.equal(received(), apiKey);
+  const changed = { ...fields, baseUrl: 'https://other.example/v1', connectionId: saved.id };
+  assert.equal((await call('POST', draft, changed)).statusCode, 401);
+  assert.equal((await call('PATCH', '/api/v1/connections/' + saved.id, { baseUrl: changed.baseUrl })).statusCode, 422);
+  assert.equal((await call('POST', draft, { ...changed, apiKey: replacement })).statusCode, 200);
+  assert.equal(received(), replacement);
+  assert.equal(entries.size, 1);
+  assert.equal(repository.getConnection(saved.id).baseUrl, fields.baseUrl);
+  assert.equal((await call('GET', '/api/v1/connections')).json().data.find(({ id }) => id === saved.id).lastProbe, null);
+});
+
+test('DeepSeek 官方连接提示用 API 模型 ID，兼容网关保留原模型名', async (t) => {
+  const { call, received, entries } = await fixture(t);
+  const route = '/api/v1/connections/probe-draft';
+  const apiKey = randomUUID();
+  const draft = { provider: 'deepseek', model: 'DeepSeek-V4.1-Flash-1017', baseUrl: 'https://api.deepseek.com', apiKey };
+  for (const response of [
+    await call('POST', route, draft),
+    await call('POST', '/api/v1/connections', { ...draft, kind: 'api_key', name: '合成 DeepSeek' }),
+  ]) {
+    assert.equal(response.statusCode, 422, response.body);
+    assert.equal(response.json().error.field, 'model');
+    assert.match(response.json().error.message, /deepseek-flash/);
+  }
+  assert.equal(received(), null);
+  assert.equal(entries.size, 0);
+  assert.equal((await call('POST', route, { ...draft, model: 'deepseek-flash', baseUrl: null })).statusCode, 200);
+  assert.equal((await call('POST', route, { ...draft, provider: 'openai-compatible', baseUrl: 'https://gateway.example/v1' })).statusCode, 200);
+});

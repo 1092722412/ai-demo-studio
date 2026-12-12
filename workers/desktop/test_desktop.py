@@ -91,9 +91,31 @@ class InputBoundaryTests(unittest.TestCase):
         observer = self.observer()
         box = {"x": 20, "y": 20, "width": 20, "height": 20}
         state = {"disabled": False}
-        observer._position = Mock(side_effect=[(box, state), ({**box, "x": 25}, state)])
+        observer.input.position.side_effect = [(30, 30), (35, 30), (40, 30)]
+        observer._position = Mock(side_effect=[({**box, "x": x}, state) for x in (20, 25, 30, 35)])
         with self.assertRaises(StepError):
             observer.action({"op": "click", "target": "save"})
+        observer.input.click.assert_not_called()
+
+    def test_click_reaims_at_a_control_after_one_layout_shift(self):
+        observer = self.observer()
+        box = {"x": 20, "y": 20, "width": 20, "height": 20}
+        moved = {**box, "x": 27}
+        state = {"disabled": False}
+        observer._position = Mock(side_effect=[(box, state), (moved, state), (moved, state)])
+        observer.input.position.side_effect = [(30, 30), (37, 30)]
+        observer.action({"op": "click", "target": "save"})
+        self.assertEqual([call.args[0] for call in observer._move.call_args_list], [(30, 30), (37, 30)])
+        observer.input.click.assert_called_once_with()
+
+    def test_pointer_moved_by_user_stops_without_reaiming_or_clicking(self):
+        observer = self.observer()
+        observer._position = Mock(return_value=({"x": 20, "y": 20, "width": 20, "height": 20}, {"disabled": False}))
+        observer.input.position.return_value = (100, 100)
+        with self.assertRaises(DesktopUnavailable) as error:
+            observer.action({"op": "click", "target": "save"})
+        self.assertEqual(error.exception.code, "POINTER_MOVED")
+        observer._move.assert_called_once()
         observer.input.click.assert_not_called()
 
     def test_replace_ascii_dispatches_exact_text_and_checks_it_before_continuing(self):

@@ -2,6 +2,7 @@ import { isStoryboardScene, storyboardSceneSchema } from '../../shared/storyboar
 import { AiTaskError, type PlanDelivery, type RequirementItem, type RequirementsDelivery, type StoryboardDelivery } from './contracts.js';
 import type { SourceRef } from '../attachments.js';
 import { planObject } from '../plans.js';
+import { scopeFieldLimits, scopeItemLimit, scopeSourceLimits } from '../scope.js';
 
 const sourceRefSchema = {
   type: 'object', additionalProperties: false, required: ['artifactId', 'locator', 'quote'],
@@ -38,8 +39,9 @@ export const scopedRequirementsOutputSchema = { ...requirementsOutputSchema, pro
   } },
 } };
 
-export function storyboardOutputSchema(itemId: string) {
-  const target = { ...scopedItem, properties: { ...scopedItem.properties, id: { type: 'string', enum: [itemId] } } };
+export function storyboardOutputSchema(itemId?: string) {
+  const target = { ...scopedItem, properties: { ...scopedItem.properties,
+    id: { type: 'string', ...(itemId ? { enum: [itemId] } : {}) } } };
   return { type: 'object', additionalProperties: false, required: ['reply', 'scene', 'requirement'],
     properties: { reply: { type: 'string' }, scene: storyboardSceneSchema, requirement: { anyOf: [target, { type: 'null' }] } } };
 }
@@ -69,6 +71,7 @@ export function mapRequirementsOutput(value: unknown, sources: readonly SourceRe
   const output = exact(value, ['reply', 'items']);
   const reply = readReply(output.reply);
   if (!Array.isArray(output.items)) invalid();
+  if (scoped && output.items.length > scopeItemLimit) throw new AiTaskError('OUTPUT_INVALID', '需求表最多支持 200 项。');
   const items: RequirementsDelivery['items'] = output.items.map((value) => {
     if (!scoped) return mapRequirementItem(value, sources, false);
     // 旧版需求交付没有 scene；保留缺省，让存储层区分旧交付与明确清空。
@@ -105,10 +108,12 @@ function mapRequirementItem(value: unknown, sources: readonly SourceRef[], scope
   if (scoped && item.id !== null && (typeof item.id !== 'string' || !item.id.trim())) invalid();
   if (typeof item.text !== 'string' || !item.text.trim() || typeof item.outcome !== 'string' || (!scoped && !item.outcome.trim())) invalid();
   if (scoped && scopedFields.some((field) => typeof item[field] !== 'string')) invalid();
+  if (scoped) checkFieldLengths(item, scopeFieldLimits);
   let sourceRef: SourceRef | null = null;
   if (item.sourceRef !== null) {
     const { artifactId, locator, quote } = exact(item.sourceRef, ['artifactId', 'locator', 'quote']);
     if (typeof artifactId !== 'string' || typeof locator !== 'string' || typeof quote !== 'string' || !quote.trim()) invalid();
+    if (scoped) checkFieldLengths({ artifactId, locator, quote }, scopeSourceLimits);
     const unchangedSource = savedSource?.artifactId === artifactId && savedSource.locator === locator && savedSource.quote === quote;
     if (!unchangedSource && !sources.some((source) =>
       source.artifactId === artifactId && source.locator === locator && source.quote.includes(quote))) {
@@ -130,4 +135,13 @@ function exact(value: unknown, keys: string[]): Record<string, unknown> {
 
 function invalid(): never {
   throw new AiTaskError('OUTPUT_INVALID', 'Codex 返回的需求条目未通过结构校验。');
+}
+
+function checkFieldLengths(item: Record<string, unknown>, limits: Record<string, number>) {
+  for (const [field, limit] of Object.entries(limits)) {
+    const value = item[field];
+    if (typeof value === 'string' && value.trim().length > limit) {
+      throw new AiTaskError('OUTPUT_INVALID', `需求字段 ${field} 最多支持 ${limit} 个字符。`);
+    }
+  }
 }

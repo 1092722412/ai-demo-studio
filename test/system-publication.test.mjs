@@ -103,6 +103,71 @@ async function setup(t, { mode = 'success', output = generated, denyPublication 
       writeFile(scopedDelivery, JSON.stringify({ planDraftJson: JSON.stringify(draft), previewTargetsJson: JSON.stringify(targets), chat })) };
 }
 
+test('诊断流按项目鉴权，续读保留校验与修复，普通任务流隐藏诊断事件', async (t) => {
+  const diagnosticSecret = 'private-fixture-text-do-not-return';
+  let attempts = 0;
+  const { start, done, id, send, close, directory } = await setup(t, {
+    systemGenerationCheck: async () => attempts++ === 0
+      ? [{ rule: 'fixture', page: diagnosticSecret, reason: diagnosticSecret }] : [],
+  });
+  const task = await done(await start());
+  assert.equal(task.state, 'succeeded');
+  const base = `/api/v1/tasks/${task.taskId}`;
+  const get = async (url, code = 200) => {
+    const result = await send('GET', url);
+    assert.equal(result.statusCode, code, result.body);
+    return result.body;
+  };
+  const records = (body) => body.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
+  const url = `${base}/trace?projectId=${id}`;
+  const body = await get(url);
+  const events = records(body);
+  assert.ok(!body.includes(diagnosticSecret));
+  const spans = events.filter(({ type }) => type === 'trace.span');
+  assert.deepEqual(spans.filter(({ payload }) => payload.name === 'generation_check').map(({ payload }) => payload.state),
+    ['running', 'failed', 'running', 'succeeded']);
+  assert.ok(spans.some(({ payload }) => payload.name === 'system_repair'));
+  assert.ok(events.at(-1).payload.sourcePublished);
+  assert.deepEqual(records(await get(url + '&afterSeq=' + spans[0].seq)), events.filter(({ seq }) => seq > spans[0].seq));
+  await get(`${base}/trace?projectId=unowned-project`, 404);
+  assert.ok(!records(await get(base + '/events')).some(({ type }) => type === 'trace.span'));
+  await close();
+  const reopened = await createStudio({ dataRoot: directory });
+  try {
+    const history = await injectHttp(reopened.app, { method: 'GET', url });
+    assert.equal(history.statusCode, 200, history.body);
+    assert.deepEqual(records(history.body), events);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test('并发项目的运行轨迹互相隔离，诊断数据缺失时仍能回放历史进度', async (t) => {
+  const { start, done, id, send, repository } = await setup(t);
+  const other = (await send('POST', '/api/v1/projects', { title: '第二个合成项目', brief: '并发轨迹' })).json().data.id;
+  const [first, second] = await Promise.all([
+    start().then(done),
+    send('POST', `/api/v1/projects/${other}/messages`, { purpose: 'system', requestId: 'parallel', text: '生成合成系统' }).then(done),
+  ]);
+  for (const [owner, task] of [[id, first], [other, second]]) {
+    const response = await send('GET', `/api/v1/tasks/${task.taskId}/trace?projectId=${owner}`);
+    assert.equal(response.statusCode, 200, response.body);
+    const events = response.body.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
+    assert.ok(events.some(({ type }) => type === 'trace.span'));
+    assert.ok(events.every(({ taskId }) => taskId === task.taskId));
+  }
+  const historical = runningTask(repository, id, 't-historical-trace');
+  repository.appendEvent({ taskId: historical.id, type: 'task.started', payload: {}, createdAt: historical.createdAt });
+  repository.appendEvent({ taskId: historical.id, type: 'tool.finished', payload: { ok: false, summary: '客户原文不得返回' },
+    createdAt: historical.createdAt });
+  repository.saveTask({ ...historical, state: 'succeeded' });
+  repository.appendEvent({ taskId: historical.id, type: 'task.succeeded', payload: {}, createdAt: historical.createdAt });
+  const legacy = await send('GET', `/api/v1/tasks/${historical.id}/trace?projectId=${id}`);
+  assert.equal(legacy.statusCode, 200, legacy.body);
+  assert.match(legacy.body, /event: tool.finished/);
+  assert.doesNotMatch(legacy.body, /event: trace.span|客户原文/);
+});
+
 test('首次生成固定已保存组合，修复及后续对话沿用已发布组合', async (t) => {
   const selected = { paletteId: 'mint', styleId: 'list-detail' };
   const next = { paletteId: 'dark', styleId: 'compact-workbench' };
@@ -166,22 +231,75 @@ test('生成校验不通过时将明细交回同一 Codex 对话，通过后才�
     && entry.payload.callId.startsWith('generation-check-')).length, 2);
 });
 
-test('两轮自动修复均未通过则保留上一版及其文件', async (t) => {
+test('新问题有自己的五次修复机会，第五次仍失败时交接候选且保留已发布版本', async (t) => {
   let calls = 0;
-  const { id, start, done, seedSource, repository } = await setup(t, {
+  let resumed = false;
+  const { id, request, done, seedSource, repository, send, readTrace, setScopedDelivery } = await setup(t, {
+    scoped: true,
     systemGenerationCheck: async () => {
       calls += 1;
-      return [{ rule: 'navigation', page: '', element: 'menu', reason: '站内链接未接入组件。' }];
+      if (resumed && calls === 11) return [];
+      return calls <= 3
+        ? [{ rule: 'navigation', page: '', element: 'menu', reason: '站内链接未接入组件。' }]
+        : [{ rule: 'pagination', page: 'detail', element: 'material-list', check: 'missing-pagination',
+          reason: '物资表缺少分页。第 ' + calls + ' 次检查。' }];
     },
   });
   const oldSource = await seedSource();
   const oldPath = repository.getArtifactPath(id, oldSource).path;
   const oldBytes = await readFile(oldPath);
-  const result = await done(await start());
+  const initial = await request('GET', '/scope');
+  const confirmed = await request('PUT', '/scope', { confirm: true,
+    items: [{ text: '查看结果', system: '查询页', demonstration: '打开结果', outcome: '显示测试值' }] },
+  { 'if-match': initial.headers.etag });
+  const { editToken, items: [{ id: requirementId }] } = confirmed.json().data;
+  const draft = makePlan(id);
+  draft.source = { ...draft.source, kind: 'generated', adapterId: 'generated-local-node' };
+  draft.features[0].requirementId = requirementId;
+  await setScopedDelivery(draft, { [requirementId]: 'result' });
+  const result = await done(await request('POST', '/messages', { purpose: 'system', requestId: 'system', text: '生成', scopeToken: editToken }));
   assert.equal(result.state, 'failed');
   assert.equal(result.error.code, 'GENERATION_CHECK_FAILED');
-  assert.match(result.error.message, /menu/);
-  assert.equal(calls, 3);
+  assert.match(result.error.message, /material-list.*5/);
+  assert.equal(calls, 9);
+  const candidateId = result.result.generationHandoff.candidateArtifactId;
+  const handoff = JSON.parse(await readFile(repository.getArtifactPath(id, candidateId).path, 'utf8'));
+  assert.equal(result.phase, 'generation_handoff');
+  assert.equal(handoff.issues[0].attempts, 5);
+  assert.ok(handoff.candidate.project.body);
+  const download = await send('GET', `/api/v1/artifacts/${candidateId}/content?projectId=${id}&download=1`);
+  assert.equal(download.statusCode, 200);
+  assert.match(download.headers['content-disposition'], /attachment/);
+  assert.deepEqual(download.json(), handoff);
+  const project = (await send('GET', `/api/v1/projects/${id}`)).json().data;
+  assert.equal(project.generationHandoff.candidateArtifactId, candidateId);
+  assert.equal(repository.getProject(id).currentSourceId, oldSource);
+  assert.deepEqual(await readFile(oldPath), oldBytes);
+  resumed = true;
+  const resume = { purpose: 'system', requestId: 'resume', text: '继续修复', scopeToken: editToken,
+    generationHandoffTaskId: result.taskId };
+  const stale = await send('POST', `/api/v1/projects/${id}/messages`, { ...resume, generationHandoffTaskId: 't-missing' });
+  assert.equal(stale.statusCode, 409);
+  const accepted = await send('POST', `/api/v1/projects/${id}/messages`, resume);
+  assert.equal(accepted.statusCode, 202, accepted.body);
+  const completed = await done(accepted);
+  assert.equal(completed.state, 'succeeded');
+  assert.equal(calls, 11);
+  const lastPrompt = (await readTrace()).filter((entry) => entry.method === 'turn/start').at(-1).params.input[0].text;
+  assert.ok(lastPrompt.includes(JSON.stringify(handoff.candidate)));
+  assert.match(lastPrompt, /material-list/);
+  assert.equal((await send('GET', `/api/v1/projects/${id}`)).json().data.generationHandoff, null);
+});
+
+test('没有读取当前源码的修订被拒绝，旧源码仍可下载', async (t) => {
+  const { id, start, done, seedSource, repository } = await setup(t, { mode: 'missing-source' });
+  const oldSource = await seedSource();
+  const oldPath = repository.getArtifactPath(id, oldSource).path;
+  const oldBytes = await readFile(oldPath);
+  const result = await done(await start('discuss'));
+  assert.equal(result.state, 'failed');
+  assert.equal(result.error.code, 'SOURCE_CHECK_FAILED');
+  assert.match(result.error.message, /修改已有系统前未成功读取当前源码/);
   assert.equal(repository.getProject(id).currentSourceId, oldSource);
   assert.deepEqual(await readFile(oldPath), oldBytes);
 });
@@ -255,7 +373,7 @@ test('启用需求表的项目必须确认当前表格后才能发起系统生�
 });
 
 test('文字分析、确认、同轮方案交付及脚本覆盖校验相互衔接', async (t) => {
-  const { id, request, start, done, setScopedDelivery, repository } = await setup(t, { scoped: true });
+  const { id, request, start, done, setScopedDelivery, repository } = await setup(t, { scoped: true, mode: 'missing-receipt' });
   const analysis = await done(await start('requirements'));
   assert.equal(analysis.state, 'succeeded', JSON.stringify(analysis.error));
   const initial = await request('GET', '/scope');
@@ -278,6 +396,11 @@ test('文字分析、确认、同轮方案交付及脚本覆盖校验相互衔�
   const first = await done(await request('POST', '/messages', { purpose: 'system', requestId: 'scope-build', text: '生成', scopeToken: editToken }));
   assert.equal(first.state, 'succeeded', JSON.stringify(first.error));
   assert.equal((await request('GET', '/scope')).json().data.previewTargets[requirementId], 'result');
+  const preview = await request('POST', '/preview', {});
+  assert.equal(preview.statusCode, 200, preview.body);
+  const page = await fetch(preview.json().data.previewUrl + '/demo', { headers: { 'sec-fetch-dest': 'iframe' } });
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /id="result">测试值/);
   const initialPlan = await request('GET', '/plan');
   assert.deepEqual(initialPlan.json().data.draft, {});
   assert.deepEqual(initialPlan.json().data.proposal, draft);

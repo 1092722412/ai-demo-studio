@@ -10,6 +10,7 @@ import { strToU8, unzipSync, zipSync } from 'fflate';
 import { createArtifactService } from '../dist-server/artifacts.js';
 import { createPreviewService } from '../dist-server/preview.js';
 import { buildSystemSource } from '../dist-server/system-source.js';
+import { checkScriptInBrowser } from '../server/script-browser-check.mjs';
 import { fixture, runningTask } from '../test-support/plan-fixture.mjs';
 
 function generated(title) {
@@ -202,6 +203,172 @@ test('快速自测复制保留策略的数据，每次使用独立预览并清�
   } finally {
     await previews.close();
   }
+});
+
+test('浏览器自测等待旁白后发现下一步的短时提示标框已失效', async (t) => {
+  const ctx = await fixture(t);
+  const source = await publish(ctx, {
+    ...generated('短时提示'),
+    'page.html': '<main><button id="save">保存</button><output id="toast" hidden>保存成功</output><p id="result">已保存</p></main>',
+    'app.js': `document.getElementById('save').onclick = () => {
+      const toast = document.getElementById('toast');
+      toast.hidden = false;
+      setTimeout(() => { toast.hidden = true; }, 1500);
+    };`,
+  });
+  const previews = createPreviewService(ctx.repository);
+  t.after(() => previews.close());
+  async function run(markerTarget) {
+    const target = await previews.rehearsalTarget(ctx.id, source.id, 'keep');
+    try { return await checkScriptInBrowser(target, { preparation: { strategy: 'keep' }, plan: {
+      source: { entryFragment: '' },
+      elements: ['save', 'toast', 'result'].map((id) => ({ id, by: 'id', value: id })),
+      steps: [
+        { id: 'save', holdMs: 200, timeoutMs: 2000, actions: [{ op: 'click', target: 'save' }],
+          checks: [{ op: 'visible', target: 'toast', expected: true }] },
+        { id: 'result', holdMs: 200, timeoutMs: 1000, actions: [{ op: 'observe', target: 'result' }],
+          checks: [{ op: 'visible', target: 'result', expected: true }] },
+      ],
+      narration: [{ stepId: 'save', anchor: 'verified', text: '保存完成后继续查看列表和统计结果。' }],
+      layers: [{ type: 'box', stepId: 'result', anchor: 'verified', target: markerTarget }],
+    } }, AbortSignal.timeout(30_000)); }
+    finally { await target.close(); }
+  }
+  const outcome = await run('toast');
+  assert.equal(outcome.code, 'STEP_FAILED', JSON.stringify(outcome));
+  assert.equal(outcome.stepId, 'result');
+  assert.deepEqual(outcome.checks.map(({ target, op, actual }) => [target, op, actual]),
+    [['toast', 'annotation', '目标不可见']]);
+  assert.deepEqual(await run('result'), { ok: true });
+});
+
+test('隔离浏览器用真实输入加载、保存并刷新，遮挡时返回目标原因', async (t) => {
+  const ctx = await fixture(t);
+  const source = await publish(ctx, {
+    ...generated('脚本隔离预检'),
+    'page.html': `<main><input id="order" list="orders"><datalist id="orders"><option value="AZ-0003"></datalist>
+      <button id="load">加载明细</button><section id="detail" hidden><input id="quantity" inputmode="numeric">
+      <button id="save">保存</button></section><output id="result"></output><input id="notes">
+      <button id="bad-request">提交无效请求</button><button id="blocked">不可点击</button><aside id="overlay"></aside></main>`,
+    'style.css': '#blocked { position:fixed;left:20px;bottom:20px } #overlay { position:fixed;left:0;bottom:0;width:200px;height:90px;background:white }',
+    'app.js': `
+      const find = (id) => document.getElementById(id);
+      const token = document.querySelector('meta[name="demo-token"]').content;
+      const headers = { 'X-Demo-Token': token, 'Content-Type': 'application/json' };
+      const state = () => fetch('/api/state', { headers }).then(response => response.json());
+      let typed = false;
+      find('order').addEventListener('keydown', event => { if (event.isTrusted && event.key === '3') typed = true; });
+      find('load').onclick = async event => {
+        if (!typed || !event.isTrusted || find('order').value !== 'AZ-0003') return;
+        find('detail').hidden = false;
+        find('result').textContent = '已安装 ' + (await state()).quantity;
+      };
+      find('save').onclick = async event => {
+        if (!event.isTrusted) return;
+        const quantity = find('quantity').value;
+        if (!/^\\d+$/.test(quantity)) {
+          find('result').textContent = '安装数量必须为非负整数，累计仍为 ' + (await state()).quantity;
+          return;
+        }
+        const installed = (await state()).quantity;
+        if (Number(quantity) > 20 - installed) {
+          find('result').textContent = '不能超过剩余 ' + (20 - installed);
+          return;
+        }
+        const response = await fetch('/api/state', { method: 'PUT', headers, body: JSON.stringify({ quantity: installed + Number(quantity) }) });
+        if (response.ok) find('result').textContent = '保存成功';
+      };
+      find('bad-request').onclick = async () => {
+        find('result').textContent = '已点击';
+        const response = await fetch('/api/state');
+        find('result').textContent = 'HTTP ' + response.status;
+      };`,
+    'seed/state.json': '{"quantity":0}',
+  });
+  const previews = createPreviewService(ctx.repository);
+  t.after(() => previews.close());
+  const current = await previews.recordingTarget(ctx.id, source.id);
+  await writeFile(current.data.statePath, '{"quantity":99}');
+  await current.close();
+  const input = {
+    preparation: { mode: 'projectData', strategy: 'seed' },
+    plan: {
+      source: { entryFragment: '' },
+      elements: ['order', 'load', 'quantity', 'save', 'result', 'notes', 'blocked', 'bad-request'].map((id) => ({ id, by: 'id', value: id })),
+      steps: [
+        { id: 'load-order', timeoutMs: 3000, actions: [{ op: 'replaceAscii', target: 'order', text: 'AZ-0003' },
+          { op: 'click', target: 'load' }], checks: [{ op: 'contains', target: 'result', expected: '已安装 0' }] },
+        { id: 'save-quantity', timeoutMs: 3000, actions: [{ op: 'replaceAscii', target: 'quantity', text: '12' },
+          { op: 'click', target: 'save' }], checks: [{ op: 'contains', target: 'result', expected: '保存成功' }] },
+        { id: 'reject-over-limit', timeoutMs: 3000, actions: [{ op: 'replaceAscii', target: 'quantity', text: '20' },
+          { op: 'click', target: 'save' }], checks: [{ op: 'contains', target: 'result', expected: '不能超过剩余 8' }] },
+        { id: 'reject-decimal', timeoutMs: 3000, actions: [{ op: 'replaceAscii', target: 'quantity', text: '2.5' },
+          { op: 'click', target: 'save' }], checks: [{ op: 'contains', target: 'result', expected: '安装数量必须为非负整数，累计仍为 12' }] },
+        { id: 'save-zero', timeoutMs: 3000, actions: [{ op: 'replaceAscii', target: 'quantity', text: '0' },
+          { op: 'click', target: 'save' }], checks: [{ op: 'contains', target: 'result', expected: '保存成功' }] },
+        { id: 'reload-order', timeoutMs: 3000, actions: [{ op: 'refresh', target: 'result' },
+          { op: 'replaceAscii', target: 'order', text: 'AZ-0003' }, { op: 'click', target: 'load' }],
+          checks: [{ op: 'contains', target: 'result', expected: '已安装 12' }] },
+      ],
+    },
+  };
+  const run = async (value, onStep) => {
+    const target = await previews.rehearsalTarget(ctx.id, source.id, value.preparation.strategy);
+    try { return await checkScriptInBrowser(target, value, AbortSignal.timeout(35_000), onStep); }
+    finally { await target.close(); }
+  };
+  let stepId;
+  let missedReads = 0;
+  let holdObservation = false;
+  let focusDelay = 0;
+  const fetchRequest = globalThis.fetch;
+  const nativeFetch = t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (stepId === 'save-zero' && url.pathname === '/__studio_record/worker' && JSON.parse(options.body).locator?.value === 'quantity') {
+      if (missedReads < 2 || holdObservation) {
+        missedReads++;
+        return Promise.resolve(Response.json(null));
+      }
+      if (!focusDelay) return fetchRequest(url, options).then(async (response) => {
+        const observation = await response.json();
+        if (observation?.state?.focused) {
+          focusDelay++;
+          observation.state.focused = false;
+        }
+        return Response.json(observation, { status: response.status });
+      });
+    }
+    return fetchRequest(url, options);
+  });
+  try {
+    assert.deepEqual(await run(input, (id) => { stepId = id; }), { ok: true });
+    assert.equal(missedReads, 2);
+    assert.equal(focusDelay, 1);
+    holdObservation = true;
+    const stalled = await run({ ...input, plan: { ...input.plan, steps: input.plan.steps.map((step) =>
+      step.id === 'save-zero' ? { ...step, timeoutMs: 200 } : step) } }, (id) => { stepId = id; });
+    assert.equal(stalled.code, 'PREFLIGHT_UNAVAILABLE', JSON.stringify(stalled));
+    assert.equal(stalled.stepId, 'save-zero');
+    assert.equal(stalled.checks[0].actual, '观察响应超时');
+  }
+  finally { nativeFetch.mock.restore(); }
+  const ascii = Array.from({ length: 95 }, (_, index) => String.fromCharCode(32 + index)).join('');
+  assert.deepEqual(await run({ ...input, plan: { ...input.plan, steps: [{ id: 'ascii', timeoutMs: 2000,
+    actions: [{ op: 'replaceAscii', target: 'notes', text: ascii }], checks: [{ op: 'value', target: 'notes', expected: ascii }] }] } }), { ok: true });
+  const blocked = await run({ ...input, plan: { ...input.plan, steps: [{ id: 'blocked', timeoutMs: 1000,
+    actions: [{ op: 'click', target: 'blocked' }], checks: [] }] } });
+  assert.equal(blocked.stepId, 'blocked', JSON.stringify(blocked));
+  assert.match(blocked.checks[0].actual, /遮挡/);
+  const annotation = await run({ ...input, plan: { ...input.plan,
+    layers: [{ type: 'box', stepId: 'marker', target: 'blocked', anchor: 'verified' }],
+    steps: [{ id: 'marker', timeoutMs: 1000, actions: [{ op: 'observe', target: 'result' }], checks: [] }] } });
+  assert.equal(annotation.stepId, 'marker', JSON.stringify(annotation));
+  assert.equal(annotation.checks[0].op, 'annotation');
+  const rejected = await run({ ...input, plan: { ...input.plan, steps: [{ id: 'bad-request', timeoutMs: 800,
+    actions: [{ op: 'click', target: 'bad-request' }], checks: [{ op: 'contains', target: 'result', expected: '保存成功' }] }] } });
+  assert.equal(rejected.stepId, 'bad-request', JSON.stringify(rejected));
+  assert.equal(rejected.checks[0].actual, 'HTTP 403', JSON.stringify(rejected));
+  assert.match(rejected.message, /GET \/api\/state HTTP 403/);
+  assert.equal(await readFile(current.data.statePath, 'utf8'), '{"quantity":99}');
 });
 
 test('自定义录制域名只在当前观察会话内被接受', async (t) => {

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
-import { Download, Film, FileText, FolderArchive, FolderOpen, Play, SlidersHorizontal, Video } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import type { FormEvent, ReactNode, RefObject } from 'react';
+import { Download, Film, FileText, FolderArchive, FolderOpen, Play, SlidersHorizontal, Video, X } from 'lucide-react';
 import { api, ApiError, artifactContentUrl } from './api';
 import { demoUiPresetLabel } from '../shared/demo-ui-presets.mjs';
-import type { CaptureArtifact, MediaArtifact, Project, RenderStyle, Review, Task } from './api';
+import type { CaptureArtifact, MediaArtifact, Playback, Project, RenderStyle, Review, Task } from './api';
 
 type Props = {
   project: Project;
@@ -16,30 +17,34 @@ type Props = {
   hasPlan: boolean;
   scriptId?: string;
   showReview: boolean;
-  showDelivery: boolean;
+  reviewEmptyAction: ReactNode;
+  deliveryDrawer: RefObject<HTMLDialogElement | null>;
+  deliveryOpen: boolean;
+  onDeliveryClose: () => void;
+  refresh: number;
+  onPlayback: (value: Playback | null) => void;
+  reviewSeek: Playback | null;
 };
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : '后期或审片请求失败。';
-const reviewLabels = { comment: '评论', accepted: '通过', changes_requested: '要求修改' };
-
-function timeLabel(timeMs: number) {
-  const seconds = Math.floor(timeMs / 1000);
-  return [Math.floor(seconds / 60), seconds % 60].map((number) => String(number).padStart(2, '0')).join(':') +
-    '.' + String(timeMs % 1000).padStart(3, '0');
-}
 
 export function MediaPanel({
-  project, hidden, busy, task, captures, startTask, onReviewed, hasPlan, scriptId, showReview, showDelivery,
+  project, hidden, busy, task, captures, startTask, onReviewed, hasPlan, scriptId, showReview, reviewEmptyAction,
+  deliveryDrawer, deliveryOpen, onDeliveryClose, refresh, onPlayback, reviewSeek,
 }: Props) {
   const { id, currentSourceId, currentVideoId, latestRenderTaskId, updatedAt, stage } = project;
   const [artifacts, setArtifacts] = useState<MediaArtifact[]>([]);
   const [lastRender, setLastRender] = useState<Task | null>(null);
   const [captureId, setCaptureId] = useState('');
   const [loadError, setLoadError] = useState('');
+  const [retryError, setRetryError] = useState('');
+  const retryRequest = useRef<{ taskId: string; requestId: string } | null>(null);
   const [loading, setLoading] = useState(true);
+  const player = useRef<HTMLVideoElement>(null);
   const renderDone = task?.kind === 'render' && task.endedAt ? task.taskId : null;
+  const artifactTaskDone = task?.endedAt && ['script', 'record', 'render'].includes(task.kind) ? task.taskId : null;
   useEffect(() => {
-    if (hidden) return;
+    if (hidden && !deliveryOpen) return;
     let alive = true;
     setLoading(true);
     setLoadError('');
@@ -47,14 +52,14 @@ export function MediaPanel({
       .catch((error) => { if (alive) setLoadError(errorText(error)); })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [id, hidden, currentVideoId, updatedAt, renderDone]);
+  }, [id, hidden, deliveryOpen, currentVideoId, updatedAt, artifactTaskDone, refresh]);
   useEffect(() => {
     if (hidden || !latestRenderTaskId) return;
     let alive = true;
     void api.getTask(latestRenderTaskId).then((latest) => { if (alive) setLastRender(latest); })
       .catch((error) => { if (alive) setLoadError(errorText(error)); });
     return () => { alive = false; };
-  }, [id, hidden, latestRenderTaskId, renderDone]);
+  }, [id, hidden, latestRenderTaskId, renderDone, refresh]);
 
   const available = artifacts.filter(({ state }) => state === 'available');
   const current = available.find((item) => item.id === currentVideoId && item.kind === 'video');
@@ -65,7 +70,21 @@ export function MediaPanel({
   const capture = complete.find((item) => item.metadata?.captureArtifactId === captureId) ?? complete[0];
   const raw = available.find((item) => item.id === current?.metadata?.rawArtifactId && item.kind === 'capture') ?? capture;
   const script = available.find((item) => item.id === scriptId) ?? available.find((item) => item.kind === 'script');
-  const priorFailure = lastRender?.taskId !== task?.taskId && lastRender?.error;
+  const rawState = captures.find((item) => item.id === current?.metadata?.rawArtifactId) ?? captures[0];
+  const unavailable = (artifact: CaptureArtifact | undefined, pending: string) =>
+    artifact?.state === 'missing' ? '文件缺失' : artifact?.state === 'partial' ? '未完成' : pending;
+  const failedRender = task?.kind === 'render' ? task : lastRender;
+  const priorFailure = failedRender?.error;
+  async function retryRender() {
+    if (busy || !failedRender?.canRetryCaptureRender) return;
+    const taskId = failedRender.taskId;
+    const requestId = retryRequest.current?.taskId === taskId ? retryRequest.current.requestId : crypto.randomUUID();
+    retryRequest.current = { taskId, requestId };
+    setRetryError('');
+    try {
+      await startTask(() => api.startRender(id, { requestId, retryRenderTaskId: taskId }));
+    } catch (reason) { setRetryError(errorText(reason)); }
+  }
   const link = (artifactId: string) => artifactContentUrl(id, artifactId, true);
   const renderOptions = capture?.metadata?.captureArtifactId && <>
     {complete.length > 1 && <label>原片
@@ -80,39 +99,55 @@ export function MediaPanel({
   </>;
   const playerProps = { projectId: id, hidden: hidden || !showReview, busy, startTask, rawId: raw?.id, renderOptions };
   const deliveries = [
-    { title: '系统源码', label: '下载系统源码', pending: '待发布', Icon: FolderArchive, artifactId: source?.id, url: source && link(source.id) },
+    { title: '系统源码', label: '下载系统源码', pending: unavailable(artifacts.find((item) => item.id === currentSourceId), '待发布'),
+      Icon: FolderArchive, artifactId: source?.id, url: source && link(source.id) },
     { title: '演示方案', label: '下载演示方案', pending: '待保存', Icon: FileText,
       artifactId: undefined, url: hasPlan ? `/api/v1/projects/${encodeURIComponent(id)}/plan?download=1` : undefined },
     { title: '执行脚本包', label: script?.id === scriptId ? '下载执行脚本包' : '下载已有执行脚本包',
-      pending: '待生成', Icon: FolderArchive, artifactId: script?.id, url: script && link(script.id) },
-    { title: '原始录屏', label: '下载原始录屏', pending: '完整原片待就绪', Icon: Video, artifactId: raw?.id, url: raw && link(raw.id) },
-    { title: '当前成片', label: '下载当前成片', pending: '待生成', Icon: Film, artifactId: current?.id, url: current && link(current.id) },
+      pending: unavailable(artifacts.find((item) => item.kind === 'script'), '待生成'),
+      status: script && script.id !== scriptId ? '已有旧版' : undefined,
+      Icon: FolderArchive, artifactId: script?.id, url: script && link(script.id) },
+    { title: '原始录屏', label: '下载原始录屏', pending: unavailable(rawState, '完整原片待就绪'),
+      Icon: Video, artifactId: raw?.id, url: raw && link(raw.id) },
+    { title: '当前成片', label: '下载当前成片', pending: unavailable(artifacts.find((item) => item.id === currentVideoId), '待生成'),
+      Icon: Film, artifactId: current?.id, url: current && link(current.id) },
   ];
   if (bundle) deliveries.push({ title: 'HyperFrames 工程', label: '下载 HyperFrames 工程', pending: '',
     Icon: FolderArchive, artifactId: bundle.id, url: link(bundle.id) });
 
   return <>
-    <div id="handoff-panel-review" role="tabpanel" aria-labelledby="handoff-tab-review" hidden={!showReview}>
+    <section id="handoff-review" role="region" aria-labelledby="handoff-tab-review" tabIndex={0} hidden={!showReview}>
       {loadError && <p className="notice" role="alert">{loadError}</p>}
-      {priorFailure && <p className="notice" role="alert">上次后期制作未完成。{priorFailure.message}</p>}
+      {priorFailure && !busy && <div className="notice">
+        <span role="alert">上次后期制作未完成。{priorFailure.message}</span>
+        {failedRender?.canRetryCaptureRender && <button type="button" className="button secondary" onClick={() => void retryRender()}>用原片重试渲染</button>}
+      </div>}
+      {retryError && <p className="notice" role="alert">{retryError}</p>}
       {current ? <VideoReview key={current.id} video={current} stage={stage} onReviewed={onReviewed}
-        canEdit={Boolean(bundle)} {...playerProps} /> : <ReviewPlayer {...playerProps}>
+        canEdit={Boolean(bundle)} player={player} onPlayback={onPlayback} reviewSeek={reviewSeek} {...playerProps} /> : <ReviewPlayer {...playerProps}>
         <div className="review-empty">
           <Film size={32} aria-hidden="true" />
           <p>{loading ? '正在读取成片…' : currentVideoId ? '当前成片文件暂不可用。' : '待生成成片。'}</p>
+          {!loading && reviewEmptyAction}
         </div>
       </ReviewPlayer>}
-    </div>
-    <div id="handoff-panel-delivery" role="tabpanel" aria-labelledby="handoff-tab-delivery" hidden={!showDelivery}>
+    </section>
+    {createPortal(<dialog ref={deliveryDrawer} onClose={onDeliveryClose} id="handoff-delivery" className="delivery-drawer" aria-labelledby="delivery-heading">
+      <div className="delivery-drawer-head">
+        <h2 id="delivery-heading">项目成果</h2>
+        <button type="button" className="button secondary delivery-close" aria-label="关闭项目成果" autoFocus
+          onClick={() => deliveryDrawer.current?.close()}><X size={19} aria-hidden="true" /></button>
+      </div>
       {loadError && <p className="notice" role="alert">{loadError}</p>}
-      <ul className="delivery-links">{deliveries.map(({ title, label, pending, artifactId, url, Icon }) => <li className="panel" key={title}>
-        <Icon size={21} aria-hidden="true" />
-        <strong>{title}</strong>
+      <ul className="delivery-links">{deliveries.map(({ title, label, pending, status, artifactId, url, Icon }) => <li key={title}>
+        <div className="delivery-item-title"><Icon size={18} aria-hidden="true" /><strong>{title}</strong>
+          {status && <small>{status}</small>}
+        </div>
         {artifactId && artifactId === source?.id && project.sourceUiPreset && <small>已发布风格　{demoUiPresetLabel(project.sourceUiPreset)}</small>}
         {url ? <DeliveryActions key={url} title={title} label={label} url={url} projectId={id} artifactId={artifactId} />
           : <small>{loading ? '读取中…' : pending}</small>}
       </li>)}</ul>
-    </div>
+    </dialog>, document.body)}
   </>;
 }
 
@@ -144,8 +179,8 @@ type PlayerProps = {
   projectId: string; hidden: boolean; busy: boolean; startTask: Props['startTask']; rawId?: string; renderOptions: ReactNode;
 };
 
-function ReviewPlayer({ projectId, videoId, hidden, busy, startTask, rawId, renderOptions, status, canEdit, children }: PlayerProps & {
-  videoId?: string; status?: string; canEdit?: boolean; children: ReactNode;
+function ReviewPlayer({ projectId, videoId, hidden, busy, startTask, rawId, renderOptions, status, canEdit, children, approval }: PlayerProps & {
+  videoId?: string; status?: string; canEdit?: boolean; children: ReactNode; approval?: ReactNode;
 }) {
   const [url, setUrl] = useState('');
   const [opening, setOpening] = useState(false);
@@ -222,13 +257,14 @@ function ReviewPlayer({ projectId, videoId, hidden, busy, startTask, rawId, rend
         sandbox="allow-scripts allow-forms allow-same-origin" referrerPolicy="no-referrer" allow="fullscreen" />}
     </div>
     {children}
-    {(rawId || renderOptions) && <div className="review-player-foot">
+    {(rawId || renderOptions || approval) && <div className="review-player-foot">
       {rawId && <button type="button" className="button secondary" aria-expanded={utility === 'raw'}
         onClick={() => setUtility(utility === 'raw' ? null : 'raw')}>
         <Play size={15} aria-hidden="true" />查看原片
       </button>}
       {renderOptions && <button type="button" className="button secondary" aria-expanded={utility === 'render'}
         onClick={() => setUtility(utility === 'render' ? null : 'render')}>使用原片重新渲染</button>}
+      {approval}
     </div>}
     {rawId && <div className="review-utility" hidden={utility !== 'raw'}>
       <video ref={rawPlayer} controls preload="none" aria-label="审片原片" src={artifactContentUrl(projectId, rawId)} />
@@ -237,42 +273,76 @@ function ReviewPlayer({ projectId, videoId, hidden, busy, startTask, rawId, rend
   </section>;
 }
 
-function VideoReview({ video, stage, onReviewed, canEdit, ...playerProps }: PlayerProps & {
+function VideoReview({ video, stage, onReviewed, canEdit, player, onPlayback, reviewSeek, ...playerProps }: PlayerProps & {
   video: MediaArtifact; stage: string; onReviewed: () => Promise<void>; canEdit: boolean;
+  player: RefObject<HTMLVideoElement | null>; onPlayback: Props['onPlayback']; reviewSeek: Playback | null;
 }) {
   const { projectId, busy, hidden } = playerProps;
-  const player = useRef<HTMLVideoElement>(null);
-  const [reviews, setReviews] = useState<Review[]>([]);
-  const [comment, setComment] = useState('');
-  const [position, setPosition] = useState(0);
+  const [decision, setDecision] = useState<Review['decision']>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const appliedSeek = useRef<Playback | null>(null);
+  const durationMs = video.metadata?.durationMs;
+
   useEffect(() => {
     let alive = true;
-    void api.listReviews(projectId, video.id).then((items) => { if (alive) setReviews(items); })
-      .catch((reason) => { if (alive) setError(errorText(reason)); })
-      .finally(() => { if (alive) setLoading(false); });
+    void api.listReviews(projectId, video.id).then((items) => {
+      if (alive) setDecision(items.find(({ decision }) => decision !== 'comment')?.decision);
+    }).catch(() => {});
     return () => { alive = false; };
-  }, [projectId, video.id]);
-  useEffect(() => { if (hidden) player.current?.pause(); }, [hidden]);
-  const decision = reviews.find((item) => item.decision !== 'comment')?.decision;
-  const status = decision === 'changes_requested' ? '待修改'
-    : decision === 'accepted' || stage === 'delivered' ? '已通过' : '待审片';
+  }, [projectId, video.id, stage]);
 
-  function getPosition() {
-    const seconds = player.current?.currentTime ?? 0;
-    return Math.max(0, Math.min(Math.round(seconds * 1000), Math.floor(video.metadata?.durationMs ?? Number.MAX_SAFE_INTEGER)));
-  }
-  async function review(decision: Review['decision']) {
+  useEffect(() => {
+    const element = player.current;
+    if (!element) return;
+    if (hidden) {
+      element.pause();
+      return;
+    }
+    function reportPosition() {
+      if (!element || element.readyState < HTMLMediaElement.HAVE_METADATA || typeof durationMs !== 'number') return;
+      const timeMs = Math.min(Math.floor(durationMs), Math.max(0, Math.round(element.currentTime * 1000)));
+      onPlayback({ videoArtifactId: video.id, timeMs });
+    }
+    element.addEventListener('loadedmetadata', reportPosition);
+    element.addEventListener('timeupdate', reportPosition);
+    reportPosition();
+    return () => {
+      element.removeEventListener('loadedmetadata', reportPosition);
+      element.removeEventListener('timeupdate', reportPosition);
+      onPlayback(null);
+    };
+  }, [durationMs, hidden, onPlayback, player, video.id]);
+
+  useEffect(() => {
+    const element = player.current;
+    if (!element || hidden || !reviewSeek || reviewSeek.videoArtifactId !== video.id || appliedSeek.current === reviewSeek) return;
+    const position = reviewSeek;
+    function seek(element: HTMLVideoElement) {
+      element.currentTime = position.timeMs / 1000;
+      appliedSeek.current = position;
+      element.focus({ preventScroll: true });
+      element.scrollIntoView({ block: 'nearest' });
+    }
+    if (element.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      seek(element);
+      return;
+    }
+    const onMetadata = () => seek(element);
+    element.addEventListener('loadedmetadata', onMetadata, { once: true });
+    return () => element.removeEventListener('loadedmetadata', onMetadata);
+  }, [hidden, player, reviewSeek, video.id]);
+
+  const reviewDecision = decision ?? (stage === 'delivered' ? 'accepted' : undefined);
+  const status = reviewDecision === 'accepted' ? '已通过' : reviewDecision === 'changes_requested' ? '待修改' : '待审片';
+
+  async function acceptVideo() {
     setSaving(true);
     setError('');
     try {
-      const item = await api.saveReview(projectId, { videoArtifactId: video.id, decision, comment,
-        timeMs: decision === 'accepted' ? null : getPosition() });
-      setReviews((prior) => [item, ...prior.filter(({ id }) => id !== item.id)]);
-      setComment('');
-      if (decision !== 'comment') await onReviewed();
+      const saved = await api.saveReview(projectId, { videoArtifactId: video.id, decision: 'accepted', comment: '', timeMs: null });
+      setDecision(saved.decision);
+      await onReviewed();
     } catch (reason) {
       setError(errorText(reason));
     } finally {
@@ -280,46 +350,14 @@ function VideoReview({ video, stage, onReviewed, canEdit, ...playerProps }: Play
     }
   }
 
-  return <div className="review-grid">
-    <ReviewPlayer {...playerProps} videoId={video.id} status={status} canEdit={canEdit}>
-      <div className="review-screen">
-        <video ref={player} controls preload="metadata" aria-label="当前成片" src={artifactContentUrl(projectId, video.id)}
-          onTimeUpdate={() => setPosition(getPosition())} />
-      </div>
-    </ReviewPlayer>
-    <section className="panel review-comments" aria-labelledby="review-comments-title">
-      <div className="review-card-head">
-        <div className="handoff-card-heading">
-          <h2 id="review-comments-title">审片意见</h2>
-          {!loading && <small>{reviews.length} 条</small>}
-        </div>
-      </div>
-      {reviews.length > 0 ? <ul className="review-list">{reviews.map(({ id, timeMs, decision, comment }) => <li key={id}>
-        {timeMs !== null && <button className="review-time" type="button" aria-label={`跳转到 ${timeLabel(timeMs)}`} onClick={() => {
-          if (player.current) player.current.currentTime = timeMs / 1000;
-        }}>{timeLabel(timeMs)}</button>}
-        <div>
-          {decision !== 'comment' && <strong>{reviewLabels[decision]}</strong>}
-          {comment && <p>{comment}</p>}
-        </div>
-      </li>)}</ul> : <p className="review-list-empty">{loading ? '正在读取审片意见…' : '暂无审片意见'}</p>}
-      <form className="review-compose" onSubmit={(event) => { event.preventDefault(); void review('comment'); }}>
-        <div className="review-compose-fields">
-          <label htmlFor="video-comment">在 <span>{timeLabel(position)}</span> 添加评论</label>
-          <textarea id="video-comment" maxLength={4000} rows={3} value={comment} placeholder="输入审片意见…"
-            onChange={(event) => setComment(event.target.value)} />
-          {error && <p role="alert">{error}</p>}
-          <button type="submit" className="button secondary" disabled={saving || !comment.trim()}>添加评论</button>
-        </div>
-        <div className="review-decisions">
-          <button type="button" className="button secondary" disabled={saving || !comment.trim()}
-            onClick={() => void review('changes_requested')}>要求修改</button>
-          <button type="button" className="button primary" disabled={busy || saving || status === '已通过'}
-            onClick={() => void review('accepted')}>通过当前成片</button>
-        </div>
-      </form>
-    </section>
-  </div>;
+  return <ReviewPlayer {...playerProps} videoId={video.id} status={status} canEdit={canEdit}
+    approval={<button type="button" className="button primary review-approve" disabled={busy || saving || status === '已通过'}
+      onClick={() => void acceptVideo()}>通过当前成片</button>}>
+    {error && <p className="notice review-editor-error" role="alert">{error}</p>}
+    <div className="review-screen">
+      <video ref={player} controls preload="metadata" aria-label="当前成片" src={artifactContentUrl(projectId, video.id)} />
+    </div>
+  </ReviewPlayer>;
 }
 
 type CaptureStyles = {

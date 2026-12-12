@@ -2,6 +2,7 @@ import { catalog, parseDemoUiPreset, parseDemoUiSnapshot, type DemoUiSnapshot } 
 import type { ProjectRecord, StudioRepository } from './store/repository.js';
 
 export const demoUiPresetScope = 'demo-ui-preset';
+export const projectTemplateScope = (id: string) => 'project-template:' + id;
 
 export function savedDemoUiPreset(values: unknown) {
   return parseDemoUiPreset(values) ?? { ...catalog.defaults };
@@ -12,5 +13,6 @@ export function resolveDemoUiSnapshot(repository: StudioRepository, project: Pro
     const source = repository.getArtifact(project.currentSourceId, project.id);
     return parseDemoUiSnapshot((source?.metadata as { uiPreset?: unknown } | null)?.uiPreset);
   }
-  return { version: 1, ...savedDemoUiPreset(repository.getSettings(demoUiPresetScope)?.values) };
+  const template = repository.getSettings(projectTemplateScope(project.id))?.values as { uiPreset?: unknown } | undefined;
+  return { version: 1, ...(parseDemoUiPreset(template?.uiPreset) ?? savedDemoUiPreset(repository.getSettings(demoUiPresetScope)?.values)) };
 }

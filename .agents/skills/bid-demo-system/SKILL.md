@@ -53,6 +53,68 @@ description: 根据技术规范、评分标准和已确认的实施计划，搭�
 - `list-detail` 适用时，把列表和详情放进 `data-demo-split`。`card-list` 适合展示记录摘要，容器使用唯一 ID 和 `data-studio-cards`，初始化 `DemoUI.cardPagination(container, { pageSize: 5 })`，通过 `setItems(items)` 提交互不重复的 `article` 或 `li` 节点。宽列台账、查询结果和差异对照需要逐列比较时继续使用原生表格和表格分页。
 - 业务专用 CSS 可使用预设的 `--demo-canvas`、`--demo-surface`、`--demo-ink`、`--demo-muted`、`--demo-line`、`--demo-accent`、`--demo-on-accent`、`--demo-soft`、`--demo-focus`、`--demo-success`、`--demo-warning`、`--demo-danger`。导航位置、分页显示及按钮形态由固定样式提供。`uiPreset` 为空时沿用已有系统的外观和本节前述组件约定。
 
+#### 按页面用途组织内容
+
+先按当前页面的任务选择结构，再套用本轮配色和预设。字段名、分组标题和差异分类取自实际场景。沿用所在项目已有的稳定页面和操作 ID。
+
+查询页只有一至两个短输入或下拉字段时，在筛选区加 `data-demo-query="compact"`。短表单整体收窄，字段仍遵循等宽和自动换行规则。字段较多时沿用常规筛选区。以下是策略配置查询的表单结构，加载选项并绑定提交事件后使用。
+
+```html
+<form id="config-form" data-demo-filters data-demo-query="compact">
+  <label data-demo-filter-field>设备<select id="config-device" name="device"></select></label>
+  <label data-demo-filter-field>配置类别<select id="config-category" name="category">
+    <option value="bgp">BGP 全局配置</option>
+  </select></label>
+  <div data-demo-filter-actions>
+    <button id="config-query" type="submit" data-demo-primary>查询</button>
+  </div>
+</form>
+```
+
+对比页先确定两组比较对象，每组使用带 `legend` 的 `fieldset`，其中各自包含一个符合筛选规则的 `data-demo-filters`。两组共用一个表单。把比对模板等共用条件和主按钮放在分组下方的紧凑筛选区。查询成功后，在结果表前更新并显示 `data-demo-compare-summary`，例如仅基准侧存在、仅目标侧存在、两侧值不同。摘要数量、表格行和条数都取自本次结果。表格仍使用原生表格和组件分页，行内详情用 `data-demo-secondary`。
+
+```html
+<form id="compare-form">
+  <div data-demo-compare-sides>
+    <fieldset data-demo-surface>
+      <legend>基准端</legend>
+      <div data-demo-filters>
+        <label data-demo-filter-field>设备<select id="base-device" name="baseDevice"></select></label>
+        <label data-demo-filter-field>快照<select id="base-snapshot" name="baseSnapshot"></select></label>
+      </div>
+    </fieldset>
+    <fieldset data-demo-surface>
+      <legend>目标端</legend>
+      <div data-demo-filters>
+        <label data-demo-filter-field>设备<select id="target-device" name="targetDevice"></select></label>
+        <label data-demo-filter-field>快照<select id="target-snapshot" name="targetSnapshot"></select></label>
+      </div>
+    </fieldset>
+  </div>
+  <div data-demo-filters data-demo-query="compact">
+    <label data-demo-filter-field>比对模板<select id="compare-template" name="template">
+      <option value="policy">路由策略</option>
+    </select></label>
+    <div data-demo-filter-actions>
+      <button id="compare-run" type="submit" data-demo-primary>执行对比</button>
+    </div>
+  </div>
+</form>
+<section id="compare-results" aria-label="对比结果" hidden>
+  <p data-demo-compare-summary role="status">
+    <span>仅基准侧存在 <strong id="base-only-count"></strong></span>
+    <span>仅目标侧存在 <strong id="target-only-count"></strong></span>
+    <span>两侧值不同 <strong id="changed-count"></strong></span>
+  </p>
+  <div data-demo-table>
+    <table id="compare-table">
+      <thead><tr><th scope="col">差异类型</th><th scope="col">配置项</th><th scope="col">基准值</th><th scope="col">目标值</th><th scope="col">操作</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+```
+
 ## 业务接口交互
 
 - 新生成版本和更新版本的 `project.mockPagesJson` 填序列化的 JSON 数组。多页面的 `page` 是对应 `data-studio-panel` 的 HTML `id`，单页面使用 `main` 的 `id`。每项形如 `{"page":"metrics","enter":[...],"actions":[{"button":"query-metrics","routes":[...]}]}`。每个主要按钮指定页面内已有的 HTML `id`，包含查询、保存等可演示操作。进入页面仅声明 GET，两个阶段都要有请求，操作阶段至少新增一条初始化阶段未使用的路径。

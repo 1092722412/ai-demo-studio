@@ -146,9 +146,31 @@ test('一批补充只发起一次分析，按原编号更新条目并保留未�
     await waitFor(() => repository.getTask(failedId)?.state === 'failed');
     assert.equal(repository.getTask(failedId).error.code, 'OUTPUT_INVALID');
     assert.deepEqual((await read()).items, after.items);
+    assert.equal((await read()).retryScopeTaskId, failedId);
+    const snapshot = repository.getScope(project.id);
+    repository.saveScope(project.id, { ...snapshot, items: snapshot.items.map((row) =>
+      row.id === 'r-third' ? { ...row, question: '更新后的问题？' } : row) });
+    assert.equal((await read()).retryScopeTaskId, null);
+    assert.equal((await send({ requestId: 'scope-changed', retryScopeTaskId: failedId })).statusCode, 409);
+    repository.saveScope(project.id, snapshot);
+    const retry = () => send({ requestId: 'retry', retryScopeTaskId: failedId });
+    const recovered = await retry();
+    assert.equal(recovered.statusCode, 202, recovered.body);
+    await waitFor(() => repository.getTask(recovered.json().data.taskId)?.state === 'succeeded');
+    assert.equal((await retry()).json().data.taskId, recovered.json().data.taskId);
+    assert.equal(calls, 3);
+    assert.equal((await read()).retryScopeTaskId, null);
+    assert.equal((await send({ requestId: 'stale', retryScopeTaskId: failedId })).statusCode, 409);
   }, async (input) => {
     calls++;
-    if (calls > 1) return { ...result, delivery: { kind: 'requirements', items: [] } };
+    if (calls === 2) return { ...result, delivery: { kind: 'requirements', items: [] } };
+    if (calls === 3) {
+      assert.deepEqual(input.scopeItemIds, ['r-third']);
+      assert.match(input.context.messages.at(-1).text, /补充第三项/);
+      return { ...result, delivery: { kind: 'requirements', items: [{
+        id: 'r-third', text: '需求 3', system: '功能', demonstration: '操作', outcome: '结果', question: '',
+      }] } };
+    }
     assert.deepEqual(input.scopeItemIds, ['r-first', 'r-second']);
     assert.match(input.context.messages.at(-1).text, /采纳建议[\s\S]+自定义回复/);
     return { ...result, delivery: { kind: 'requirements', items: input.scopeItemIds.map((id, index) => ({

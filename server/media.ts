@@ -14,6 +14,12 @@ export const activeMediaStates = new Set(['queued', 'running', 'waiting_input', 
 const now = () => new Date().toISOString();
 const internalRequest = (captureArtifactId: string) => 'media:' + captureArtifactId;
 export const isMediaTask = (task: TaskRecord) => task.kind === 'render' && planObject(task.request)?.operation === 'render';
+export function retryableCaptureRender(task: TaskRecord | null | undefined) {
+  if (!task || !isMediaTask(task) || (task.state !== 'failed' && task.state !== 'interrupted')) return null;
+  const input = planObject(task.input);
+  if (!input || input.editedManifest || typeof input.captureArtifactId !== 'string') return null;
+  return { captureArtifactId: input.captureArtifactId, ...(input.settingsOverride === undefined ? {} : { settingsOverride: input.settingsOverride }) };
+}
 const workerModule = new URL('../workers/media.mjs', import.meta.url).href;
 const renderToolErrors: Record<string, string> = {
   HYPERFRAMES_UNAVAILABLE: '找不到 HyperFrames CLI，请安装后重试，或配置 DEMO_STUDIO_HYPERFRAMES。',
@@ -336,8 +342,17 @@ export function createMediaService(repository: StudioRepository, options: MediaO
     },
     start(projectId: string, body: unknown) {
       if (!repository.getProject(projectId)) throw new PlanError('VALIDATION_FAILED', '找不到此项目。', 404);
-      const values = planObject(body);
+      let values = planObject(body);
       const requestId = values?.requestId;
+      if (values?.retryRenderTaskId !== undefined) {
+        const priorId = values.retryRenderTaskId;
+        const task = typeof priorId === 'string' ? repository.getTask(priorId) : null;
+        const input = task?.projectId === projectId ? retryableCaptureRender(task) : null;
+        if (!input || Object.keys(values).some((key) => key !== 'requestId' && key !== 'retryRenderTaskId')) {
+          throw new PlanError('VALIDATION_FAILED', '找不到可以按原设置重试的渲染任务。', 422, 'retryRenderTaskId');
+        }
+        values = { requestId, ...input };
+      }
       const captureArtifactId = values?.captureArtifactId;
       const videoId = values?.videoArtifactId;
       const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;

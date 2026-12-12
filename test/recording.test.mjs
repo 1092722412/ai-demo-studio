@@ -43,8 +43,13 @@ test('桌面自测校验实际结果与步骤顺序，无语音或媒体成果�
   assert.equal(failed.checks[0].actual, '坏值');
   mode = 'rehearsal-empty';
   assert.equal((await run()).code, 'OUTPUT_INVALID');
+  mode = 'rehearsal-pointer-and-tab';
+  const cleanup = await run();
+  assert.equal(cleanup.code, 'REHEARSAL_TAB_OPEN');
+  assert.equal(cleanup.stepId, 'read');
+  assert.match(cleanup.message, /^点击前鼠标位置发生变化.*无法确认自测标签已关闭/);
   assert.equal((await recordings.rehearse(ctx.id, 't-aborted', input, AbortSignal.abort(), () => {})).code, 'TASK_CANCELLED');
-  assert.equal(cleaned, 3);
+  assert.equal(cleaned, 4);
   assert.deepEqual(ctx.repository.listArtifacts(ctx.id), []);
 });
 
@@ -97,10 +102,11 @@ async function prepareProject(ctx, id = ctx.id, scoped = false) {
   return { request, body: { requestId: 'record', planToken: saved.json().data.editToken, scriptArtifactId: script.result.artifactId } };
 }
 
-async function setup(t, { mode = 'success', audio, probe, timings, render, acquireHostname, resolveTarget, scoped } = {}) {
+async function setup(t, { mode = 'success', audio, probe, timings, render, acquireHostname, resolveTarget, resolveBrowser, scoped } = {}) {
   const trace = [];
   let ctx;
   const options = {
+    resolveBrowser: resolveBrowser ?? (async ({ browser }) => `C:\\Browsers\\${browser === 'edge' ? 'msedge' : 'chrome'}.exe`),
     spawnSpec: () => {
       trace.push('worker');
       return { command: process.execPath, args: [worker, mode, join(ctx.root, 'worker.log')] };
@@ -143,6 +149,34 @@ test('录制拒绝过期方案、不匹配脚本和非工作台来源', async (t
   assert.equal((await begin(ctx.body, { origin: 'http://127.0.0.1:1' })).statusCode, 403);
   assert.equal((await begin({ ...ctx.body, planToken: 'stale' })).json().error.code, 'PLAN_STALE');
   assert.equal((await begin({ ...ctx.body, scriptArtifactId: 'a-missing' })).json().error.code, 'SCRIPT_STALE');
+  assert.deepEqual(ctx.trace, []);
+});
+
+test('现有脚本使用开录时的浏览器快照，录制过程中变更设置只影响后续任务', async (t) => {
+  let ctx;
+  const url = '/api/v1/recording-browser';
+  const save = async (browser) => {
+    const initial = await injectHttp(ctx.app, { method: 'GET', url });
+    const result = await injectHttp(ctx.app, { method: 'PUT', url, payload: { browser, executablePath: null },
+      headers: { 'if-match': initial.headers.etag } });
+    assert.equal(result.statusCode, 200, result.body);
+  };
+  ctx = await setup(t, { mode: 'browser-chrome', audio: async () => save('edge') });
+  await save('chrome');
+  const taskId = await start(ctx);
+  const finished = await waitForTask(ctx.send, taskId);
+  assert.equal(finished.state, 'succeeded');
+  assert.deepEqual(ctx.repository.getTask(taskId).input.recordingBrowser,
+    { browser: 'chrome', executablePath: 'C:\\Browsers\\chrome.exe' });
+  assert.equal((await injectHttp(ctx.app, { method: 'GET', url })).json().data.browser, 'edge');
+});
+
+test('浏览器路径失效时提示更新录制设置，且不启动语音和桌面 Worker', async (t) => {
+  const ctx = await setup(t, { resolveBrowser: async () => null });
+  const rejected = await ctx.request('POST', '/recordings', ctx.body);
+  assert.equal(rejected.statusCode, 422, rejected.body);
+  assert.equal(rejected.json().error.code, 'RECORDING_BROWSER_UNAVAILABLE');
+  assert.match(rejected.json().error.message, /Microsoft Edge/);
   assert.deepEqual(ctx.trace, []);
 });
 
@@ -235,7 +269,7 @@ test('目标屏幕没有任务栏时保留具体错误且不开始采集', async
   const taskId = await start(ctx);
   const done = await waitForTask(ctx.send, taskId);
   assert.equal(done.error.code, 'TASKBAR_NOT_VISIBLE');
-  assert.match(done.error.message, /Edge 所在屏幕/);
+  assert.match(done.error.message, /录制浏览器所在屏幕/);
   assert.ok(!ctx.repository.listEvents(taskId).some(({ type }) => type === 'capture.started'));
 });
 

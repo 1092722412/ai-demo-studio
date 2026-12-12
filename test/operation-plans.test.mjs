@@ -113,6 +113,32 @@ test('重复确认复用运行中的任务，正常 AI 任务按锁定的源码�
   }
 });
 
+test('方案交付前源码已更新时拒绝保存旧草稿', async (t) => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { repository, id, tasks, send } = await fixture(t, async (input) => {
+    entered.resolve();
+    await release.promise;
+    return { reply: '已生成详细操作方案。', delivery: { kind: 'plan', draft: businessPlan(input.projectId) } };
+  });
+  const sourceId = await publish(repository, id, 't-operation-source-1');
+  const nextSourceId = await publish(repository, id, 't-operation-source-2');
+  repository.updateProject({ ...repository.getProject(id), currentSourceId: sourceId });
+  const operations = createOperationPlanService(repository, createProjectsService(repository, tasks));
+  try {
+    const { taskId } = await operations.confirm(id, { sourceId, requestId: 'confirm' });
+    await entered.promise;
+    // 用已存在的源码模拟发布前版本指针发生变化。
+    repository.updateProject({ ...repository.getProject(id), currentSourceId: nextSourceId });
+    release.resolve();
+    assert.equal((await waitForTask(send, taskId)).state, 'failed');
+    assert.equal(repository.getTask(taskId).error.code, 'PLAN_STALE');
+    assert.equal(operations.get(id).draft, null);
+  } finally {
+    release.resolve();
+  }
+});
+
 test('新版无法匹配的手工修改留在清单，业务人员确认前不准备用于录制的草稿', async (t) => {
   const { repository, id } = await fixture(t);
   const sourceId = await publish(repository, id, 't-operation-source-1');

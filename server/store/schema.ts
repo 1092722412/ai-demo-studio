@@ -1,9 +1,7 @@
-// 工作台数据库的首版结构；初始化只执行建表和索引，不扫描旧任务文件。
-export const STORE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS connection (
+export const CONNECTION_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS connection (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('codex_app_server', 'external', 'api_key')),
+  kind TEXT NOT NULL CHECK (kind IN ('codex_app_server', 'external', 'api_key', 'acp')),
   provider TEXT,
   model TEXT,
   base_url TEXT,
@@ -12,7 +10,11 @@ CREATE TABLE IF NOT EXISTS connection (
   enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
-);
+);`;
+
+// 初始化不会扫描旧任务文件。
+export const STORE_SCHEMA_SQL = `
+${CONNECTION_SCHEMA_SQL}
 
 CREATE TABLE IF NOT EXISTS project (
   id TEXT PRIMARY KEY,

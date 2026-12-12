@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Check, Globe, MousePointer2, Play, RotateCcw, Square, Subtitles, Volume2 } from 'lucide-react';
-import { ApiError, api, type SavedPresentationSettings, type SettingsValues } from './api';
+import { AppWindow, Check, MousePointer2, Play, RotateCcw, Square, Subtitles, Volume2 } from 'lucide-react';
+import { ApiError, api, recordingBrowserNames, type PresentationEditorSettings, type RecordingBrowser, type SettingsValues } from './api';
 
 type Field = {
   key: string;
@@ -68,47 +68,57 @@ function writeFields(draft: Draft): SettingsValues {
 }
 
 export function PresentationSettings() {
-  const [settings, setSettings] = useState<SavedPresentationSettings | null>(null);
+  const [settings, setSettings] = useState<PresentationEditorSettings | null>(null);
   const [draft, setDraft] = useState<Draft>({});
   const [message, setMessage] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<{ message: string; field?: string } | null>(null);
   const [conflict, setConflict] = useState(false);
   const [saving, setSaving] = useState(false);
+
   useEffect(() => {
     let alive = true;
-    void api.readPresentationSettings().then((data) => {
-      if (!alive) return;
-      setSettings(data);
-    }).catch((error: Error) => { if (alive) setError(error.message); });
+    void api.readPresentationEditor().then((data) => {
+      if (alive) setSettings(data);
+    }).catch((reason: Error) => { if (alive) setError({ message: reason.message }); });
     return () => { alive = false; };
   }, []);
 
   async function reload() {
-    setError('');
+    setError(null);
     try {
-      setSettings(await api.readPresentationSettings());
+      setSettings(await api.readPresentationEditor());
       setConflict(false);
-      setMessage('已读取最新设置，可以继续核对并保存。');
-    } catch (error) { setError((error as Error).message); }
+      setMessage('');
+    } catch (reason) { setError({ message: (reason as Error).message }); }
   }
 
-  const dirty = Object.keys(draft).length > 0;
-  const saved = Object.fromEntries(fields.map((field) => [field.key, settings ? readField(settings.profile, field) : '']));
+  const saved: Draft = {
+    ...Object.fromEntries(fields.map((field) => [field.key, settings ? readField(settings.profile, field) : ''])),
+    hostname: settings?.hostname ?? '',
+    browser: settings?.browser ?? 'edge',
+    executablePath: settings?.executablePath ?? '',
+  };
+  const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== saved[key]));
+  const dirty = Object.keys(changes).length > 0;
+  const current = { ...saved, ...changes };
   const preview = { ...saved };
   for (const field of fields) {
-    const value = draft[field.key];
+    const value = changes[field.key];
     if (value === undefined || value === '') continue;
     if (field.min !== undefined && (Number(value) < field.min || Number(value) > field.max!)) continue;
     if (field.min !== undefined && field.key !== 'subtitle.opacity' && !Number.isInteger(Number(value))) continue;
     preview[field.key] = value;
   }
 
-  function change(field: Field, value: string) {
+  function change(values: Draft) {
     setMessage('');
-    setDraft((current) => {
-      const next = { ...current };
-      if (value === saved[field.key]) delete next[field.key];
-      else next[field.key] = value;
+    if (!conflict) setError(null);
+    setDraft((previous) => {
+      const next = { ...previous };
+      for (const [key, value] of Object.entries(values)) {
+        if (value === saved[key]) delete next[key];
+        else next[key] = value;
+      }
       return next;
     });
   }
@@ -118,103 +128,89 @@ export function PresentationSettings() {
     if (!settings || !dirty || saving || conflict) return;
     setSaving(true);
     setMessage('');
-    setError('');
+    setError(null);
+    const values = writeFields(changes);
     try {
-      setSettings(await api.savePresentationSettings(writeFields(draft), settings.editToken));
+      setSettings(await api.savePresentationEditor({
+        ...(Object.keys(values).length ? { values } : {}),
+        ...('hostname' in changes ? { hostname: current.hostname } : {}),
+        ...('browser' in changes || 'executablePath' in changes ? {
+          recordingBrowser: { browser: current.browser as RecordingBrowser, executablePath: current.executablePath },
+        } : {}),
+      }, settings.editToken));
       setDraft({});
-      setMessage('已保存，将用于后续录制。');
-    } catch (error) {
-      setConflict(error instanceof ApiError && error.status === 409);
-      setError((error as Error).message);
+      setMessage('设置已保存，将用于后续录制。');
+    } catch (reason) {
+      setConflict(reason instanceof ApiError && reason.status === 409);
+      setError({ message: (reason as Error).message, field: reason instanceof ApiError ? reason.field : undefined });
     } finally { setSaving(false); }
   }
 
-  return <section className="panel presentation-settings">
-    <div className="presentation-layout">
-      <div className="presentation-column">
-        {settings ?
-          <form className="presentation-editor" onSubmit={(event) => void save(event)}>
-            <fieldset className="presentation-fields" disabled={saving}>
-              {groups.map(({ label, icon: Icon, fields }) => <section className="presentation-group" key={label}>
-                <h3><Icon size={17} aria-hidden="true" />{label}</h3>
-                <div className="presentation-controls">
-                  {fields.map((field) => <FieldControl key={field.key} field={field}
-                    value={draft[field.key] ?? saved[field.key]} onChange={(value) => change(field, value)} />)}
-                </div>
-              </section>)}
-            </fieldset>
-            <div className="presentation-footer">
-              <div className="presentation-actions">
-                <button className="button primary" type="submit" disabled={!dirty || saving || conflict}>保存设置</button>
-                {dirty && <button className="text-button" type="button" disabled={saving}
-                  onClick={() => { setDraft({}); setMessage('已撤销未保存的修改。'); }}>撤销修改</button>}
-              </div>
-              {error && <p role="alert">{error}</p>}
-              {conflict && <button className="text-button" type="button" onClick={() => void reload()}>读取最新设置</button>}
-              <span className="presentation-message" role="status">{message}</span>
-            </div>
-          </form>
-        : <div className="handoff-body" role={error ? 'alert' : 'status'}>
-          {error || '正在读取设置…'}
-          {error && <button className="text-button" type="button" onClick={() => void reload()}>重新读取</button>}
-        </div>}
-      </div>
-      {settings && <PresentationPreview values={preview} />}
-      <RecordingAddressSettings />
+  if (!settings) return <section className="panel presentation-settings">
+    <div className="handoff-body" role={error ? 'alert' : 'status'}>
+      {error?.message || '正在读取设置…'}
+      {error && <button className="text-button" type="button" onClick={() => void reload()}>重新读取</button>}
     </div>
   </section>;
-}
 
-function RecordingAddressSettings() {
-  const [saved, setSaved] = useState<Awaited<ReturnType<typeof api.readRecordingAddress>> | null>(null);
-  const [hostname, setHostname] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  useEffect(() => {
-    let alive = true;
-    void api.readRecordingAddress().then((data) => {
-      if (!alive) return;
-      setSaved(data);
-      setHostname(data.hostname ?? '');
-    }).catch((reason: Error) => { if (alive) setError(reason.message); });
-    return () => { alive = false; };
-  }, []);
-
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!saved || saving) return;
-    setSaving(true);
-    setError('');
-    setNotice('');
-    try {
-      const data = await api.saveRecordingAddress(hostname, saved.editToken);
-      setSaved(data);
-      setHostname(data.hostname ?? '');
-      setNotice(data.hostname ? '已保存。开始录制时会临时启用此域名。' : '已恢复默认录制地址。');
-    } catch (reason) {
-      if (reason instanceof ApiError && reason.status === 409) {
-        try { setSaved(await api.readRecordingAddress()); }
-        catch { /* 保留本次输入，显示原始保存错误。 */ }
-      }
-      setError(reason instanceof Error ? reason.message : '无法保存录制地址。');
-    } finally { setSaving(false); }
-  }
-
-  const changed = hostname !== (saved?.hostname ?? '');
-  return <form className="presentation-group recording-address-form" aria-labelledby="recording-address-title"
-    onSubmit={(event) => void save(event)}>
-    <h3 id="recording-address-title"><Globe size={17} aria-hidden="true" />录制展示地址</h3>
-    <div className="recording-address-row">
-      <input id="recording-hostname" aria-label="展示域名" value={hostname} placeholder="ops-demo.test"
-        autoComplete="off" spellCheck={false} maxLength={253} disabled={!saved || saving}
-        aria-describedby="recording-hostname-hint"
-        onChange={(event) => { setHostname(event.currentTarget.value); setNotice(''); setError(''); }} />
-      <button type="submit" className="button primary" disabled={!saved || !changed || saving}>{saving ? '正在保存' : '保存域名'}</button>
-    </div>
-    <p id="recording-hostname-hint">留空使用默认地址。自定义域名仅在录制期间启用，若 Windows 提示授权，请确认。</p>
-    {error ? <p role="alert">{error}</p> : notice && <p role="status">{notice}</p>}
-  </form>;
+  return <section className="panel presentation-settings">
+    <form className="presentation-layout" aria-label="演示表现设置" onSubmit={(event) => void save(event)}>
+      <fieldset className="presentation-fields" aria-label="编辑设置" disabled={saving}>
+        {groups.map(({ label, icon: Icon, fields }) => <section className="presentation-group" key={label}>
+          <h3><Icon size={17} aria-hidden="true" />{label}</h3>
+          <div className="presentation-controls">
+            {fields.map((field) => <FieldControl key={field.key} field={field}
+              value={current[field.key]} onChange={(value) => change({ [field.key]: value })} />)}
+          </div>
+        </section>)}
+        <section className="presentation-group">
+          <h3><AppWindow size={17} aria-hidden="true" />录制环境</h3>
+          <div className="presentation-controls recording-environment-controls">
+            <label className="presentation-field">
+              <span id="recording-browser-choice-label">录制浏览器</span>
+              <select aria-labelledby="recording-browser-choice-label" value={current.browser}
+                onChange={(event) => {
+                  const browser = event.currentTarget.value;
+                  change({ browser, executablePath: browser === saved.browser ? saved.executablePath : '' });
+                }}>
+                {Object.entries(recordingBrowserNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </label>
+            <label className="presentation-field">
+              <span>浏览器程序路径</span>
+              <input type="text" value={current.executablePath} placeholder="留空自动查找" autoComplete="off" spellCheck={false}
+                maxLength={1024} aria-invalid={error?.field === 'executablePath' || undefined}
+                aria-describedby={error?.field === 'executablePath' ? 'presentation-save-error' : undefined}
+                onChange={(event) => change({ executablePath: event.currentTarget.value })} />
+            </label>
+            <label className="presentation-field">
+              <span>录制展示域名</span>
+              <input type="text" value={current.hostname} placeholder="留空使用默认地址" autoComplete="off" spellCheck={false}
+                maxLength={253} aria-invalid={error?.field === 'hostname' || undefined}
+                aria-describedby={error?.field === 'hostname' ? 'recording-hostname-hint presentation-save-error' : 'recording-hostname-hint'}
+                onChange={(event) => change({ hostname: event.currentTarget.value })} />
+            </label>
+          </div>
+          <p className="presentation-hint" id="recording-hostname-hint">开始录制时打开所选浏览器。自定义域名仅在录制期间启用，如 Windows 提示授权，请确认。</p>
+        </section>
+      </fieldset>
+      <PresentationPreview values={preview} />
+      <div className="presentation-footer">
+        <div>
+          {error && <p role="alert" id="presentation-save-error">{error.message}</p>}
+          {conflict && <button className="text-button" type="button" onClick={() => void reload()}>读取最新设置</button>}
+          <span className="presentation-message" role="status">{message || (dirty && !error ? '有未保存的修改' : '')}</span>
+        </div>
+        <div className="presentation-actions">
+          {dirty && <button className="button secondary" type="button" disabled={saving}
+            onClick={() => { setDraft({}); if (!conflict) setError(null); setMessage('已撤销未保存的修改。'); }}>撤销修改</button>}
+          <button className="button primary" type="submit" disabled={!dirty || saving || conflict}>
+            {saving ? '正在保存…' : '保存设置'}
+          </button>
+        </div>
+      </div>
+    </form>
+  </section>;
 }
 
 function FieldControl({ field, value, onChange }: { field: Field; value: string; onChange: (value: string) => void }) {

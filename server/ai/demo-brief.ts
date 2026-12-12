@@ -18,6 +18,7 @@ export async function demoBrief(context: ContextBundle & Pick<AiInput, 'taskId' 
     ...(storyboardReferences.length ? { storyboardReferences } : {}),
     ...(context.storyboardFeedback ? { storyboardFeedback: context.storyboardFeedback } : {}),
     currentPlan: context.currentPlan, sourceBinding: context.sourceBinding, operationPlan: context.operationPlan,
+    handoff: context.handoff,
     uiPreset: context.uiPreset, planSchema,
     availableSourceFiles: context.fileIndex.map(({ artifactId, path, bytes }) => ({ artifactId, path, bytes })),
     attachments: (context.attachmentIndex ?? []).map(({ artifactId, name, bytes }) => ({ artifactId, name, bytes })),

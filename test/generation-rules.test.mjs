@@ -28,6 +28,19 @@ test('生成校验在浏览器检查导航、分页与表格内容', async () =>
     css: '.studio-pagination{display:none}' }, signal)).map(({ rule }) => rule), ['pagination']);
 });
 
+test('接口声明无效时仍一次返回分页和窄屏问题', async () => {
+  const form = '<form id="search" data-demo-filters><label data-demo-filter-field>名称<input></label>' +
+    '<div data-demo-filter-actions><button data-demo-primary>查询</button></div></form>';
+  const second = '<table id="materials"><thead><tr><th>物资</th></tr></thead><tbody></tbody></table>';
+  const project = { ...candidate, body: candidate.body.replace('<table', form + '<table').replace('</main>', second + '</main>'),
+    script: `DemoAPI.onEnter('rules', () => { ${candidate.script} });`,
+    css: '@media (max-width: 800px) { #search { min-width: 900px; } }', mockPagesJson: '[]' };
+  const issues = await checkGeneratedSystem(project, new AbortController().signal, undefined, { requireMockPages: true });
+  assert.ok(issues.some(({ rule, reason }) => rule === 'business-api' && reason.includes('受阻')));
+  assert.deepEqual(issues.filter(({ rule }) => rule === 'pagination').map(({ element }) => element), ['materials']);
+  assert.ok(issues.some(({ rule, reason }) => rule === 'filters' && reason.includes('窄宽')));
+});
+
 test('卡片分页复用页码、禁用状态和筛选复位，隐藏控件仍会阻止发布', async () => {
   const signal = new AbortController().signal;
   const preset = { version: 1, paletteId: 'mint', styleId: 'card-list' };
@@ -44,18 +57,23 @@ test('卡片分页复用页码、禁用状态和筛选复位，隐藏控件仍�
   assert.deepEqual((await checkGeneratedSystem({ ...cards, body }, signal, preset)).map(({ rule }) => rule), ['navigation']);
 });
 
-test('多页系统在侧栏和顶部使用可折叠分组，查询区在两种宽度保持对齐', async () => {
+test('顶部导航在十项子菜单和多个分组时保留左侧菜单和右侧内容，查询区保持对齐', async () => {
   const signal = new AbortController().signal;
   const entries = '<button type="button" id="open-first" data-studio-view="first">台账</button>' +
     '<button type="button" id="open-second" data-studio-view="second">监控</button>';
   const group = '<div data-studio-nav-group><button type="button" aria-controls="assets" aria-expanded="false">资源管理</button>' +
-    `<div id="assets">${entries}</div></div>`;
+    `<div id="assets">${entries}${Array.from({ length: 8 }, (_, index) =>
+      `<button type="button" data-studio-view="asset-${index}">资源功能 ${index + 1}</button>`).join('')}</div></div>` +
+    '<div data-studio-nav-group><button type="button" aria-controls="ops" aria-expanded="false">运维管理</button>' +
+    '<div id="ops"><button type="button" data-studio-view="inspection">巡检</button></div></div>';
   const fields = ['名称', '编号', '区域', '状态'].map((name) =>
     `<label data-demo-filter-field>${name}<input type="search"></label>`).join('');
   const body = `<div data-demo-shell><nav>${group}</nav><main><section id="first" data-studio-panel>资源台账</section>
     <section id="second" data-studio-panel><form id="search" data-demo-filters>${fields}
     <div data-demo-filter-actions><button type="submit" data-demo-primary>查询</button><button type="reset" data-demo-secondary>重置</button></div>
-    </form></section></main></div>`;
+    </form></section>${Array.from({ length: 8 }, (_, index) =>
+      `<section id="asset-${index}" data-studio-panel>资源功能 ${index + 1}</section>`).join('')}
+    <section id="inspection" data-studio-panel>巡检</section></main></div>`;
   const project = { ...candidate, body, css: '', script: '' };
   const sidebar = { version: 1, paletteId: 'mint', styleId: 'classic-ledger' };
   const top = { ...sidebar, styleId: 'list-detail' };

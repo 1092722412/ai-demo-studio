@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import test from 'node:test';
+import { createStudio } from '../server/studio.mjs';
+import { injectHttp } from '../test-support/http-inject.mjs';
+import { resolveDemoUiSnapshot, projectTemplateScope } from '../dist-server/demo-ui-presets.js';
+import { currentProfile } from '../dist-server/settings.js';
+
+test('从模板建项目独立应用配色、布局和录制配置，普通项目仍用原默认', async (t) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'studio-project-template-'));
+  const studio = await createStudio({dataRoot});
+  t.after(async () => { await studio.close(); await rm(dataRoot, {recursive:true, force:true}); });
+  const request = (method,url,payload) => injectHttp(studio.app,{method,url,payload});
+  const create = (template) => request('POST','/api/v1/projects',{title:'模板测试',brief:'可复用的需求骨架',connectionId:null,scopeReview:true,...(template && {template})});
+  const normal = (await create()).json().data;
+  const baseProfile = currentProfile(studio.repository,normal.id);
+  const baseStyle = resolveDemoUiSnapshot(studio.repository,studio.repository.getProject(normal.id));
+  const uiPreset = {paletteId:'mint',styleId:'card-list'};
+  const template = {uiPreset,recording:{moveMs:950,output:{fps:25}}};
+  const response = await create(template);
+  assert.equal(response.statusCode,201);
+  const project = response.json().data;
+  assert.equal(project.brief,'可复用的需求骨架');
+  assert.deepEqual(project.templateUiPreset,uiPreset);
+  assert.deepEqual(resolveDemoUiSnapshot(studio.repository,studio.repository.getProject(project.id)),{version:1,...uiPreset});
+  assert.equal(currentProfile(studio.repository,project.id).moveMs,950);
+  assert.equal(currentProfile(studio.repository,project.id).output.fps,25);
+  assert.deepEqual(currentProfile(studio.repository,normal.id),baseProfile);
+  assert.deepEqual(resolveDemoUiSnapshot(studio.repository,studio.repository.getProject(normal.id)),baseStyle);
+  assert.equal((await create({...template,recording:{password:'不得写入'}})).statusCode,422);
+  assert.equal((await create({...template,uiPreset:{paletteId:'unknown',styleId:'card-list'}})).statusCode,422);
+  const deleted = await studio.app.inject({method:'DELETE',url:'/api/v1/projects/'+project.id, headers:{host:'127.0.0.1:17860',origin:'http://127.0.0.1:17860'}});
+  assert.equal(deleted.statusCode,204,deleted.body);
+  assert.equal(studio.repository.getSettings(projectTemplateScope(project.id)),null);
+});

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { api, ApiError, isTaskActive } from './api';
 import type { OperationPlan, PlanDraft, Task } from './api';
 import { moveOperationRow, operationRows as rows, removeOperationSteps } from './operation-plan-editor';
@@ -17,18 +18,21 @@ type Props = {
   legacy: PlanDraft | null;
   hidden: boolean;
   busy: boolean;
+  rendering: boolean;
   task: Task | null;
   scopeJump: string;
+  stepJump: { id: string } | null;
   scopeTitle?: string;
   onReturnScope: () => void;
   onSnapshot: (snapshot: OperationPlan) => void;
   onDirty: (dirty: boolean) => void;
-  scriptReady: boolean;
+  onEditing: (editing: boolean) => void;
+  renderPreparation: (generateScript: ReactNode) => ReactNode;
   startTask: (start: () => Promise<{ taskId: string }>) => Promise<string | undefined>;
 };
 
-export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidden, busy, task, scopeJump,
-  scopeTitle, onReturnScope, onSnapshot, onDirty, scriptReady, startTask }: Props) {
+export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidden, busy, rendering, task, scopeJump, stepJump,
+  scopeTitle, onReturnScope, onSnapshot, onDirty, onEditing, renderPreparation, startTask }: Props) {
   const [edited, setEdited] = useState<PlanDraft | null>(null);
   const [editing, setEditing] = useState('');
   const [opened, setOpened] = useState<Set<string>>(new Set());
@@ -42,6 +46,7 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
   const [storedPlanTask, setStoredPlanTask] = useState<Task | null>(null);
   const submitted = useRef<{ body: PlanDraft; token: string; sourceId: string } | null>(null);
   const saving = useRef<Promise<boolean> | null>(null);
+  const lastStepJump = useRef<typeof stepJump>(null);
   const flushRef = useRef<() => Promise<boolean>>(async () => true);
   const draft = snapshot?.draft;
   const current = Boolean(sourceId && sourceId === draft?.sourceId);
@@ -52,10 +57,26 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
   const scriptTask = task?.kind === 'script' ? task : storedScriptTask?.taskId === snapshot?.scriptTaskId ? storedScriptTask : null;
   const planTask = task?.taskId === snapshot?.taskId ? task : storedPlanTask?.taskId === snapshot?.taskId ? storedPlanTask : null;
   const rehearsalError = scriptTask?.phase !== 'rehearsal_consent' ? scriptTask?.error : null;
-  const editable = current && !busy && !hidden;
+  const editable = current && !hidden && (!busy || rendering);
   const generating = isTaskActive(planTask?.state);
 
   useEffect(() => { setRequirement(scopeJump); }, [scopeJump]);
+  const editingPlan = Boolean(editing || feedbackId);
+  useEffect(() => { onEditing(editingPlan); }, [onEditing, editingPlan]);
+  useEffect(() => {
+    if (!stepJump || hidden || lastStepJump.current === stepJump) return;
+    const step = document.getElementById('operation-step-' + stepJump.id);
+    if (!step && requirement) {
+      setRequirement('');
+      return;
+    }
+    if (!step) return;
+    lastStepJump.current = stepJump;
+    const feature = step.closest('details');
+    if (feature) feature.open = true;
+    step.focus({ preventScroll: true });
+    step.scrollIntoView({ block: 'nearest' });
+  }, [stepJump, hidden, requirement]);
   useEffect(() => {
     if (!snapshot?.scriptTaskId || snapshot.scriptTaskId === task?.taskId || hidden) return;
     let alive = true;
@@ -187,7 +208,11 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
     if (failingFeature) setOpened((previous) => new Set([...previous, failingFeature]));
   }, [failingFeature]);
 
-  return <section className="panel handoff-section operation-plan" aria-labelledby="operation-plan-heading">
+  const preparation = renderPreparation(current && features.length > 0 && steps.length > 0 &&
+    <button type="button" className="button primary" disabled={!editable || busy || Boolean(edited) || conflict}
+      onClick={() => void run((token) => api.generateOperationScripts(projectId, token)).catch((reason) => setFailure(message(reason)))}>生成演示脚本</button>);
+
+  return <>{preparation}<section className="panel handoff-section operation-plan" aria-labelledby="operation-plan-heading">
     <div className="handoff-card-heading"><h2 id="operation-plan-heading">操作方案清单</h2>
       {saveState && <small role="status">{saveState}</small>}
     </div>
@@ -211,7 +236,6 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
       <button type="button" className="text-button" onClick={() => setRequirement('')}>显示全部方案</button>
     </div>}
     {(!visible.length && current) && <p>暂无操作方案。</p>}
-    {scriptReady && current && <p role="status">操作自测已通过。可在录制页开始录制。</p>}
     {rehearsalError && !failingFeature && <p className="notice" role="alert">{rehearsalError.message}</p>}
     <ol className="operation-purpose-list">{body && visible.map((feature, index) => {
       const featureId = text(feature.id);
@@ -240,7 +264,7 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
               预期 {JSON.stringify(check.expected)}，实际 {check.actual === null ? '未读到值' : JSON.stringify(check.actual)}
             </li>)}</ul> : null}
           </div>}
-          <ol className="operation-step-list">{featureSteps.map((step, stepIndex) => <li key={text(step.id)} id={`operation-step-${text(step.id)}`}>
+          <ol className="operation-step-list">{featureSteps.map((step, stepIndex) => <li key={text(step.id)} id={`operation-step-${text(step.id)}`} tabIndex={-1}>
             <div className="operation-step" data-failed={(featureFailure?.stepId ?? featureFailure?.field) === step.id || undefined}>
               <h3>{text(step.title) || `第 ${stepIndex + 1} 步`}</h3>
               <OperationStep body={body} step={step} editable={beingEdited} change={changeField} remove={removeRow}
@@ -266,7 +290,7 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
           {feedbackId === featureId && <form className="operation-feedback" onSubmit={(event) => {
             event.preventDefault();
             const instruction = feedback.trim();
-            if (!instruction || !editable) return;
+            if (!instruction || !editable || busy) return;
             void run(async (token) => {
               const result = await api.sendOperationPlanFeedback(projectId, token, featureId, instruction);
               onSnapshot(result);
@@ -276,7 +300,7 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
             }).catch((reason) => setFailure(message(reason)));
           }}>
             <TextField label="希望如何修改这项方案" value={feedback} change={setFeedback} multiline />
-            <button type="submit" className="text-button" disabled={!editable || !feedback.trim() || conflict}>发送反馈</button>
+            <button type="submit" className="text-button" disabled={!editable || busy || !feedback.trim() || conflict}>发送反馈</button>
           </form>}
         </div>
       </details></li>;
@@ -288,12 +312,10 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
       </li>)}</ul>
     </details>}
     {current && <div className="handoff-actions operation-footer">
-      <button type="button" className="button primary" disabled={!editable || Boolean(edited) || conflict || !features.length || !steps.length}
-        onClick={() => void run((token) => api.generateOperationScripts(projectId, token)).catch((reason) => setFailure(message(reason)))}>生成演示脚本</button>
       <button type="button" className="text-button" disabled={!editable} onClick={addFeature}>添加方案</button>
       {visibleIssues.length > 0 && <small>仍有待核对项，可补充业务说明后生成脚本。</small>}
     </div>}
-  </section>;
+  </section></>;
 }
 
 function MoveActions({ index, total, move }: { index: number; total: number; move: (offset: -1 | 1) => void }) {

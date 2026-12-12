@@ -7,7 +7,7 @@ const fields = [
   ['outcome', '预期可见结果', 4000], ['question', '待确认问题', 2000],
 ] as const;
 
-const incomplete = (row: ScopeRow) => !row.system.trim() || !row.demonstration.trim() || !row.outcome.trim() || Boolean(row.question.trim());
+export const incomplete = (row: ScopeRow) => !row.system.trim() || !row.demonstration.trim() || !row.outcome.trim() || Boolean(row.question.trim());
 const answerKey = (row: ScopeRow) => JSON.stringify([row.id, row.question]);
 
 export function stepsForScope(draft: PlanDraft | null | undefined, requirementId: string) {
@@ -26,17 +26,19 @@ type Props = {
   hasSource: boolean;
   selectedId: string;
   reveal?: { id: string } | null;
+  pendingRequest?: number;
   onSelect: (id: string) => void;
   onPreview: (id: string) => void;
   onDraftChange: (dirty: boolean) => void;
   onSaved: (scope: ProjectScope) => void;
   onAnalyze: () => void;
   onAnswers: (answers: ScopeAnswer[]) => void;
+  onRetryAnswers: (taskId: string) => void;
   onGenerate: (token: string) => void;
   onSteps: (id: string) => void;
 };
 
-export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, hasSource, selectedId, reveal, onSelect, onPreview, onDraftChange, onSaved, onAnalyze, onAnswers, onGenerate, onSteps }: Props) {
+export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, hasSource, selectedId, reveal, pendingRequest, onSelect, onPreview, onDraftChange, onSaved, onAnalyze, onAnswers, onRetryAnswers, onGenerate, onSteps }: Props) {
   const [changes, setChanges] = useState<{ items: ScopeRow[]; token: string } | null>(null);
   const [editing, setEditing] = useState<{ index: number; row: ScopeRow } | null>(null);
   const [localSelection, setLocalSelection] = useState<number | null>(null);
@@ -44,6 +46,7 @@ export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, hasSo
   const [filter, setFilter] = useState<'all' | 'pending' | 'excluded'>('all');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  useEffect(() => { if (pendingRequest) setFilter('pending'); }, [pendingRequest]);
   const rows = changes?.items ?? scope.items;
   const active = rows.filter((row) => !row.excluded);
   const pendingRows = active.filter(incomplete);
@@ -234,6 +237,8 @@ export function ScopePanel({ projectId, scope, plan, busy, analysisStatus, hasSo
         : footerNote}</small>
       {changes && <button type="button" className="button secondary" disabled={locked || Boolean(editing) || invalid}
         onClick={() => void save(false)}>保存草稿</button>}
+      {scope.retryScopeTaskId && <button type="button" className="button secondary" disabled={batchLocked}
+        onClick={() => scope.retryScopeTaskId && onRetryAnswers(scope.retryScopeTaskId)}>重试本批补充</button>}
       {filter === 'pending' && pending > 0 ? <button type="button" className="button primary" disabled={batchLocked || !prepared.length}
         onClick={() => onAnswers(prepared)}>{busy ? '正在整理…' : prepared.length ? `提交 ${prepared.length} 项补充` : '提交补充'}</button>
       : reviewing ? <button type="button" className="button primary" disabled={locked || Boolean(editing) || !active.length || pending > 0 || invalid}

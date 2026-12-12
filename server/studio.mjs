@@ -5,10 +5,14 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createHttpApp } from '../dist-server/http.js';
-import { CodexAppServerManager } from '../dist-server/ai/codex-app-server.js';
+import { createAcpAdapter } from './ai/acp-adapter.mjs';
+import { safeTraceSpan } from '../dist-server/run-trace.js';
+import { canUseConnection } from '../dist-server/ai/agent-registry.js';
 import { initializeStore } from '../dist-server/store/repository.js';
 import { TaskService } from '../dist-server/tasks.js';
 import { resolveConnection } from '../dist-server/connections.js';
+import { credentialStore } from '../dist-server/credentials.js';
+import { AiTaskError } from '../dist-server/ai/contracts.js';
 import { currentProfile, validatePlan } from '../dist-server/plans.js';
 import { recoverScriptPublications, sourceBindingIssue } from '../dist-server/scripts.js';
 import { recoverZipPublications } from '../dist-server/artifacts.js';
@@ -59,20 +63,26 @@ export async function createStudio({ dataRoot = process.env.DEMO_STUDIO_DATA_DIR
   }
 }
 
-async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSourceBuilder,
+async function setupStudio(dataDirectory, { adapter: injectedAdapter, acpAdapter = createAcpAdapter(applicationRoot),
+  credentialStorage = credentialStore, systemSourceBuilder,
   systemGenerationCheck = checkGeneratedSystem, frontendDirectory = join(applicationRoot, 'dist') }) {
   const repository = await initializeStore(dataDirectory);
-  const defaultConnection = {
-    id: 'codex-local',
-    kind: 'codex',
-    provider: 'codex',
-    model: process.env.DEMO_STUDIO_CODEX_MODEL || '',
+  const defaultConnection = injectedAdapter ? { id: 'codex-local', kind: 'codex', provider: 'codex', model: '' } : null;
+  const runners = { ...(injectedAdapter ? { codex: injectedAdapter } : {}), 'api-key': acpAdapter, acp: acpAdapter };
+  const managedRunners = [...new Set(Object.values(runners))];
+  function runner(connection) {
+    const selected = Object.hasOwn(runners, connection.kind) ? runners[connection.kind] : null;
+    if (!selected) throw new AiTaskError('CAPABILITY_UNSUPPORTED', '此 AI 连接需要重新配置。');
+    return selected;
+  }
+  const executeAdapter = {
+    probe: (connection, options) => runner(connection).probe(connection, connection.kind === 'api-key' ? { full: true } : options),
+    execute: (input, runtime) => runner(runtime.connection).execute(input, runtime),
   };
-  const adapter = injectedAdapter ?? new CodexAppServerManager({ projectRoot: applicationRoot, systemRoot: applicationRoot });
   const tools = { call: async () => ({ ok: false, error: { code: 'CAPABILITY_UNSUPPORTED', message: '当前工作台未开放此工具。' } }) };
 
   const tasks = new TaskService({
-    adapter,
+    adapter: executeAdapter,
     checkPlan(input, draft) {
       const projectId = input.projectId;
       const issues = validatePlan({ ...draft, profile: currentProfile(repository, projectId) });
@@ -89,17 +99,44 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
     },
     async checkSystem(delivery, signal, uiPreset) {
       const issues = await systemGenerationCheck(delivery.project, signal, uiPreset, { requireMockPages: true });
-      return issues.map(({ rule, page, element, reason }) => {
+      return issues.map(({ rule, page, element, reason, check }) => {
         const title = generationRules.find(({ id }) => id === rule)?.title || '生成校验';
-        return `${title}（${[page, element].filter(Boolean).join(' / ')}）${reason}`;
+        return {
+          rule,
+          key: JSON.stringify([rule, page, element, check ?? reason.replace(/^窄宽视口下，/, '')]),
+          message: `${title}（${[page, element].filter(Boolean).join(' / ')}）${reason}`,
+        };
       });
     },
     createRuntime: async (input) => {
       const projectRoot = repository.getProjectRoot(input.projectId);
       const task = repository.getTask(input.taskId);
-      const connection = repository.getConnection(task?.connectionId ?? repository.getProject(input.projectId)?.connectionId ?? defaultConnection.id);
-      return { connection: connection ? resolveConnection(connection) : defaultConnection, projectRoot, tools,
+      const id = task?.connectionId ?? repository.getProject(input.projectId)?.connectionId ?? defaultConnection?.id;
+      const connection = id ? repository.getConnection(id) : null;
+      const resolved = connection ? resolveConnection(connection) : defaultConnection;
+      if (!resolved) throw new AiTaskError('CONNECTION_UNAVAILABLE', '请在「设置 → AI 连接」中选择可用连接。');
+      if (resolved.kind === 'api-key' || (resolved.kind === 'acp' && resolved.authMethod === 'key')) {
+        try { resolved.credential = connection.credentialRef ? await credentialStorage.get(connection.credentialRef) : null; }
+        catch { throw new AiTaskError('CONNECTION_UNAVAILABLE', '无法读取 AI 连接的凭据。'); }
+        if (!resolved.credential) throw new AiTaskError('AUTH_REQUIRED', '请先配置该 AI 连接的凭据。');
+      }
+      return { connection: resolved, projectRoot, tools,
+        invalidateSession: (ref) => {
+          const conversation = repository.getConversation(input.conversationId, input.projectId);
+          if (conversation?.nativeSessionRef === ref) repository.saveConversation({
+            ...conversation, nativeSessionRef: null, updatedAt: new Date().toISOString(),
+          });
+        },
         recordInput: (entry) => repository.appendAiInput(input.taskId, entry),
+        recordTrace: (entry) => {
+          try {
+            const payload = safeTraceSpan(entry);
+            if (!payload) return;
+            repository.appendEvent({ taskId: input.taskId, type: 'trace.span', payload, createdAt: new Date().toISOString() });
+          } catch {
+            console.warn('运行轨迹写入失败。');
+          }
+        },
         priorSkill: (threadId, digest) => repository.priorAiSkill(input.projectId, input.conversationId, threadId, digest),
       };
     },
@@ -114,11 +151,14 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
         return;
       }
       const type = event.type === 'permission.requested' ? 'input.required' : event.type;
-      const payload = event.type === 'message.delta' ? { text: event.text }
+      const payload = event.type === 'message.delta' ? {
+        text: event.text, ...(task.connectionId && repository.getConnection(task.connectionId)?.kind === 'acp' ? { showText: true } : {}),
+      }
         : event.type === 'permission.requested' ? {
             requestId: event.requestId,
             description: event.description,
             options: event.options,
+            choices: event.choices,
             questions: event.questions ?? [],
           }
           : event;
@@ -134,7 +174,8 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
   const adapters = {
     defaultConnection,
     systemSourceBuilder,
-    closeProjectAi: (projectId) => adapter.closeProject?.(projectId),
+    supportsConnection: (connection) => (Boolean(injectedAdapter) && connection.kind === 'codex_app_server') || canUseConnection(connection),
+    closeProjectAi: async (projectId) => { await Promise.all(managedRunners.map((item) => item?.closeProject?.(projectId))); },
     getProjectRoot(projectId) { return repository.getProjectRoot(projectId); },
     async buildContext(project, _conversation, messages) {
       const skillText = await readFile(join(applicationRoot, skillRelativePath), 'utf8');
@@ -161,11 +202,12 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
   };
 
   recoverScriptPublications(repository);
-  recoverZipPublications(repository, 'source', (task) => task.kind === 'ai' && (task.purpose === 'system' || task.purpose === 'discuss'),
-    '对话或生成因工作台重启中断，请重新发送消息。');
+  recoverZipPublications(repository, 'source', (task) => task.kind === 'ai',
+    'AI 任务因工作台重启中断，请重新发起任务。');
   const deferredDirectories = repository.migrateProjectDirectories();
   if (deferredDirectories) console.warn(`有 ${deferredDirectories} 个项目目录待迁移，保留原目录并在下次启动重试。`);
-  const app = createHttpApp({ repository, tasks, adapters, connectionProbes: { codex_app_server: adapter } });
+  const app = createHttpApp({ repository, tasks, adapters, credentialStorage,
+    connectionProbes: { ...(injectedAdapter ? { codex_app_server: executeAdapter } : {}), api_key: executeAdapter, acp: executeAdapter } });
   // 与进程内 API 固定在同一版本，构建中的磁盘更新在下次启动时加载。
   const frontend = await loadFrontend(frontendDirectory);
   app.get('/', async (_request, reply) => {
@@ -193,7 +235,7 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
       try {
         await app.close();
       } finally {
-        try { await adapter.close?.(); }
+        try { await Promise.all(managedRunners.map((item) => item?.close?.())); }
         finally { repository.close(); }
       }
     },
@@ -202,9 +244,10 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, systemSour
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   let studio;
+  const port = Number(process.env.DEMO_STUDIO_PORT || 17860);
   try {
     studio = await createStudio();
-    const url = await studio.listen(Number(process.env.DEMO_STUDIO_PORT || 17860));
+    const url = await studio.listen(port);
     let closing;
     const close = () => {
       closing ??= studio.close().catch(() => {
@@ -221,8 +264,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       browser.unref();
     }
   } catch (error) {
-    await studio?.close();
-    console.error(error.code === 'EADDRINUSE' ? '工作台端口已占用。若工作台已在运行，可直接打开原地址。' : error.message);
+    console.error(error.code === 'EADDRINUSE'
+      ? `工作台端口 ${port} 已占用。若工作台已在运行，可打开 http://127.0.0.1:${port}。其他情况下请释放端口后重试。`
+      : `工作台服务启动失败。 ${error.message}`);
+    await studio?.close().catch(() => {});
     process.exitCode = 1;
   }
 }

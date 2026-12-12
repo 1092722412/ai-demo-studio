@@ -1,6 +1,7 @@
 import { statSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { openSourceArchive, sourceArchiveLimit } from './artifacts.js';
 import { PlanError } from './plans.js';
 import type { StudioRepository } from './store/repository.js';
@@ -12,6 +13,7 @@ const legacyFiles = ['spec.json', 'seed/records.json'];
 const entries = new Map([...generatedFiles, ...componentFiles, ...legacyFiles].map((name) => [name, 512 * 1024]));
 
 type PreviewServer = {
+  on(event: 'request', listener: (request: IncomingMessage, response: ServerResponse) => void): void;
   listening: boolean;
   address(): { port: number } | string | null;
   once(event: 'error', listener: (error: Error) => void): void;
@@ -227,11 +229,21 @@ export function createPreviewService(repository: StudioRepository,
           throw new PlanError('PLAN_STALE', '自测准备期间工作台状态或源码已变更。', 409);
         }
         const target = recordingSession(preview);
+        const failedRequests: string[] = [];
+        preview.server.on('request', (request, response) => {
+          const path = request.url?.split('?')[0];
+          if (!path || !/^\/api\/[a-z0-9/_-]{1,180}$/i.test(path) || path === '/api/health') return;
+          response.once('finish', () => {
+            if (response.statusCode < 400) return;
+            failedRequests.push(`${request.method} ${path} HTTP ${response.statusCode}`);
+            if (failedRequests.length > 8) failedRequests.shift();
+          });
+        });
         let disposing: Promise<void> | undefined;
         const close = () => disposing ??= target.close().then(() => dispose(preview.directory, preview.server))
           .finally(() => rehearsals.delete(close));
         rehearsals.add(close);
-        return { ...target, close };
+        return { ...target, close, takeFailedRequests: () => failedRequests.splice(0) };
       });
     },
     async retire(projectId: string, force = false) {

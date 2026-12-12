@@ -225,3 +225,27 @@ test('Windows 渲染校验后异常退出时，只有可供工作台复检的成
     else process.env.DEMO_STUDIO_HYPERFRAMES = previous;
   }
 });
+
+test('失败渲染可使用同一原片和原设置继续，不能套用其他项目或已成功的任务', async (t) => {
+  let calls = 0;
+  const ctx = await mediaFixture(t, async ({ outputPath }) => {
+    if (++calls === 1) throw new Error('合成：第一次渲染失败');
+    await writeFile(outputPath, '合成输出');
+  });
+  const first = await ctx.request('POST', '/renders', { requestId: 'first-render', captureArtifactId: ctx.manifest.id,
+    settingsOverride: { subtitle: { position: 'upperSafe', color: '#FFFFFF', sizePx: 42 } } });
+  assert.equal(first.statusCode, 202);
+  const failed = await ctx.done(first);
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.canRetryCaptureRender, true);
+  const retry = { requestId: 'retry-render', retryRenderTaskId: failed.taskId };
+  const other = (await ctx.send('POST', '/api/v1/projects', { title: '其他项目', brief: '合成项目' })).json().data.id;
+  assert.equal((await ctx.send('POST', '/api/v1/projects/' + other + '/renders', retry)).statusCode, 422);
+  const started = await ctx.request('POST', '/renders', retry);
+  assert.equal(started.statusCode, 202);
+  const done = await ctx.done(started);
+  assert.equal(done.state, 'succeeded');
+  assert.deepEqual(ctx.repository.getTask(done.taskId).input, ctx.repository.getTask(failed.taskId).input);
+  assert.equal((await ctx.request('POST', '/renders', { requestId: 'not-again', retryRenderTaskId: done.taskId })).statusCode, 422);
+  assert.equal(calls, 2);
+});

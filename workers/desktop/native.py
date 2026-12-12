@@ -3,7 +3,10 @@ import ctypes
 import subprocess
 from dataclasses import dataclass
 from ctypes import wintypes as win
-from ntpath import basename
+from ntpath import basename, normcase, realpath
+from time import monotonic
+from urllib.parse import quote
+from uuid import uuid4
 
 
 class DesktopBusy(RuntimeError):
@@ -82,6 +85,7 @@ class WindowsDesktop:
         self.set_job = _function(kernel, "SetInformationJobObject", win.BOOL, win.HANDLE, ctypes.c_int, win.LPVOID, win.DWORD)
         self.assign_job = _function(kernel, "AssignProcessToJobObject", win.BOOL, win.HANDLE, win.HANDLE)
         self.current_process = _function(kernel, "GetCurrentProcess", win.HANDLE)
+        self.current_thread = _function(kernel, "GetCurrentThreadId", win.DWORD)
         self.open_process = _function(kernel, "OpenProcess", win.HANDLE, win.DWORD, win.BOOL, win.DWORD)
         self.process_image = _function(kernel, "QueryFullProcessImageNameW", win.BOOL, win.HANDLE,
                                        win.DWORD, win.LPWSTR, ctypes.POINTER(win.DWORD))
@@ -93,6 +97,7 @@ class WindowsDesktop:
         self.get_foreground = _function(user, "GetForegroundWindow", win.HWND)
         self.window_pid = _function(user, "GetWindowThreadProcessId", win.DWORD, win.HWND, ctypes.POINTER(win.DWORD))
         self.window_class = _function(user, "GetClassNameW", ctypes.c_int, win.HWND, win.LPWSTR, ctypes.c_int)
+        self.get_title = _function(user, "GetWindowTextW", ctypes.c_int, win.HWND, win.LPWSTR, ctypes.c_int)
         self.window_at = _function(user, "WindowFromPoint", win.HWND, win.POINT)
         self.ancestor = _function(user, "GetAncestor", win.HWND, win.HWND, win.UINT)
         self.find_window = _function(user, "FindWindowW", win.HWND, win.LPCWSTR, win.LPCWSTR)
@@ -107,6 +112,11 @@ class WindowsDesktop:
         self.enum_callback = ctypes.WINFUNCTYPE(win.BOOL, win.HWND, win.LPARAM)
         self.enum_windows = _function(user, "EnumWindows", win.BOOL, self.enum_callback, win.LPARAM)
         self.set_foreground = _function(user, "SetForegroundWindow", win.BOOL, win.HWND)
+        self.bring_to_top = _function(user, "BringWindowToTop", win.BOOL, win.HWND)
+        self.attach_input = _function(user, "AttachThreadInput", win.BOOL, win.DWORD, win.DWORD, win.BOOL)
+        self.peek_message = _function(user, "PeekMessageW", win.BOOL, ctypes.POINTER(win.MSG), win.HWND, win.UINT, win.UINT, win.UINT)
+        self.is_minimized = _function(user, "IsIconic", win.BOOL, win.HWND)
+        self.show_window = _function(user, "ShowWindowAsync", win.BOOL, win.HWND, ctypes.c_int)
         self.job = None
         self.mutex = None
 
@@ -134,7 +144,8 @@ class WindowsDesktop:
     def _contain_children(self):
         job = self.create_job(None, None)
         limits = _ExtendedLimits()
-        limits.Basic.Flags = 0x2000  # KILL_ON_JOB_CLOSE
+        # 采集子进程受 Job 约束。只有显式启动的常用浏览器跳出 Job，保留其会话和标签。
+        limits.Basic.Flags = 0x2000 | 0x0800  # KILL_ON_JOB_CLOSE | BREAKAWAY_OK
         if not job or not self.set_job(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) or not self.assign_job(job, self.current_process()):
             if job:
                 self.close_handle(job)
@@ -155,7 +166,7 @@ class WindowsDesktop:
         info.size = ctypes.sizeof(info)
         dpi = self.window_dpi(hwnd)
         if not monitor or not dpi or not self.monitor_info(monitor, ctypes.byref(info)):
-            raise DesktopUnavailable("无法确定 Edge 窗口所在的屏幕", "DISPLAY_CHANGED")
+            raise DesktopUnavailable("无法确定录制浏览器窗口所在的屏幕", "DISPLAY_CHANGED")
         rect = info.monitor
         bounds = (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
         layout = []
@@ -188,7 +199,7 @@ class WindowsDesktop:
             taskbar = self.find_window_ex(None, taskbar, "Shell_SecondaryTrayWnd", None)
         raise DesktopUnavailable("目标屏幕上的 Windows 任务栏不可见", "TASKBAR_NOT_VISIBLE")
 
-    def edge_path(self, hwnd):
+    def browser_path(self, hwnd):
         if not hwnd or not self.visible(hwnd):
             return None
         name = ctypes.create_unicode_buffer(64)
@@ -203,11 +214,102 @@ class WindowsDesktop:
         try:
             path = ctypes.create_unicode_buffer(32768)
             size = win.DWORD(len(path))
-            if self.process_image(process, 0, path, ctypes.byref(size)) and basename(path.value).lower() == "msedge.exe":
+            if self.process_image(process, 0, path, ctypes.byref(size)):
                 return path.value
             return None
         finally:
             self.close_handle(process)
+
+    def edge_path(self, hwnd):
+        path = self.browser_path(hwnd)
+        return path if path and basename(path).lower() == "msedge.exe" else None
+
+    def matches_browser(self, hwnd, executable):
+        path = self.browser_path(hwnd)
+        return bool(path and normcase(realpath(path)) == normcase(realpath(executable)))
+
+    def browser_windows(self, executable):
+        windows = []
+
+        @self.enum_callback
+        def visit(hwnd, _):
+            if self.matches_browser(hwnd, executable):
+                windows.append(hwnd)
+            return True
+
+        self.enum_windows(visit, 0)
+        return windows
+
+    def window_title(self, hwnd):
+        title = ctypes.create_unicode_buffer(512)
+        self.get_title(hwnd, title, len(title))
+        return title.value
+
+    def activate_browser_window(self, hwnd):
+        if self.is_minimized(hwnd):
+            self.show_window(hwnd, 9)  # SW_RESTORE
+        if self.set_foreground(hwnd):
+            return
+        # Windows 可拒绝后台 Worker 的直接切换。短暂关联前台输入队列，不发送输入事件。
+        foreground = self.get_foreground()
+        foreground_thread = self.window_pid(foreground, None) if foreground else 0
+        target_thread = self.window_pid(hwnd, None)
+        current = self.current_thread()
+        self.peek_message(ctypes.byref(win.MSG()), None, 0, 0, 0)
+        attached = []
+        try:
+            for thread in dict.fromkeys((foreground_thread, target_thread)):
+                if thread and thread != current and self.attach_input(current, thread, True):
+                    attached.append(thread)
+            self.bring_to_top(hwnd)
+            self.set_foreground(hwnd)
+        finally:
+            for thread in reversed(attached):
+                self.attach_input(current, thread, False)
+
+    def prepare_browser(self, executable, control):
+        control.guard()
+        foreground = self.get_foreground()
+        if self.matches_browser(foreground, executable):
+            return foreground
+        existing = self.browser_windows(executable)
+        if len(existing) == 1:
+            hwnd = existing[0]
+            self.activate_browser_window(hwnd)
+            deadline = monotonic() + 2
+            while monotonic() < deadline:
+                control.guard()
+                if self.get_foreground() == hwnd and self.matches_browser(hwnd, executable) and not self.is_minimized(hwnd):
+                    return hwnd
+                control.pause(65)
+        control.guard()
+        # 兼容层及启动页可能同时产生多个同进程窗口，用临时标题定位本次窗口。
+        marker = uuid4().hex
+        html = (f'<meta charset="utf-8"><title>AI Demo Studio {marker}</title>'
+                '<script>document.addEventListener("visibilitychange",()=>{if(document.hidden)document.title="AI Demo Studio"})</script>')
+        flags = ["--no-first-run", "--no-default-browser-check"]
+        if basename(executable).lower() == "msedge.exe":
+            flags.append("--edge-skip-compat-layer-relaunch")
+        try:
+            subprocess.Popen([executable, "--new-window", *flags, "data:text/html," + quote(html)], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_BREAKAWAY_FROM_JOB)
+        except OSError as error:
+            raise DesktopUnavailable("无法启动所选浏览器", "BROWSER_LAUNCH_FAILED") from error
+        deadline = monotonic() + 12
+        activation_attempted = None
+        while monotonic() < deadline:
+            control.guard()
+            hwnd = self.get_foreground()
+            if hwnd not in existing and self.matches_browser(hwnd, executable) and marker in self.window_title(hwnd):
+                return hwnd
+            new_windows = [handle for handle in self.browser_windows(executable)
+                           if handle not in existing and marker in self.window_title(handle)]
+            if len(new_windows) == 1 and new_windows[0] != activation_attempted:
+                activation_attempted = new_windows[0]
+                self.activate_browser_window(activation_attempted)
+            control.pause(65)
+        raise DesktopUnavailable("等待所选浏览器窗口就绪超时", "BROWSER_WINDOW_UNAVAILABLE")
 
     def open_edge_tab(self, hwnd, url):
         executable = self.edge_path(hwnd)

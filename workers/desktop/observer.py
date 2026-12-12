@@ -1,10 +1,15 @@
-"""观察 Edge 页面，校准窗口，并通过 PyAutoGUI 执行声明式输入。"""
+"""观察录制浏览器页面，校准窗口，并通过 PyAutoGUI 执行声明式输入。"""
 from collections import deque
 import json
 from math import isfinite
+from time import sleep
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+try:
+    from _ctypes import COMError
+except ImportError:
+    COMError = ()
 
 from capture import monotonic_ms
 from native import DesktopUnavailable
@@ -32,9 +37,10 @@ def step_end_ms(start, verified, hold, start_audio, verified_audio):
 
 
 class StepError(RuntimeError):
-    def __init__(self, checks=None):
+    def __init__(self, checks=None, *, diagnostic=None):
         super().__init__("步骤定位、输入或检查失败")
         self.checks = checks
+        self.diagnostic = diagnostic
 
 
 def _rectangle(control):
@@ -58,15 +64,17 @@ def _controls(root):
 
 
 class RecordingTab:
-    def __init__(self, native, automation, uia, control):
+    def __init__(self, native, automation, uia, control, executable=None):
         self.native = native
         self.input = automation
         self.uia = uia
         self.control = control
+        self.executable = executable
         self.hwnd = None
         self.item = None
         self.identity = None
         self.confirmed = False
+        self.open_requested = False
 
     def _tabs(self):
         root = self.uia.ControlFromHandle(self.hwnd)
@@ -77,37 +85,85 @@ class RecordingTab:
         pattern = item.GetSelectionItemPattern()
         return pattern is not None and pattern.IsSelected
 
+    def _tab_selection(self):
+        try:
+            tabs = self._tabs()
+            return tabs, [item for item in tabs if self._selected(item)]
+        except COMError:
+            # 浏览器刚打开窗口或新标签时，UI Automation 元素可能在枚举过程中重建。
+            return [], []
+
     def open(self, url):
         self.control.guard()
-        self.hwnd = self.native.foreground_edge()
+        self.hwnd = (self.native.prepare_browser(self.executable, self.control)
+                     if self.executable else self.native.foreground_edge())
         if not self.hwnd:
             raise DesktopUnavailable("请打开常用 Edge 并将目标窗口留在前台", "EDGE_FOCUS_UNAVAILABLE")
-        existing = self._tabs()
-        if len([item for item in existing if self._selected(item)]) != 1:
-            raise DesktopUnavailable("无法确认 Edge 当前标签", "RECORDING_TAB_INACTIVE")
+        deadline = monotonic_ms() + 3000 if self.executable else 0
+        while True:
+            self.control.guard()
+            self.require_window()
+            existing, selected = self._tab_selection()
+            if len(selected) == 1:
+                break
+            if not deadline or monotonic_ms() >= deadline:
+                raise DesktopUnavailable("无法确认录制浏览器的当前标签", "RECORDING_TAB_INACTIVE")
+            self.control.pause(65)
         previous = {tuple(item.GetRuntimeId()) for item in existing}
         self.control.guard()
         self.require_window()
-        self.native.open_edge_tab(self.hwnd, url)
+        use_address_bar = self.executable or urlsplit(url).hostname != "127.0.0.1"
+        if use_address_bar:
+            self.input.hotkey("ctrl", "t")
+        else:
+            self.native.open_edge_tab(self.hwnd, url)
+        self.open_requested = True
         deadline = monotonic_ms() + 3000
         while monotonic_ms() < deadline:
             self.control.guard()
             self.require_window()
-            candidates = [item for item in self._tabs() if self._selected(item) and tuple(item.GetRuntimeId()) not in previous]
+            _, selected = self._tab_selection()
+            try:
+                candidates = [(item, identity) for item in selected if (identity := tuple(item.GetRuntimeId())) not in previous]
+            except COMError:
+                candidates = []
             if len(candidates) == 1:
-                self.item = candidates[0]
-                self.identity = tuple(self.item.GetRuntimeId())
+                self.item, self.identity = candidates[0]
                 break
             self.control.pause(65)
         self.require_selected()
+        if use_address_bar:
+            # 在已识别的标签中写入完整 HTTP 地址，避免串窗或被升级到 HTTPS。
+            self.input.hotkey("ctrl", "l")
+            self._wait_for_address_bar().SetValue(url)
+            self._wait_for_address_bar(url)
+            self.input.press("enter")
+
+    def _wait_for_address_bar(self, url=None):
+        deadline = monotonic_ms() + 2000
+        while True:
+            self.control.guard()
+            self.require_selected()
+            edit = self.uia.GetFocusedControl()
+            if (edit and edit.ControlTypeName == "EditControl" and edit.HasKeyboardFocus
+                    and (edit.AutomationId == "view_1017"
+                         or (edit.AutomationId == "view_1012" and edit.ClassName == "OmniboxViewViews"))):
+                value = edit.GetValuePattern()
+                if value and (url is None or value.Value == url):
+                    self.require_selected()
+                    return value
+            if monotonic_ms() >= deadline:
+                raise DesktopUnavailable("无法在录制标签的地址栏确认完整 HTTP 地址", "PAGE_UNAVAILABLE")
+            self.control.pause(35)
 
     def confirm(self):
         self.require_selected()
         self.confirmed = True
 
     def require_window(self):
-        if self.native.get_foreground() != self.hwnd:
-            raise DesktopUnavailable("录制窗口失焦", "EDGE_FOCUS_UNAVAILABLE")
+        if self.native.get_foreground() != self.hwnd or (self.executable and not self.native.matches_browser(self.hwnd, self.executable)):
+            raise DesktopUnavailable("录制窗口失焦或进程已变化",
+                                     "BROWSER_FOCUS_UNAVAILABLE" if self.executable else "EDGE_FOCUS_UNAVAILABLE")
 
     def require_selected(self):
         self.require_window()
@@ -118,15 +174,52 @@ class RecordingTab:
             raise DesktopUnavailable("无法确认录制标签", "RECORDING_TAB_INACTIVE") from error
         raise DesktopUnavailable("录制标签已切换或关闭", "RECORDING_TAB_INACTIVE")
 
-    def close(self):
-        if not self.confirmed:
-            return
+    def close(self, verify=False):
+        if self.confirmed:
+            invoked = verify and self._invoke_owned_close()
+            if not invoked:
+                try:
+                    self.require_selected()
+                    self.input.hotkey("ctrl", "w")
+                except DesktopUnavailable:
+                    # 快捷键只能发给已确认且仍选中的自测标签。
+                    pass
+        if not verify or not self.open_requested:
+            return True
+        if self.identity is None:
+            return False
+        deadline = monotonic_ms() + 1500
+        while True:
+            try:
+                tabs = self._tabs()
+                if tabs and all(tuple(item.GetRuntimeId()) != self.identity for item in tabs):
+                    return True
+            except Exception:
+                pass
+            if monotonic_ms() >= deadline:
+                return False
+            sleep(0.05)
+
+    def _invoke_owned_close(self):
         try:
-            self.require_selected()
-            self.input.hotkey("ctrl", "w")
-        except DesktopUnavailable:
-            # 用户切走后保留该标签，避免对用户当前所在标签发送关闭快捷键。
+            tabs = self._tabs()
+            owned = next((tab for tab in tabs if tuple(tab.GetRuntimeId()) == self.identity), None)
+            if owned is None:
+                return bool(tabs)
+            names = {"close tab", "关闭标签页", "關閉索引標籤", "關閉分頁"}
+            buttons = [item for item in _controls(owned)
+                       if item.ControlTypeName == "ButtonControl" and item.Name.strip().lower() in names]
+            pattern = buttons[0].GetInvokePattern() if len(buttons) == 1 else None
+        except Exception:
+            return False
+        if pattern is None:
+            return False
+        try:
+            pattern.Invoke()
+        except Exception:
+            # 调用可能已送达，避免再用快捷键误关随后选中的标签。
             pass
+        return True
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -156,9 +249,13 @@ class RecordingPage:
         except HTTPError as error:
             if error.code in (403, 404):
                 raise DesktopUnavailable("录制观察会话已关闭", "PAGE_UNAVAILABLE") from error
+            if error.code == 409:
+                return None
             raise StepError() from error
         except (OSError, URLError, ValueError) as error:
             raise StepError() from error
+        if result is None:
+            return None
         if not isinstance(result, dict):
             raise StepError()
         if not isinstance(result.get("title"), str) or not result["title"].startswith(self.marker):
@@ -193,7 +290,7 @@ class EdgeObserver:
             except StepError:
                 failure = DesktopUnavailable("业务界面未通过录前检查", "FRAME_UNAVAILABLE")
             except DesktopUnavailable as error:
-                if error.code != "VIEWPORT_UNAVAILABLE":
+                if error.code not in ("VIEWPORT_UNAVAILABLE", "PAGE_OBSERVATION_TIMEOUT"):
                     raise
                 failure = error
             if monotonic_ms() >= deadline:
@@ -210,9 +307,17 @@ class EdgeObserver:
             self.capture.guard()
 
     def _read(self, target=None, require_focus=True):
-        self.guard()
-        page = self.page.read(self.elements[target] if target is not None else None)
-        self.guard()
+        locator = self.elements[target] if target is not None else None
+        deadline = monotonic_ms() + 2200
+        while True:
+            self.guard()
+            page = self.page.read(locator)
+            self.guard()
+            if page is not None:
+                break
+            if monotonic_ms() >= deadline:
+                raise DesktopUnavailable("未收到录制页面观察响应", "PAGE_OBSERVATION_TIMEOUT")
+            self.control.pause(65, self.guard)
         if require_focus and page.get("focused") is not True:
             raise DesktopUnavailable("录制网页没有键盘焦点", "RECORDING_TAB_INACTIVE")
         return page
@@ -222,7 +327,7 @@ class EdgeObserver:
         size = page.get("viewport")
         title = page.get("title")
         if not isinstance(size, list) or len(size) != 2 or any(type(value) is not int or value <= 0 for value in size):
-            raise DesktopUnavailable("无法读取 Edge 页面视口", "VIEWPORT_UNAVAILABLE")
+            raise DesktopUnavailable("无法读取录制浏览器页面视口", "VIEWPORT_UNAVAILABLE")
         root = self.uia.ControlFromHandle(self.hwnd)
         candidates = []
         for item in _controls(root):
@@ -235,24 +340,27 @@ class EdgeObserver:
                 continue
             candidates.append(viewport)
         if len(candidates) != 1:
-            raise DesktopUnavailable("无法用 Edge 文档视口校准物理坐标", "VIEWPORT_UNAVAILABLE")
+            raise DesktopUnavailable("无法用浏览器文档视口校准物理坐标", "VIEWPORT_UNAVAILABLE")
         return candidates[0], size
 
     def _position(self, target):
         result = self._read(target)
-        if result.get("count") != 1 or not result.get("visible"):
-            raise StepError()
+        if result.get("count") != 1:
+            count = result.get("count")
+            raise StepError(diagnostic=f"定位匹配 {count} 个目标" if count else "找不到目标")
+        if not result.get("visible"):
+            raise StepError(diagnostic="目标不可见")
         state = result.get("state")
         box = result.get("box")
         if not isinstance(box, dict) or not isinstance(state, dict) or state.get("hit") is not True:
-            raise StepError()
+            raise StepError(diagnostic="目标被遮挡或超出视口")
         viewport, size = self._viewport(result)
         try:
             rect = map_rect(box, viewport, size, self.screen.bounds)
         except (ValueError, TypeError, KeyError) as error:
-            raise StepError() from error
+            raise StepError(diagnostic="无法将目标映射到桌面坐标") from error
         if not self.native.unobstructed(self.hwnd, *_center(rect)):
-            raise StepError()
+            raise StepError(diagnostic="目标位置被其他桌面窗口遮挡")
         return rect, state
 
     def _move(self, point, duration):
@@ -308,18 +416,29 @@ class EdgeObserver:
             raise StepError()
         if op == "press":
             if not state["focused"]:
-                raise StepError()
+                raise StepError(diagnostic="目标未获得键盘焦点")
             self.guard()
             self.input.press(action["key"])
             return
         if state["disabled"] or (op == "replaceAscii" and not state["editable"]):
-            raise StepError()
+            raise StepError(diagnostic="目标已禁用" if state["disabled"] else "目标不可编辑")
         point = _center(rect)
-        self._move(point, self.profile["moveMs"])
-        self.control.pause(self.profile["preClickMs"], self.guard)
-        current, state = self._position(target)
-        if current != rect or tuple(self.input.position()) != point or state["disabled"]:
-            raise StepError()
+        for attempt in range(3):
+            move_ms = self.profile["moveMs"] if attempt == 0 else min(self.profile["moveMs"], 120)
+            pause_ms = self.profile["preClickMs"] if attempt == 0 else min(self.profile["preClickMs"], 50)
+            self._move(point, move_ms)
+            self.control.pause(pause_ms, self.guard)
+            current, state = self._position(target)
+            if tuple(self.input.position()) != point:
+                raise DesktopUnavailable("点击前鼠标位置发生变化", "POINTER_MOVED")
+            if state["disabled"]:
+                raise StepError(diagnostic="目标在点击前变为禁用")
+            updated = _center(current)
+            if updated == point:
+                break
+            point = updated
+        else:
+            raise StepError(diagnostic="控件位置持续变化，无法稳定点击")
         self.guard()
         if op == "scroll":
             self.input.scroll(action["notches"])

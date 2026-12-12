@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { scopePlanIssues, sourceRequirementIds } from './scope.js';
+import { AiTaskError } from './ai/contracts.js';
 import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { strFromU8, strToU8, zipSync } from 'fflate';
@@ -8,7 +9,7 @@ import { createArtifactService, isSourcePath, openSourceArchive, recoverZipPubli
 import { checkPreparation, checkScriptManifest, currentPlan, currentProfile, planObject, PlanError, supportedActions, validatePlan, type Issue } from './plans.js';
 import type { StudioRepository, TaskRecord } from './store/repository.js';
 import { generatedStateLimit } from './system-source.js';
-import { acceptedScenario, applyScenario, orderScenarios, planRecords, scenarioKey, scriptScenarios, type Scenario } from './script-scenarios.js';
+import { acceptedScenario, applyScenario, orderScenarios, planRecords, retargetExpiredMarkers, scenarioKey, scriptScenarios, type Scenario } from './script-scenarios.js';
 
 type SourceRef = {
   projectId: string;
@@ -29,10 +30,13 @@ export type ScriptPackage = { manifest: Manifest; archive: Uint8Array };
 type PlanSubmission = { draft: Record<string, unknown>; editToken: string };
 type OperationDraft = { sourceId: string; editToken: string; body: Record<string, unknown>; generated?: Record<string, unknown> };
 type RepairInput = { taskId: string; editToken: string; featureId: string; body: Record<string, unknown>; instruction: string; signal: AbortSignal };
+type PreflightData = { initialState?: unknown };
 export type RehearsalResult = { ok: true } | { ok: false; code: string; message: string; stepId?: string; checks?: unknown };
 type OperationOptions = {
   draft(projectId: string, editToken: string): OperationDraft;
-  rehearse(projectId: string, taskId: string, input: ReturnType<typeof compileInputs>, signal: AbortSignal,
+  preflight?(projectId: string, input: ReturnType<typeof compileInputs>, signal: AbortSignal,
+    onStep: (stepId: string) => void, data: PreflightData): Promise<RehearsalResult>;
+  rehearse?(projectId: string, taskId: string, input: ReturnType<typeof compileInputs>, signal: AbortSignal,
     onStep: (stepId: string) => void): Promise<RehearsalResult>;
   repair?(projectId: string, input: RepairInput): Promise<Record<string, unknown> | null>;
   prepare?(projectId: string, input: RepairInput): Promise<Record<string, unknown> | null>;
@@ -41,6 +45,8 @@ type Consent = { id: string; resolve: () => void };
 
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
 const maxReferenceBytes = 500_000;
+const maxRepairsPerStep = 4;
+const maxRepairsPerTask = 12;
 const templateFiles = ['execute.py', 'README.md', 'requirements.txt'] as const;
 
 function rejectSource(message: string, field?: string): never {
@@ -309,6 +315,28 @@ export function createScriptService(repository: StudioRepository, options?: Oper
       ...(checks !== undefined ? { checks } : {}) };
   }
 
+  async function publishVerifiedScript(task: TaskRecord, snapshot: OperationDraft, source: SourceRef,
+    readyToken: string, body: Record<string, unknown>, input: ReturnType<typeof compileInputs>, keys: Map<string, string>,
+    verification: 'browser' | 'desktop', signal: AbortSignal) {
+    const output = await packageScript(input, scriptScenarios(body).map((part) => ({ key: keys.get(String(part.feature.id))!, part })));
+    signal.throwIfAborted();
+    await artifacts.publishArtifact(task.id, { kind: 'script', mime: 'application/zip', extension: '.zip', bytes: output.archive,
+      metadata: { ...output.manifest, operationPlanToken: snapshot.editToken, verification } }, (tx, file) => {
+      requireCurrent(task.projectId, snapshot, readyToken);
+      requireCoverage(task.projectId, body);
+      const project = tx.getProject(task.projectId)!;
+      const now = new Date().toISOString();
+      const published = tx.compareAndSavePlan({ projectId: task.projectId, expectedEditToken: readyToken,
+        nextEditToken: output.manifest.planToken, sourceArtifactId: snapshot.sourceId, body, state: 'ready', updatedAt: now });
+      if (!published.saved) throw new PlanError('PLAN_STALE', '操作方案或源码已改变，请重新生成演示脚本。', 409);
+      tx.updateProject({ ...project, stage: 'plan', updatedAt: now });
+      finish(tx, task, 'succeeded', { artifactId: file.id, manifest: output.manifest, verification });
+    });
+    if (repository.getTask(task.id)?.state === 'succeeded') return;
+    signal.throwIfAborted();
+    throw new PlanError('PLAN_STALE', '方案或任务状态已变更，脚本未发布。', 409);
+  }
+
   async function runOperation(task: TaskRecord, snapshot: OperationDraft, source: SourceRef, readyToken: string,
     execution: { controller: AbortController; consent?: Consent }, profile: ReturnType<typeof currentProfile>) {
     const signal = execution.controller.signal;
@@ -343,83 +371,121 @@ export function createScriptService(repository: StudioRepository, options?: Oper
         body = accepted;
       }
       details = {};
-      const repairs = new Map<string, number>();
+      const repairs = new Map<string, { attempts: number; evidence: string[] }>();
+      const tried = [body];
+      const preflightData: PreflightData = {};
+      let totalRepairs = 0;
+      const verification = options!.preflight ? 'browser' : 'desktop';
+      const verificationLabel = verification === 'browser' ? '浏览器自测' : '桌面自测';
       for (;;) {
         signal.throwIfAborted();
         requireCurrent(task.projectId, snapshot, readyToken);
         requireCoverage(task.projectId, body);
         const input = compileInputs(body, source, profile);
-        const output = await packageScript(input, scriptScenarios(body).map((part) => ({ key: keys.get(String(part.feature.id))!, part })));
-        await awaitConsent(task, execution);
-        signal.throwIfAborted();
         requireCurrent(task.projectId, snapshot, readyToken);
-        requireCoverage(task.projectId, body);
-        const result = await options!.rehearse(task.projectId, task.id, input, signal, (stepId) => {
-          const progress = rehearsalDetails(body, stepId);
-          changePhase(task.id, 'rehearsal_step', progress.label || '正在自测操作步骤', { details: progress });
-        });
+        let result: RehearsalResult;
+        if (options!.preflight) {
+          const verify = () => options!.preflight!(task.projectId, input, signal, (stepId) => {
+            const progress = rehearsalDetails(body, stepId);
+            changePhase(task.id, 'rehearsal_preflight', `浏览器自测 · ${progress.label || '执行演示步骤'}`, { details: progress });
+          }, preflightData);
+          changePhase(task.id, 'rehearsal_preflight', '正在浏览器自测演示脚本');
+          result = await verify();
+          if (!result.ok && result.code === 'PREFLIGHT_UNAVAILABLE') {
+            signal.throwIfAborted();
+            requireCurrent(task.projectId, snapshot, readyToken);
+            changePhase(task.id, 'rehearsal_preflight', '正在重建浏览器自测会话');
+            result = await verify();
+          }
+        } else {
+          await awaitConsent(task, execution);
+          signal.throwIfAborted();
+          requireCurrent(task.projectId, snapshot, readyToken);
+          requireCoverage(task.projectId, body);
+          result = await options!.rehearse!(task.projectId, task.id, input, signal, (stepId) => {
+            const progress = rehearsalDetails(body, stepId);
+            changePhase(task.id, 'rehearsal_step', progress.label || '正在自测操作步骤', { details: progress });
+          });
+        }
         signal.throwIfAborted();
         if (result.ok) {
-          await artifacts.publishArtifact(task.id, { kind: 'script', mime: 'application/zip', extension: '.zip', bytes: output.archive,
-            metadata: { ...output.manifest, operationPlanToken: snapshot.editToken } }, (tx, file) => {
-            requireCurrent(task.projectId, snapshot, readyToken);
-            requireCoverage(task.projectId, body);
-            const project = tx.getProject(task.projectId)!;
-            const now = new Date().toISOString();
-            const published = tx.compareAndSavePlan({ projectId: task.projectId, expectedEditToken: readyToken,
-              nextEditToken: output.manifest.planToken, sourceArtifactId: snapshot.sourceId, body, state: 'ready', updatedAt: now });
-            if (!published.saved) throw new PlanError('PLAN_STALE', '操作方案或源码已改变，请重新生成演示脚本。', 409);
-            tx.updateProject({ ...project, stage: 'plan', updatedAt: now });
-            finish(tx, task, 'succeeded', { artifactId: file.id, manifest: output.manifest });
-          });
-          if (repository.getTask(task.id)?.state === 'succeeded') return;
-          signal.throwIfAborted();
-          throw new PlanError('PLAN_STALE', '方案或任务状态已变更，脚本未发布。', 409);
+          await publishVerifiedScript(task, snapshot, source, readyToken, body, input, keys, verification, signal);
+          return;
         }
         details = result.stepId ? rehearsalDetails(body, result.stepId, result.checks) : {};
         if (result.code === 'TASK_CANCELLED') { execution.controller.abort(); signal.throwIfAborted(); }
+        const realigned = verification === 'browser' && result.code === 'STEP_FAILED' && result.stepId
+          ? retargetExpiredMarkers(body, result.stepId, result.checks) : undefined;
+        if (realigned && !tried.some((previous) => isDeepStrictEqual(previous, realigned))) {
+          // 复测必须定位新的标框，同时继续验证前一步的提示及后续业务结果。
+          body = realigned;
+          tried.push(body);
+          changePhase(task.id, 'rehearsal_repair', '将短时提示标框改为本步骤已核对的结果，重新自测', { details });
+          continue;
+        }
         const featureId = details.featureId;
         if (result.code !== 'STEP_FAILED' || !result.stepId || typeof featureId !== 'string' || !options!.repair) {
           throw new PlanError(result.code, result.message, 422);
         }
         let candidate: Record<string, unknown> | null = null;
-        let previousIssue = '';
-        while ((repairs.get(featureId) ?? 0) < 2 && !candidate) {
+        const repair = repairs.get(result.stepId) ?? { attempts: 0, evidence: [] };
+        repairs.set(result.stepId, repair);
+        repair.evidence.push(`实测失败：${result.message}。${JSON.stringify(result.checks ?? []).slice(0, 1300)}`);
+        while (repair.attempts < maxRepairsPerStep && totalRepairs < maxRepairsPerTask && !candidate) {
           signal.throwIfAborted();
-          const attempt = (repairs.get(featureId) ?? 0) + 1;
-          repairs.set(featureId, attempt);
+          requireCurrent(task.projectId, snapshot, readyToken);
+          const attempt = ++repair.attempts;
+          totalRepairs++;
           changePhase(task.id, 'rehearsal_repair', `正在自动修复失败步骤（第 ${attempt} 轮）`, { details });
-          const proposed = await options!.repair(task.projectId, { taskId: task.id, editToken: snapshot.editToken, featureId, body, signal,
-            instruction: `依据源码修正步骤 ${result.stepId} 的定位、必要的执行动作或等待时间。保留业务内容、全部结果检查和其他步骤。错误为 ${result.message}。实际检查为 ${JSON.stringify(result.checks ?? []).slice(0, 4000)}。${previousIssue}` });
+          let proposed;
+          try {
+            proposed = await options!.repair(task.projectId, { taskId: task.id, editToken: snapshot.editToken, featureId, body, signal,
+              instruction: `依据源码和${verificationLabel}修正步骤 ${result.stepId} 的定位、动作或等待时间。保留业务内容、全部结果检查和其他步骤。每次从初始演示数据执行完整脚本。根据以下记录提出与已试方法不同的修复。\n${repair.evidence.join('\n').slice(-4000)}` });
+          } catch (error) {
+            if (!(error instanceof AiTaskError || error instanceof PlanError) ||
+                !['OUTPUT_INVALID', 'SOURCE_CHECK_FAILED'].includes(error.code)) throw error;
+            repair.evidence.push(`上一轮交付未被接受：${error.message}`);
+            continue;
+          }
           const accepted = proposed && acceptedScenario(body, proposed, featureId, result.stepId);
           if (!accepted || isDeepStrictEqual(accepted, body)) {
-            previousIssue = !proposed || isDeepStrictEqual(accepted, body) ? '上一轮未提供有效改动，请依据源码重新检查动作与初始化条件。'
-              : '上一轮改动超出范围，请只修正失败步骤并保留所有结果检查。';
+            repair.evidence.push(!proposed || isDeepStrictEqual(accepted, body) ? '上一轮未提供有效改动。'
+              : '上一轮改动超出范围，请只修正失败步骤并保留所有结果检查。');
+            continue;
+          }
+          if (tried.some((previous) => isDeepStrictEqual(previous, accepted))) {
+            repair.evidence.push('上一轮返回了已验证过的候选，请换一种修复方法。');
             continue;
           }
           try {
             compileInputs(accepted, source, profile);
             candidate = accepted;
+            const changed = planRecords(accepted.steps).find(({ id }) => id === result.stepId);
+            const previousElements = new Map(planRecords(body.elements).map((element) => [element.id, element]));
+            const elements = planRecords(accepted.elements).filter((element) => !isDeepStrictEqual(previousElements.get(element.id), element));
+            repair.evidence.push(`第 ${attempt} 轮待验证：${JSON.stringify({ actions: changed?.actions, timeoutMs: changed?.timeoutMs, elements }).slice(0, 1200)}`);
           } catch (error) {
             if (!(error instanceof PlanError)) throw error;
-            previousIssue = `上一轮未通过脚本校验。${error.message} ${error.field ?? ''}`;
+            repair.evidence.push(`上一轮未通过脚本校验。${error.message} ${error.field ?? ''}`);
           }
         }
         if (!candidate) throw new PlanError('REHEARSAL_NEEDS_INPUT',
-          `已尝试两轮自动修复，仍未通过。请核对该步骤的操作、演示数据和预期结果。`, 422);
+          `已自动尝试修复 ${totalRepairs} 轮，${verificationLabel}仍未通过。${result.message}`, 422);
         body = candidate;
+        tried.push(body);
       }
     } catch (error) {
       const cancelled = signal.aborted || repository.getTask(task.id)?.state === 'cancelling';
       const payload = cancelled ? { code: 'TASK_CANCELLED', message: '演示脚本生成或自测已停止。' }
         : error instanceof PlanError ? { ...details, code: error.code, message: error.message, field: error.field }
+          : error instanceof AiTaskError ? { ...details, code: error.code, message: error.message }
           : { ...details, code: 'OUTPUT_INVALID', message: '无法完成演示脚本生成或自测。' };
       repository.transaction((tx) => finish(tx, task, cancelled ? 'cancelled' : 'failed', { ...payload, retryable: !cancelled }));
     }
   }
 
   async function startOperation(projectId: string, requestId: string, operationPlanToken: string) {
-    if (!options) throw new PlanError('VALIDATION_FAILED', '当前工作台未配置演示脚本自测。', 422);
+    if (!options?.preflight && !options?.rehearse) throw new PlanError('VALIDATION_FAILED', '当前工作台未配置演示脚本自测。', 422);
     const request = { operation: 'rehearse_script', operationPlanToken };
     const reused = priorRequest(projectId, requestId, request);
     if (reused) return reused;

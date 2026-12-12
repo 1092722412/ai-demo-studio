@@ -8,10 +8,10 @@ import { resolveProfile } from '../dist-server/settings.js';
 import { initializeStore } from '../dist-server/store/repository.js';
 import { injectHttp } from '../test-support/http-inject.mjs';
 
-async function fixture(t) {
+async function fixture(t, recordingOptions) {
   const root = await mkdtemp(join(tmpdir(), 'studio-settings-'));
   const repository = await initializeStore(root);
-  const app = createHttpApp({ repository, tasks: {} });
+  const app = createHttpApp({ repository, tasks: {}, recordingOptions });
   t.after(async () => {
     await app.close();
     repository.close();
@@ -92,6 +92,61 @@ test('录制域名可保存和清除，拒绝完整网址、数字 IP 和端口'
   assert.equal((await save('another.test', initial.headers.etag)).statusCode, 409);
   assert.deepEqual(repository.getSettings('global').values, {});
   assert.equal((await save('', saved.headers.etag)).json().data.hostname, null);
+});
+
+test('录制浏览器默认 Edge，可保存 Chrome 并拒绝无效路径和过期令牌', async (t) => {
+  const valid = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+  const { app, repository } = await fixture(t, { resolveBrowser: async ({ executablePath }) =>
+    executablePath === valid ? valid : null });
+  const url = '/api/v1/recording-browser';
+  const initial = await injectHttp(app, { method: 'GET', url });
+  assert.equal(initial.json().data.browser, 'edge');
+  assert.equal(initial.json().data.executablePath, null);
+  const save = (payload, token, headers = {}) => injectHttp(app, { method: 'PUT', url, payload,
+    headers: { ...(token ? { 'if-match': token } : {}), ...headers } });
+  const chrome = { browser: 'chrome', executablePath: valid };
+  assert.equal((await save(chrome)).statusCode, 428);
+  assert.equal((await save(chrome, initial.headers.etag, { origin: 'http://example.test' })).statusCode, 403);
+  for (const executablePath of ['chrome.exe', 'C:\\Other\\msedge.exe', 'C:\\Other\\chrome.exe', '\\\\server\\share\\chrome.exe']) {
+    assert.equal((await save({ ...chrome, executablePath }, initial.headers.etag)).statusCode, 422);
+  }
+  const saved = await save(chrome, initial.headers.etag);
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.deepEqual(repository.getSettings('recording-browser').values, chrome);
+  assert.equal((await save({ ...chrome, executablePath: null }, initial.headers.etag)).statusCode, 409);
+  assert.equal((await save({ ...chrome, executablePath: null }, saved.headers.etag)).json().data.executablePath, null);
+});
+
+test('演示表现整页原子保存，保留旧接口并拒绝跨区冲突和无效路径', async (t) => {
+  const { app, read } = await fixture(t, { resolveBrowser: async () => null });
+  const url = '/api/v1/presentation-settings/editor';
+  const addressUrl = '/api/v1/recording-address';
+  const browserUrl = '/api/v1/recording-browser';
+  const put = (path, payload, token) => injectHttp(app, { method: 'PUT', url: path, payload,
+    headers: token ? { 'if-match': token } : {} });
+  const initial = await read(url);
+  const body = { values: { moveMs: 950 }, hostname: 'demo.test', recordingBrowser: { browser: 'chrome', executablePath: null } };
+  assert.equal(initial.statusCode, 200, initial.body);
+  assert.equal(initial.json().data.browser, 'edge');
+  assert.equal((await put(url, body)).statusCode, 428);
+  const invalid = await put(url, { ...body, recordingBrowser: { browser: 'chrome', executablePath: 'C:\\missing\\chrome.exe' } }, initial.headers.etag);
+  assert.equal(invalid.statusCode, 422, invalid.body);
+  assert.equal(invalid.json().error.field, 'executablePath');
+  assert.deepEqual((await read(url)).json().data, initial.json().data);
+
+  assert.equal((await put(addressUrl, { hostname: 'changed.test' }, (await read(addressUrl)).headers.etag)).statusCode, 200);
+  assert.equal((await put(url, body, initial.headers.etag)).statusCode, 409);
+  assert.equal((await read('/api/v1/presentation-settings')).json().data.profile.moveMs, initial.json().data.profile.moveMs);
+  assert.equal((await read(browserUrl)).json().data.browser, 'edge');
+
+  const saved = await put(url, body, (await read(url)).headers.etag);
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal(saved.json().data.profile.moveMs, 950);
+  assert.equal((await read(addressUrl)).json().data.hostname, 'demo.test');
+  assert.equal((await read(browserUrl)).json().data.browser, 'chrome');
+  const addressToken = (await read(addressUrl)).headers.etag;
+  assert.equal((await put(url, { values: { preClickMs: 500 } }, saved.headers.etag)).statusCode, 200);
+  assert.equal((await read(addressUrl)).headers.etag, addressToken);
 });
 
 test('设置按叶子继承并记录来源，null 清除覆盖，重开后保留', async (t) => {

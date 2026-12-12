@@ -107,6 +107,7 @@ test('取消任务等待适配器确认并释放项目执行权', async () => {
 });
 
 test('无法确认停止的 Worker 保持 interrupted 状态并占用项目', async () => {
+  const traces = [];
   const service = new TaskService({
     adapter: {
       probe: async () => ({ available: true, capabilities: { purposes: [] }, detail: '' }),
@@ -116,12 +117,13 @@ test('无法确认停止的 Worker 保持 interrupted 状态并占用项目', as
         ), { once: true });
       }),
     },
-    createRuntime: () => runtime(),
+    createRuntime: () => ({ ...runtime(), recordTrace: (span) => traces.push(span) }),
   });
 
   await service.startAi(input('task-uncertain'));
   await waitForState(service, 'task-uncertain', 'running');
   await service.cancel('task-uncertain');
   await waitForState(service, 'task-uncertain', 'interrupted');
+  assert.ok(traces.some(({ name, state, errorCode }) => name === 'round' && state === 'interrupted' && errorCode === 'WORKER_LOST'));
   await assert.rejects(service.startAi(input('task-blocked')), { code: 'REQUEST_CONFLICT' });
 });

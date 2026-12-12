@@ -2,7 +2,7 @@ import type { DemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
 import type { StoryboardScene } from '../../shared/storyboard.mjs';
 import type { Issue } from '../plans.js';
 
-export type AiPurpose = 'discuss' | 'requirements' | 'system' | 'plan';
+export type AiPurpose = 'discuss' | 'requirements' | 'system' | 'plan' | 'handoff';
 export type AiTextSource = 'user' | 'project' | 'action';
 
 export type AiCapabilities = {
@@ -39,7 +39,15 @@ export type ContextBundle = {
   storyboardFeedback?: { itemId: string; scene: StoryboardScene | null };
   uiPreset?: DemoUiSnapshot | null;
   generationFeedback?: string[];
+  generationCandidate?: SystemDelivery;
   planFeedback?: string[];
+  handoff?: {
+    stage: string;
+    scriptReady: boolean;
+    recording?: { state: string; message?: string };
+    video?: { videoArtifactId: string; timeMs: number; durationMs: number;
+      cues: { startMs: number; endMs: number; text: string }[] };
+  };
   attachmentIndex?: Array<{ artifactId: string; path: string; mime: string; bytes: number; name: string }>;
   skill: { name: string; text: string; digest: string };
   toolNames: string[];
@@ -47,11 +55,15 @@ export type ContextBundle = {
 
 export type ResolvedConnection = {
   id: string;
-  kind: 'codex' | 'workbuddy' | 'api-key';
+  kind: 'codex' | 'external' | 'api-key' | 'acp';
   provider: string;
   model: string;
   baseUrl?: string | null;
   credential?: string | null;
+  agentId?: string;
+  executablePath?: string;
+  authMethod?: string;
+  checkedVersion?: string;
 };
 
 export type AiInput = {
@@ -63,6 +75,7 @@ export type AiInput = {
   textSource?: AiTextSource;
   messageId: string;
   context: ContextBundle;
+  generationCandidate?: SystemDelivery;
   nativeSessionRef: string | null;
   limits: { maxSteps: number; maxOutputBytes: number };
 };
@@ -74,6 +87,7 @@ export function isScopedSystemTurn({ purpose, context }: AiInput): boolean {
 
 export type AiEvent =
   | { type: 'session.bound'; nativeSessionRef: string }
+  | { type: 'session.restarted'; description: string }
   | { type: 'message.delta'; text: string }
   | { type: 'tool.started'; callId: string; name: string; label: string }
   | { type: 'tool.finished'; callId: string; ok: boolean; summary: string }
@@ -82,6 +96,7 @@ export type AiEvent =
       requestId: string;
       description: string;
       options: string[];
+      choices?: Array<{ id: string; label: string }>;
       questions?: Array<{
         id: string;
         header: string;
@@ -101,13 +116,14 @@ export type ToolGateway = {
   ): Promise<{ ok: boolean; data?: unknown; error?: { code: string; message: string } }>;
 };
 
-export type AiRuntime = {
+export type AiRuntime = import('../run-trace.js').TraceRuntime & {
   connection: ResolvedConnection;
   projectRoot: string;
   signal: AbortSignal;
   emit(event: AiEvent): Promise<void>;
   tools: ToolGateway;
   awaitPermission?(event: Extract<AiEvent, { type: 'permission.requested' }>): Promise<unknown>;
+  invalidateSession?(nativeSessionRef: string): void;
   recordInput?(entry: AiInputEntry): void;
   priorSkill?(threadId: string, digest: string): SkillReadRef | null;
 };
@@ -166,6 +182,8 @@ export type AiErrorCode =
   | 'VALIDATION_FAILED'
   | 'CONNECTION_UNAVAILABLE'
   | 'AUTH_REQUIRED'
+  | 'ACCESS_DENIED'
+  | 'QUOTA_EXCEEDED'
   | 'CAPABILITY_UNSUPPORTED'
   | 'REQUEST_CONFLICT'
   | 'OUTPUT_INVALID'
@@ -190,10 +208,14 @@ export class AiTaskError extends Error {
 }
 
 export type AiAdapter = {
-  probe(connection: ResolvedConnection): Promise<{
+  probe(connection: ResolvedConnection, options?: { full?: boolean }): Promise<{
     available: boolean;
     capabilities: AiCapabilities;
     detail: string;
+    checks?: { startup: boolean; structuredOutput: boolean; tools: boolean };
+    model?: string | null;
+    version?: string;
+    status?: 'ready' | 'startup' | 'auth_required' | 'failed';
   }>;
   execute(input: AiInput, runtime: AiRuntime): Promise<AiResult>;
 };

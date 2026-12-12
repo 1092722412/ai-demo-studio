@@ -1,6 +1,6 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import multipart from '@fastify/multipart';
-import { open } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { demoUiPreviewDocument } from '../server/demo-ui-preview.mjs';
 import { createProjectsService, type HttpServiceError, type ProjectAdapterContext } from './services/projects.js';
@@ -9,10 +9,12 @@ import type { StudioRepository } from './store/repository.js';
 import type { TaskService } from './tasks.js';
 import { createSettingsService, currentProfile } from './settings.js';
 import { createConnectionsService } from './connections.js';
+import { discoverAcpAgents, listAgentTypes } from './ai/agent-registry.js';
 import { createArtifactJobs } from './services/artifact-jobs.js';
 import { maxAttachmentBytes } from './attachments.js';
 import { createPlanService, planObject, PlanError, validatePlan, type Issue } from './plans.js';
 import { createScriptService, sourceBindingIssue } from './scripts.js';
+import { checkScriptInBrowser } from '../server/script-browser-check.mjs';
 import { videoRange } from './artifacts.js';
 import { createRequirementsService } from './requirements.js';
 import { createPreviewService } from './preview.js';
@@ -53,7 +55,7 @@ export function createHttpApp({
 }): StudioHttpApp {
   const previews = createPreviewService(repository);
   const projects = createProjectsService(repository, tasks, adapters, previews.retire);
-  const settings = createSettingsService(repository);
+  const settings = createSettingsService(repository, recordingOptions?.resolveBrowser);
   const connections = createConnectionsService(repository, connectionProbes, credentialStorage);
   const artifactJobs = createArtifactJobs(repository);
   const plans = createPlanService(repository);
@@ -63,7 +65,21 @@ export function createHttpApp({
   const recordings = createRecordingService(repository, previews.recordingTarget, { ...recordingOptions,
     resolveRehearsalTarget: recordingOptions?.resolveRehearsalTarget ?? previews.rehearsalTarget }, media);
   const operationPlans = createOperationPlanService(repository, projects);
-  const scripts = createScriptService(repository, { draft: operationPlans.draftForScript, rehearse: recordings.rehearse,
+  const scripts = createScriptService(repository, { draft: operationPlans.draftForScript,
+    async preflight(id, input, signal, onStep, data) {
+      const resolveTarget = recordingOptions?.resolveRehearsalTarget ?? previews.rehearsalTarget;
+      const strategy = data.initialState === undefined ? input.preparation.strategy : 'custom';
+      const target = await resolveTarget(id, input.manifest.sourceArtifactId, strategy);
+      try {
+        let candidate = input;
+        if (input.preparation.strategy === 'keep' && target.data) {
+          data.initialState ??= JSON.parse(await readFile(target.data.statePath, 'utf8'));
+          candidate = { ...input, preparation: { ...input.preparation, strategy: 'custom', state: data.initialState } };
+        }
+        return await (recordingOptions?.checkScriptInBrowser ?? checkScriptInBrowser)(target, candidate, signal, onStep);
+      }
+      finally { await target.close?.(); }
+    },
     repair: (id, input) => operationPlans.repair(id, { ...input, mode: 'repair' }),
     prepare: (id, input) => operationPlans.repair(id, { ...input, mode: 'prepare' }) });
   function operationPlanState(projectId: string) {
@@ -181,8 +197,11 @@ export function createHttpApp({
   app.setNotFoundHandler((_request, reply) => sendError(reply, 404, 'VALIDATION_FAILED', '未找到接口。'));
 
   app.get('/api/v1/projects', async (_request, reply) => sendData(reply, 200, projects.listProjects()));
+  app.get('/api/v1/agent-types', async (_request, reply) => sendData(reply, 200, listAgentTypes()));
+  app.post('/api/v1/agent-types/discover', async (_request, reply) => sendData(reply, 200, await discoverAcpAgents()));
   app.get('/api/v1/connections', async (_request, reply) => sendData(reply, 200, connections.list()));
   app.post('/api/v1/connections', async (request, reply) => sendData(reply, 201, await connections.create(request.body)));
+  app.post('/api/v1/connections/probe-draft', async (request, reply) => sendData(reply, 200, await connections.probeDraft(request.body)));
   app.patch<{ Params: { id: string } }>('/api/v1/connections/:id', async (request, reply) =>
     sendData(reply, 200, await connections.update(pathId(request.params.id), request.body)));
   app.delete<{ Params: { id: string } }>('/api/v1/connections/:id/credential', async (request, reply) => {
@@ -190,8 +209,14 @@ export function createHttpApp({
     return reply.code(204).send();
   });
   app.post<{ Params: { id: string } }>('/api/v1/connections/:id/probe', async (request, reply) =>
-    sendData(reply, 200, await connections.probe(pathId(request.params.id))));
+    sendData(reply, 200, await connections.probe(pathId(request.params.id), request.body)));
+  app.get('/api/v1/new-project-connection', async (_request, reply) => sendWithToken(reply, settings.readNewProjectConnection()));
+  app.put('/api/v1/new-project-connection', async (request, reply) => sendWithToken(reply,
+    settings.saveNewProjectConnection(objectBody(request.body).connectionId, request.headers['if-match'] ?? null)));
   app.get('/api/v1/presentation-settings', async (_request, reply) => sendWithToken(reply, settings.readPresentation()));
+  app.get('/api/v1/presentation-settings/editor', async (_request, reply) => sendWithToken(reply, settings.readPresentationEditor()));
+  app.put('/api/v1/presentation-settings/editor', async (request, reply) => sendWithToken(reply,
+    await settings.savePresentationEditor(objectBody(request.body), request.headers['if-match'] ?? null)));
   app.get('/api/v1/demo-ui-preset', async (_request, reply) => sendWithToken(reply, settings.readDemoUiPreset()));
   app.put('/api/v1/demo-ui-preset', async (request, reply) => sendWithToken(reply,
     settings.writeDemoUiPreset(objectBody(request.body), request.headers['if-match'] ?? null)));
@@ -203,6 +228,9 @@ export function createHttpApp({
   app.get('/api/v1/recording-address', async (_request, reply) => sendWithToken(reply, settings.readRecordingAddress()));
   app.put('/api/v1/recording-address', async (request, reply) => sendWithToken(reply,
     settings.saveRecordingAddress(objectBody(request.body).hostname, request.headers['if-match'] ?? null)));
+  app.get('/api/v1/recording-browser', async (_request, reply) => sendWithToken(reply, settings.readRecordingBrowser()));
+  app.put('/api/v1/recording-browser', async (request, reply) => sendWithToken(reply,
+    await settings.saveRecordingBrowser(objectBody(request.body), request.headers['if-match'] ?? null)));
   app.put('/api/v1/presentation-settings', async (request, reply) => sendWithToken(reply,
     settings.savePresentation(objectBody(request.body).values, request.headers['if-match'] ?? null)));
   app.get('/api/v1/settings', async (_request, reply) => sendWithToken(reply, settings.read('global')));
@@ -341,18 +369,23 @@ export function createHttpApp({
     return sendData(reply, cancelled.statusCode, cancelled.data);
   });
 
-  app.get<{ Params: { taskId: string } }>('/api/v1/tasks/:taskId/events', async (request, reply) => {
+  for (const diagnostic of [false, true]) app.get<{ Params: { taskId: string } }>(
+    `/api/v1/tasks/:taskId/${diagnostic ? 'trace' : 'events'}`, async (request, reply) => {
     const taskId = pathId(request.params.taskId);
-    if (!repository.getTask(taskId)) throw httpError('VALIDATION_FAILED', 404, '未找到任务。');
+    const task = repository.getTask(taskId);
+    const search = requestSearchParams(request);
+    if (!task || (diagnostic && task.projectId !== pathId(search.get('projectId') ?? ''))) {
+      throw httpError('VALIDATION_FAILED', 404, '未找到任务。');
+    }
     const headers = normalizeHeaders(request.headers);
-    const querySeq = parseSeq(requestSearchParams(request).get('afterSeq'));
+    const querySeq = parseSeq(search.get('afterSeq'));
     const lastEventId = parseSeq(headers['last-event-id'] ?? null);
     if (querySeq === null || lastEventId === null) throw httpError('VALIDATION_FAILED', 400, '事件游标无效。');
     const cursor = Math.max(querySeq, lastEventId);
     if (cursor > repository.getLastEventSeq(taskId)) throw httpError('VALIDATION_FAILED', 400, '事件序号超出当前范围。');
 
     reply.hijack();
-    await streamEvents(repository, taskId, cursor, request.raw, reply.raw, shutdown.signal);
+    await streamEvents(repository, taskId, cursor, request.raw, reply.raw, shutdown.signal, diagnostic);
   });
 
   app.get<{ Params: { artifactId: string } }>('/api/v1/artifacts/:artifactId/content', async (request, reply) => {
@@ -395,6 +428,7 @@ async function streamEvents(
   req: FastifyRequest['raw'],
   res: FastifyReply['raw'],
   shutdown: AbortSignal,
+  diagnostic: boolean,
 ): Promise<void> {
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, shutdown]);
@@ -412,7 +446,7 @@ async function streamEvents(
   const heartbeat = setInterval(() => { if (!res.destroyed) res.write(': keepalive\n\n'); }, 15_000);
   (heartbeat as unknown as { unref?: () => void }).unref?.();
   try {
-    for await (const event of readTaskEvents(repository, taskId, cursor, signal)) {
+    for await (const event of readTaskEvents(repository, taskId, cursor, signal, undefined, diagnostic)) {
       if (res.destroyed || signal.aborted) break;
       res.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
       if (terminalTypes.has(event.type)) break;

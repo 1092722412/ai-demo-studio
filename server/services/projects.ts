@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { AiInput, AiInputEntry, AiPurpose, ContextBundle, ResolvedConnection, ToolCallContext } from '../ai/contracts.js';
+import { readFile } from 'node:fs/promises';
+import type { AiInput, AiInputEntry, AiPurpose, ContextBundle, ResolvedConnection, SystemDelivery, ToolCallContext } from '../ai/contracts.js';
 import { AiTaskError } from '../ai/contracts.js';
 import type {
   ArtifactRecord,
@@ -12,18 +13,21 @@ import type {
 } from '../store/repository.js';
 import type { TaskService, TaskState } from '../tasks.js';
 import { artifactAvailability, createArtifactService } from '../artifacts.js';
-import { invalidatePlan, PlanError, planObject } from '../plans.js';
+import { checkRenderManifest, invalidatePlan, PlanError, planObject } from '../plans.js';
 import { buildSystemSource } from '../system-source.js';
-import { isMediaTask } from '../media.js';
-import { applyScopeAnalysis, applyStoryboardFeedback, confirmedScope, scopeToken as scopeEditToken, sourceScope,
+import { availableFile, isMediaTask, retryableCaptureRender } from '../media.js';
+import type { RenderManifest } from '../media-timeline.js';
+import { applyScopeAnalysis, applyStoryboardFeedback, confirmedScope, latestScopeBatch, scopeToken as scopeEditToken, sourceScope,
   storyboardToken, validatedPreviewTargets } from '../scope.js';
 import type { ScopeItem } from '../store/repository.js';
-import { resolveDemoUiSnapshot } from '../demo-ui-presets.js';
-import { parseDemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
+import { projectTemplateScope, resolveDemoUiSnapshot } from '../demo-ui-presets.js';
+import { parseDemoUiPreset, parseDemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
 import { operationSourceBinding } from '../operation-plans.js';
+import { newProjectConnectionId, validateSettings } from '../settings.js';
 
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
-const supportedPurposes = new Set<AiPurpose>(['discuss', 'requirements', 'system', 'plan']);
+const supportedPurposes = new Set<AiPurpose>(['discuss', 'requirements', 'system', 'plan', 'handoff']);
+type Playback = { videoArtifactId: string; timeMs: number };
 const canPublishSystem = (purpose: string | null | undefined) => purpose === 'discuss' || purpose === 'system';
 export const conversationInstruction = '依据项目描述、参考材料和本轮反馈，回答问题或生成可预览的系统。沿用用户在对话中已决定的内容。';
 
@@ -36,7 +40,8 @@ export type HttpServiceError = Error & {
 };
 
 export type ProjectAdapterContext = {
-  defaultConnection?: ResolvedConnection;
+  defaultConnection?: ResolvedConnection | null;
+  supportsConnection?: (connection: ConnectionRecord) => boolean;
   getProjectRoot?: (projectId: string) => string;
   skill?: { name: string; text: string; digest: string };
   systemSourceBuilder?: typeof buildSystemSource;
@@ -66,11 +71,13 @@ export function createProjectsService(
   adapters: ProjectAdapterContext = {},
   retirePreview?: (projectId: string, force?: boolean) => Promise<void>,
 ) {
-  const defaultConnection: ResolvedConnection = adapters.defaultConnection ?? {
+  const defaultConnection = adapters.defaultConnection === undefined ? {
     id: 'codex-local', kind: 'codex', provider: 'codex', model: '',
-  };
+  } as const : adapters.defaultConnection;
+  const historicalConnectionId = defaultConnection?.id ?? 'codex-local';
+  const supportsConnection = adapters.supportsConnection ?? ((connection: ConnectionRecord) => connection.kind === 'codex_app_server');
   const deletingProjects = new Set<string>();
-  ensureDefaultConnection(repository, defaultConnection);
+  if (defaultConnection) ensureDefaultConnection(repository, defaultConnection);
   const artifacts = createArtifactService(repository);
 
   const service = {
@@ -78,9 +85,24 @@ export function createProjectsService(
       const input = asRecord(body);
       const title = requiredText(input.title, 'title', 80);
       const brief = requiredText(input.brief, 'brief', 12_000);
-      const connectionId = optionalId(input.connectionId, 'connectionId');
-      if (connectionId && !repository.getConnection(connectionId)) {
-        throw httpError('VALIDATION_FAILED', 422, '找不到此连接。', 'connectionId');
+      const template = input.template === undefined ? null : planObject(input.template);
+      const uiPreset = parseDemoUiPreset(template?.uiPreset);
+      if (input.template !== undefined && (!template || !uiPreset || !template.recording
+        || Object.keys(template).some((key) => key !== 'uiPreset' && key !== 'recording'))) {
+        throw httpError('VALIDATION_FAILED', 422, '项目模板格式无效。', 'template');
+      }
+      const recording = template ? validateSettings(template.recording) : null;
+      const inheritConnection = input.connectionId === undefined;
+      const connectionId = inheritConnection ? newProjectConnectionId(repository) : optionalId(input.connectionId, 'connectionId');
+      if (inheritConnection && !connectionId && !defaultConnection) {
+        throw httpError('CONNECTION_UNAVAILABLE', 503, '请先在「设置 → AI 连接」中设置新项目的默认连接。');
+      }
+      if (connectionId) {
+        const connection = repository.getConnection(connectionId);
+        if (inheritConnection && (!connection?.enabled || !supportsConnection(connection))) {
+          throw httpError('CONNECTION_UNAVAILABLE', 503, '新项目的默认 AI 连接不可用，请在「设置 → AI 连接」中重新选择。');
+        }
+        if (!connection) throw httpError('VALIDATION_FAILED', 422, '找不到此连接。', 'connectionId');
       }
       const now = new Date().toISOString();
       const project: ProjectRecord = {
@@ -89,19 +111,26 @@ export function createProjectsService(
       };
       repository.transaction((tx) => {
         tx.saveProject(project);
+        if (uiPreset && recording) {
+          const scope = projectTemplateScope(project.id);
+          const { editToken } = tx.ensureSettings(scope);
+          if (!tx.compareAndSaveSettings({ scope, expectedEditToken: editToken, values: { uiPreset, recording }, updatedAt: now }).saved) {
+            throw httpError('EDIT_CONFLICT', 409, '无法应用项目模板，请重试。');
+          }
+        }
         if (input.scopeReview === true) tx.saveScope(project.id, { items: [], confirmedToken: null });
       });
-      return projectDto(repository, project, defaultConnection.id);
+      return projectDto(repository, project, historicalConnectionId);
     },
 
     listProjects() {
-      return repository.listProjects().map((project) => projectDto(repository, project, defaultConnection.id));
+      return repository.listProjects().map((project) => projectDto(repository, project, historicalConnectionId));
     },
 
     getProject(projectId: string) {
       const project = repository.getProject(projectId);
       if (!project) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
-      return projectDto(repository, project, defaultConnection.id);
+      return projectDto(repository, project, historicalConnectionId);
     },
 
     async deleteProject(projectId: string) {
@@ -146,16 +175,21 @@ export function createProjectsService(
           tx.clearRequirementConfirmations(projectId);
           invalidatePlan(tx, projectId, updatedAt);
         }
+        const selectedConnection = connectionId ?? defaultConnection?.id;
+        if (selectedConnection && selectedConnection !== (current.connectionId ?? defaultConnection?.id)) {
+          tx.saveConversation({ id: 'c-' + randomUUID(), projectId, connectionId: selectedConnection,
+            nativeSessionRef: null, contextSummary: null, createdAt: updatedAt, updatedAt });
+        }
         return tx.updateProject({ ...current, title, brief, connectionId,
           stage: scopeChanged ? 'requirements' : current.stage, updatedAt });
       });
-      return projectDto(repository, updated, defaultConnection.id);
+      return projectDto(repository, updated, historicalConnectionId);
     },
 
     listMessages(projectId: string, query: URLSearchParams) {
       const project = repository.getProject(projectId);
       if (!project) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
-      const conversationId = query.get('conversationId') || currentConversation(repository, project, defaultConnection.id);
+      const conversationId = query.get('conversationId') || currentConversation(repository, project, historicalConnectionId);
       if (!conversationId) return { items: [], nextAfterId: null };
       const conversation = repository.getConversation(conversationId, projectId);
       if (!conversation) throw httpError('VALIDATION_FAILED', 404, '找不到此项目的对话。');
@@ -164,34 +198,62 @@ export function createProjectsService(
       const items = !afterId && query.get('recent') === 'true'
         ? repository.listRecentMessages(conversation.id, limit)
         : repository.listMessages(conversation.id, afterId, limit);
-      return { conversationId, items, nextAfterId: items.at(-1)?.id ?? null };
+      const playbackByTask = new Map<string, Playback | undefined>();
+      return { conversationId, items: items.map((item) => {
+        if (!item.taskId) return item;
+        if (!playbackByTask.has(item.taskId)) {
+          const task = repository.getTask(item.taskId);
+          playbackByTask.set(item.taskId, task?.purpose === 'handoff' ? planObject(task.request)?.playback as Playback | undefined : undefined);
+        }
+        const playback = playbackByTask.get(item.taskId);
+        return playback ? { ...item, playback } : item;
+      }), nextAfterId: items.at(-1)?.id ?? null };
     },
 
-    async postMessage(projectId: string, body: unknown, operation?: OperationPlanRequest) {
+    async postMessage(projectId: string, body: unknown, operation?: OperationPlanRequest, retryOf?: string): Promise<ReturnType<typeof acceptedTask>> {
       if (deletingProjects.has(projectId)) throw httpError('RESOURCE_BUSY', 409, '项目正在删除。');
       const project = repository.getProject(projectId);
       if (!project) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
       const input = asRecord(body);
       const requestId = requiredId(input.requestId, 'requestId', 128);
+      if (input.retryScopeTaskId !== undefined) {
+        const originalId = requiredId(input.retryScopeTaskId, 'retryScopeTaskId', 128);
+        const original = repository.getTask(originalId);
+        const saved = planObject(original?.request);
+        if (original?.projectId !== projectId || original.kind !== 'ai' || original.purpose !== 'requirements' ||
+            original.state !== 'failed' || !Array.isArray(saved?.scopeAnswers) || typeof saved.scopeToken !== 'string') {
+          throw httpError('VALIDATION_FAILED', 404, '找不到可重试的补充批次。');
+        }
+        const prior = planObject(repository.getTaskByRequest(projectId, requestId)?.request);
+        const conversationId = prior?.retryOf === originalId ? prior.conversationId
+          : original.connectionId === (project.connectionId ?? historicalConnectionId) ? original.conversationId
+          : currentConversation(repository, project, historicalConnectionId);
+        return service.postMessage(projectId, { requestId, purpose: 'requirements', text: saved.text,
+          textSource: saved.textSource, scopeToken: saved.scopeToken, scopeAnswers: saved.scopeAnswers,
+          conversationId: conversationId ?? undefined }, undefined, originalId);
+      }
       if (typeof input.purpose !== 'string' || !supportedPurposes.has(input.purpose as AiPurpose)) {
         throw httpError('VALIDATION_FAILED', 422, 'purpose 无效。', 'purpose');
       }
       const purpose = input.purpose as AiPurpose;
       const text = requiredText(input.text, 'text', 12_000);
+      const playback = parsePlayback(input.playback, purpose);
       const textSource = input.textSource;
       if (textSource !== undefined && textSource !== 'user' && textSource !== 'project' && textSource !== 'action') {
         throw httpError('VALIDATION_FAILED', 422, '消息来源无效。', 'textSource');
       }
       const scopeItemId = input.scopeItemId === undefined ? undefined : requiredId(input.scopeItemId, 'scopeItemId', 128);
+      const resumeId = input.generationHandoffTaskId === undefined ? undefined
+        : requiredId(input.generationHandoffTaskId, 'generationHandoffTaskId', 128);
       const scopeAnswers = parseScopeAnswers(input.scopeAnswers);
       const storyboard = parseStoryboardFeedback(input.storyboardFeedback);
       if (storyboard && (purpose !== 'requirements' || scopeAnswers || scopeItemId)) {
         throw httpError('VALIDATION_FAILED', 422, '分镜反馈只能单独提交到需求分析。', 'storyboardFeedback');
       }
       const scopeItemIds = scopeAnswers?.map(({ id }) => id) ?? (scopeItemId ? [scopeItemId] : []);
-      const connectionId = optionalId(input.connectionId, 'connectionId') ?? project.connectionId ?? defaultConnection.id;
+      const connectionId = optionalId(input.connectionId, 'connectionId') ?? project.connectionId ?? historicalConnectionId;
       const connection = repository.getConnection(connectionId);
-      if (!connection?.enabled || connection.kind !== 'codex_app_server') throw httpError('CONNECTION_UNAVAILABLE', 503, '所选连接不可用。');
+      if (!connection?.enabled || !supportsConnection(connection)) throw httpError('CONNECTION_UNAVAILABLE', 503, '所选连接不可用。');
       const request = {
         operation: 'POST /projects/:id/messages',
         conversationId: input.conversationId ?? null,
@@ -199,10 +261,13 @@ export function createProjectsService(
         text,
         ...(textSource ? { textSource } : {}),
         connectionId: input.connectionId ?? null,
+        ...(playback ? { playback } : {}),
         ...(scopeItemId ? { scopeItemId } : {}),
         ...(scopeAnswers ? { scopeAnswers } : {}),
         ...(storyboard ? { storyboardFeedback: storyboard } : {}),
+        ...(resumeId ? { generationHandoffTaskId: resumeId } : {}),
         ...(input.scopeToken !== undefined ? { scopeToken: input.scopeToken } : {}),
+        ...(retryOf ? { retryOf } : {}),
         ...(operation ? { operationPlan: operation.featureId ? 'feedback' : 'confirm', sourceId: operation.source.sourceId,
           operationFeatureId: operation.featureId, operationEditToken: operation.editToken } : {}),
       };
@@ -212,6 +277,9 @@ export function createProjectsService(
           throw httpError('REQUEST_CONFLICT', 409, '同一 requestId 已用于不同请求。');
         }
         return acceptedTask(existing);
+      }
+      if (retryOf && latestScopeBatch(repository, projectId)?.id !== retryOf) {
+        throw httpError('EDIT_CONFLICT', 409, '这批补充已有更新的提交，请核对当前待确认项。');
       }
       const projectTasks = repository.listTasks(projectId);
       if (projectTasks.some((task) => activeStates.has(task.state))) {
@@ -226,6 +294,17 @@ export function createProjectsService(
       const scopeRevision = scope && purpose === 'discuss' && project.currentSourceId
         ? (scopeToken && sourceScope(repository, projectId).token === scopeToken ? 'allowed' : 'stale') : undefined;
       const scopedSystem = scope && (purpose === 'system' || scopeRevision === 'allowed');
+      const paused = resumeId ? repository.getTask(resumeId) : null;
+      const pausedInput = planObject(paused?.input);
+      let generationCandidate: SystemDelivery | undefined;
+      if (resumeId) {
+        if (!paused || paused.projectId !== projectId || paused.phase !== 'generation_handoff' || paused.purpose !== purpose
+          || !canPublishSystem(purpose) || (scope && !scopedSystem) || pausedInput?.generationBaseSourceId !== project.currentSourceId
+          || (pausedInput.scopeToken ?? null) !== scopeToken || operation || scopeItemId || scopeAnswers || storyboard) {
+          throw httpError('EDIT_CONFLICT', 409, '候选交接已失效，请按当前需求范围重新生成。');
+        }
+        generationCandidate = await readGenerationCandidate(repository, paused);
+      }
       const scopeItems = scope?.items.filter((item) => !item.excluded) ?? [];
       const sceneItem = storyboard ? scopeItems.find((item) => item.id === storyboard.itemId) : undefined;
       if (storyboard && (!sceneItem || storyboardToken(sceneItem) !== storyboard.token)) {
@@ -235,12 +314,12 @@ export function createProjectsService(
         throw httpError('VALIDATION_FAILED', 422, '待更正的需求条目不存在或已排除。', 'scopeItemId');
       }
       if (scopeAnswers) {
+        if (scope && input.scopeToken !== scopeEditToken(project, scope.items)) {
+          throw httpError('EDIT_CONFLICT', 409, '需求表已更新，请刷新后核对待确认项。', 'scopeToken');
+        }
         if (scopeItemId || purpose !== 'requirements' || !scope || scopeItemIds.some((id) => !scopeItems.some((item) =>
           item.id === id && (item.question || !item.system || !item.demonstration || !item.outcome)))) {
           throw httpError('VALIDATION_FAILED', 422, '本批补充必须对应当前项目的待确认条目。', 'scopeAnswers');
-        }
-        if (input.scopeToken !== scopeEditToken(project, scope.items)) {
-          throw httpError('EDIT_CONFLICT', 409, '需求表已更新，请刷新后核对待确认项。', 'scopeToken');
         }
       }
       const now = new Date().toISOString();
@@ -279,6 +358,20 @@ export function createProjectsService(
       const messages = [...history, { ...message, taskId: task.id }];
       const plan = purpose === 'plan' || scopedSystem ? repository.getPlan(projectId) : null;
       const context = await buildContext(adapters, project, conversation, messages);
+      if (purpose === 'handoff') {
+        const savedPlan = repository.getPlan(projectId);
+        const recorded = projectTasks.find(({ kind }) => kind === 'record');
+        const message = planObject(recorded?.error)?.message;
+        context.currentPlan = savedPlan?.body;
+        context.handoff = { stage: project.stage,
+          scriptReady: service.listArtifacts(projectId, 'script').some((artifact) => artifact.state === 'available' &&
+            'stale' in artifact && !artifact.stale),
+          ...(recorded ? { recording: { state: recorded.state, ...(typeof message === 'string' ? { message } : {}) } } : {}),
+          ...(playback ? { video: await handoffVideo(repository, project, playback) } : {}) };
+        context.fileIndex = [];
+        context.attachmentIndex = [];
+        context.toolNames = [];
+      }
       context.requirements = (purpose === 'plan' ? requirements.filter(({ confirmed }) => confirmed) : requirements)
         .map(({ id, text, outcome, sourceRef }) => ({ id, text, outcome, sourceRef }));
       if (scope) context.scopeReview = true;
@@ -313,6 +406,7 @@ export function createProjectsService(
         ...(scopeItemIds.length ? { scopeItemIds } : {}),
         messageId: message.id,
         context,
+        ...(generationCandidate ? { generationCandidate } : {}),
         nativeSessionRef: formalFromStoryboard ? null : conversation.nativeSessionRef,
         limits: { maxSteps: 30, maxOutputBytes: 1_048_576 },
       };
@@ -344,8 +438,14 @@ export function createProjectsService(
         if (tx.listTasks(projectId).some((entry) => activeStates.has(entry.state))) {
           throw httpError('RESOURCE_BUSY', 409, '该项目已有任务正在执行。');
         }
+        if (retryOf && latestScopeBatch(tx, projectId)?.id !== retryOf) {
+          throw httpError('EDIT_CONFLICT', 409, '这批补充已有更新的提交，请核对当前待确认项。');
+        }
         const latestProject = tx.getProject(projectId);
         if (!latestProject) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
+        if (playback && latestProject.currentVideoId !== playback.videoArtifactId) {
+          throw httpError('VIDEO_STALE', 409, '当前成片已更新，请确认时间点后重新发送。', 'playback');
+        }
         if (JSON.stringify(tx.getScope(projectId)) !== JSON.stringify(scope) || ((scopeAnswers || storyboard) && latestProject.brief !== project.brief)) {
           throw httpError('EDIT_CONFLICT', 409, '需求对应表已变更，请重新发起任务。');
         }
@@ -359,9 +459,9 @@ export function createProjectsService(
         }
         operation?.assertCurrent(tx);
         if (canPublishSystem(purpose) && (!scope || scopedSystem)) {
-          const uiPreset = resolveDemoUiSnapshot(tx, latestProject);
+          const uiPreset = parseDemoUiSnapshot(pausedInput?.uiPreset) ?? resolveDemoUiSnapshot(tx, latestProject);
           context.uiPreset = uiPreset;
-          task.input = { ...planObject(task.input), uiPreset };
+          task.input = { ...planObject(task.input), uiPreset, generationBaseSourceId: latestProject.currentSourceId };
         }
         const updatedProject = { ...latestProject, updatedAt: now };
         tx.updateProject(updatedProject);
@@ -411,9 +511,9 @@ export function createProjectsService(
           parent.kind !== 'script' || parent.purpose !== 'rehearsal' || parent.state !== 'running') {
         throw new PlanError('PLAN_STALE', '脚本任务或当前系统已改变。', 409);
       }
-      const connectionId = project.connectionId ?? defaultConnection.id;
+      const connectionId = project.connectionId ?? historicalConnectionId;
       const connection = repository.getConnection(connectionId);
-      if (!connection?.enabled || connection.kind !== 'codex_app_server') throw httpError('CONNECTION_UNAVAILABLE', 503, '所选连接不可用。');
+      if (!connection?.enabled || !supportsConnection(connection)) throw httpError('CONNECTION_UNAVAILABLE', 503, '所选连接不可用。');
       const now = new Date().toISOString();
       const conversation: ConversationRecord = { id: 'c-' + randomUUID(), projectId, connectionId, nativeSessionRef: null,
         contextSummary: null, createdAt: now, updatedAt: now };
@@ -467,10 +567,13 @@ export function createProjectsService(
         throw httpError(failure.code, statusForCode(failure.code), failure.message, undefined, failure.retryable, taskId);
       }
       const now = new Date().toISOString();
-      const updated: TaskRecord = { ...stored, state: summary.state, phase: 'running', waitingInput: null };
-      repository.transaction((tx) => {
+      const updated = repository.transaction((tx) => {
+        const current = tx.getTask(taskId) ?? stored;
+        if (current.state !== 'waiting_input' || !current.waitingInput || asRecord(current.waitingInput).requestId !== requestId) return current;
+        const updated: TaskRecord = { ...current, state: summary.state, phase: 'running', waitingInput: null };
         tx.saveTask(updated);
-        tx.appendEvent({ taskId, type: 'task.phase', payload: { phase: 'running', label: '已提交人工输入' }, createdAt: now });
+        tx.appendEvent({ taskId, type: 'task.phase', payload: { phase: 'running', label: '已提交人工输入', answeredRequestId: requestId }, createdAt: now });
+        return updated;
       });
       return taskDto(repository, updated);
     },
@@ -557,6 +660,23 @@ async function buildContext(
   };
 }
 
+async function readGenerationCandidate(repository: StudioRepository, task: TaskRecord): Promise<SystemDelivery> {
+  try {
+    const artifactId = planObject(planObject(task.result)?.generationHandoff)?.candidateArtifactId;
+    const entry = typeof artifactId === 'string' ? repository.getArtifactPath(task.projectId, artifactId) : null;
+    if (!entry || entry.artifact.taskId !== task.id || entry.artifact.kind !== 'log' || entry.artifact.state !== 'available'
+      || planObject(entry.artifact.metadata)?.subtype !== 'generation_handoff') throw new Error();
+    const { candidate } = JSON.parse(await readFile(entry.path, 'utf8'));
+    if (candidate?.kind !== 'system') throw new Error();
+    const validator = new URL('../../server/spec.mjs', import.meta.url);
+    const { parseGenerated } = await import(validator.href);
+    parseGenerated({ project: candidate.project, skill: { name: candidate.skill.name, sha256: candidate.skill.digest } });
+    return candidate;
+  } catch {
+    throw httpError('OUTPUT_INVALID', 422, '无法读取上次交接的候选源码。');
+  }
+}
+
 async function finishTask(
   repository: StudioRepository,
   tasks: TaskService,
@@ -570,7 +690,8 @@ async function finishTask(
 ): Promise<void> {
   try {
     const summary = await tasks.wait(task.id);
-    const result = tasks.getResult(task.id);
+    const delivered = tasks.getResult(task.id);
+    const result = delivered && task.purpose === 'handoff' ? { ...delivered, delivery: null } : delivered;
     const now = new Date().toISOString();
     let state = summary.state;
     let failure = summary.error;
@@ -679,16 +800,33 @@ async function finishTask(
       state = 'failed';
       failure = { code: 'OUTPUT_INVALID', message: '任务未返回有效结果。', retryable: false };
     }
-    repository.transaction((tx) => {
+    const handoff = tasks.takeGenerationHandoff(task.id);
+    const finishFailure = (tx: StudioRepository, candidateArtifactId?: string) => {
       const current = tx.getTask(task.id)!;
       if (state !== 'interrupted' && current.state === 'cancelling') state = 'cancelled';
       const error = state === 'cancelled' ? { code: 'TASK_CANCELLED', message: '任务已停止。', retryable: false }
         : failure ?? { code: 'WORKER_LOST', message: '任务未能完成。', retryable: true };
       const endedAt = new Date().toISOString();
+      const generationHandoff = candidateArtifactId && { candidateArtifactId, message: error.message, taskId: task.id, purpose: task.purpose };
       tx.saveMessage({ ...userMessage, taskId: task.id, state: 'complete' });
-      tx.saveTask({ ...current, state, phase: state, waitingInput: null, error, endedAt });
-      tx.appendEvent({ taskId: task.id, type: 'task.' + state, payload: error, createdAt: endedAt });
-    });
+      tx.saveTask({ ...current, state, phase: generationHandoff ? 'generation_handoff' : state,
+        waitingInput: null, error, endedAt, ...(generationHandoff ? { result: { generationHandoff } } : {}) });
+      tx.appendEvent({ taskId: task.id, type: 'task.' + state,
+        payload: generationHandoff ? { ...error, generationHandoff } : error, createdAt: endedAt });
+    };
+    if (state === 'failed' && handoff && repository.getTask(task.id)?.state === 'running') {
+      try {
+        const saved = await artifacts.publishArtifact(task.id, {
+          kind: 'log', extension: '.json', mime: 'application/json',
+          bytes: Buffer.from(JSON.stringify({ ...handoff, error: failure }, null, 2)),
+          metadata: { subtype: 'generation_handoff' },
+        }, (tx, artifact) => finishFailure(tx, artifact.id));
+        if (saved.state === 'available') return;
+      } catch {
+        if (failure) failure = { ...failure, message: failure.message + ' 未能保存候选交接文件。' };
+      }
+    }
+    repository.transaction((tx) => finishFailure(tx));
   } catch {
     // 终态持久化失败时保持原任务记录，后续 GET/SSE 可继续揭示最后一次成功写入。
   }
@@ -722,6 +860,8 @@ function currentConversation(repository: StudioRepository, project: ProjectRecor
 
 function projectDto(repository: StudioRepository, project: ProjectRecord, defaultConnectionId: string) {
   const tasks = repository.listTasks(project.id);
+  const lastGeneration = tasks.find((task) => task.purpose === 'system' || task.phase === 'generation_handoff'
+    || typeof planObject(task.result)?.sourceArtifactId === 'string' && task.purpose === 'discuss');
   return {
     id: project.id,
     title: project.title,
@@ -730,9 +870,11 @@ function projectDto(repository: StudioRepository, project: ProjectRecord, defaul
     connectionId: project.connectionId,
     currentSourceId: project.currentSourceId,
     sourceUiPreset: project.currentSourceId ? resolveDemoUiSnapshot(repository, project) : null,
+    templateUiPreset: parseDemoUiPreset((repository.getSettings(projectTemplateScope(project.id))?.values as { uiPreset?: unknown } | undefined)?.uiPreset),
     currentVideoId: project.currentVideoId,
     currentConversationId: currentConversation(repository, project, defaultConnectionId),
     activeTasks: tasks.filter((task) => activeStates.has(task.state)).map((task) => task.id),
+    generationHandoff: planObject(lastGeneration?.result)?.generationHandoff ?? null,
     latestRecordingTaskId: tasks.find((task) => task.kind === 'record')?.id ?? null,
     latestRenderTaskId: tasks.find(isMediaTask)?.id ?? null,
     createdAt: project.createdAt,
@@ -763,6 +905,7 @@ function taskDto(repository: StudioRepository, task: TaskRecord) {
     uiPreset: parseDemoUiSnapshot(planObject(task.input)?.uiPreset),
     result: task.result,
     error: task.error,
+    canRetryCaptureRender: Boolean(retryableCaptureRender(task)),
     lastSeq: repository.getLastEventSeq(task.id),
     createdAt: task.createdAt,
     startedAt: task.startedAt ?? null,
@@ -824,6 +967,44 @@ function statusForCode(code: string): number {
   if (code === 'CONNECTION_UNAVAILABLE' || code === 'WORKER_LOST') return 503;
   if (['RESOURCE_BUSY', 'EDIT_CONFLICT', 'REQUEST_CONFLICT', 'PLAN_STALE'].includes(code)) return 409;
   return 422;
+}
+
+function parsePlayback(value: unknown, purpose: AiPurpose): Playback | undefined {
+  if (value === undefined) return undefined;
+  const target = planObject(value);
+  if (purpose !== 'handoff' || typeof target?.timeMs !== 'number' || !Number.isSafeInteger(target.timeMs) || target.timeMs < 0) {
+    throw httpError('VALIDATION_FAILED', 422, '成片时间点无效。', 'playback');
+  }
+  return { videoArtifactId: requiredId(target.videoArtifactId, 'playback.videoArtifactId', 128), timeMs: target.timeMs };
+}
+
+async function handoffVideo(repository: StudioRepository, project: ProjectRecord, playback: Playback) {
+  const { videoArtifactId, timeMs } = playback;
+  if (project.currentVideoId !== videoArtifactId) {
+    throw httpError('VIDEO_STALE', 409, '当前成片已更新，请确认时间点后重新发送。', 'playback');
+  }
+  const video = availableFile(repository, project.id, videoArtifactId)?.artifact;
+  const durationMs = planObject(video?.metadata)?.durationMs;
+  if (video?.kind !== 'video' || typeof durationMs !== 'number' || timeMs > durationMs) {
+    throw httpError('VALIDATION_FAILED', 422, '此成片或时间点不可用。', 'playback');
+  }
+  const render = video.taskId ? repository.getTask(video.taskId) : null;
+  const manifestId = planObject(render?.result)?.renderManifestArtifactId;
+  const manifest = typeof manifestId === 'string' ? availableFile(repository, project.id, manifestId) : null;
+  let cues: NonNullable<NonNullable<ContextBundle['handoff']>['video']>['cues'] = [];
+  if (render?.state === 'succeeded' && isMediaTask(render) && manifest?.artifact.taskId === render.id &&
+      planObject(manifest.artifact.metadata)?.subtype === 'render_manifest' && manifest.artifact.bytes <= 16 * 1024 * 1024) {
+    // 旧成片可能没有媒体清单，仍允许围绕时间点对话。
+    const document: unknown = await readFile(manifest.path, 'utf8').then(JSON.parse).catch(() => null);
+    if (checkRenderManifest(document)) {
+      const timeline = document as RenderManifest;
+      if (timeline.projectId === project.id && timeline.videoArtifactId === videoArtifactId && timeline.taskId === render.id) {
+        cues = timeline.segments.flatMap(({ cues }) => cues)
+          .filter(({ startMs, endMs }) => startMs <= timeMs + 5000 && endMs >= timeMs - 5000).slice(0, 24);
+      }
+    }
+  }
+  return { ...playback, durationMs, cues };
 }
 
 function parseScopeAnswers(value: unknown) {

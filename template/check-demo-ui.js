@@ -19,11 +19,14 @@
     delete window.__studioRunGenerationCheck;
     const issues = [];
     const selector = 'a[href], area[href], [data-studio-view], [role="tab"], nav button, [role="navigation"] button, nav [role="link"], [role="navigation"] [role="link"]';
-    function issue(rule, element, reason) {
+    function issue(rule, element, reason, check) {
       const id = /^[A-Za-z][\w-]{0,59}$/.test(element.id) ? element.id : '';
       const panel = element.closest('[data-studio-panel]') ?? (rule === 'business-api' ? element.closest('main[id]') : null);
       const page = /^[A-Za-z][\w-]{0,59}$/.test(panel?.id ?? '') ? panel.id : '';
-      if (issues.length < 20) issues.push({ rule, page, element: id || element.localName, reason });
+      const tag = element.localName;
+      const peers = id || element === panel ? [] : [...(panel ?? document).getElementsByTagName(tag)];
+      const target = id || (peers.length > 1 ? tag + '[' + (peers.indexOf(element) + 1) + ']' : tag);
+      issues.push({ rule, page, element: target, reason, check });
     }
 
     function visible(element) {
@@ -39,19 +42,23 @@
       if (!mockPages) return;
       const expected = pages.size ? [...pages.values()] : [document.querySelector('main')];
       const configured = new Set(mockPages.map(({ page }) => page));
+      const runnable = [];
       for (const panel of expected) {
         if (!panel || !configured.has(panel.id)) issue('business-api', panel ?? document.body, '业务页面缺少接口声明或稳定 ID。');
       }
-      for (const { page } of mockPages) {
+      for (const entry of mockPages) {
+        const { page } = entry;
         const panel = document.getElementById(page);
         if (!expected.includes(panel)) {
           issue('business-api', panel ?? document.body, '接口声明的页面不存在：' + page + '。');
+        } else if (panel) {
+          runnable.push(entry);
         }
       }
-      if (!verifyRequests || issues.length) return;
+      if (!verifyRequests) return;
 
       const initial = expected.find((panel) => panel && visible(panel));
-      const ordered = [...mockPages].sort((left, right) => Number(right.page === initial?.id) - Number(left.page === initial?.id));
+      const ordered = runnable.sort((left, right) => Number(right.page === initial?.id) - Number(left.page === initial?.id));
       for (const { page, enter, actions } of ordered) {
         const panel = document.getElementById(page);
         if (panel !== initial) {
@@ -83,9 +90,8 @@
           }
         }
         if (checked.size < 15 || !hasNewActionPath) {
-          issue('business-api', panel, '进页与主要操作实际通过 ' + checked.size + ' 条不同业务路径，须至少 15 条，且操作阶段至少新增一条。');
+          issue('business-api', panel, '进页与主要操作实际通过 ' + checked.size + ' 条不同业务路径，须至少 15 条，且操作阶段至少新增一条。', 'runtime-route-count');
         }
-        if (issues.length) return;
       }
     }
 
@@ -122,7 +128,7 @@
       }
       const missing = [...expected].filter((path) => !observed.has(path));
       if (missing.length) {
-        issue('business-api', panel, phase + '未成功发出声明的请求：' + missing.slice(0, 5).join('、') + (missing.length > 5 ? '等。' : '。'));
+        issue('business-api', panel, phase + '未成功发出声明的请求：' + missing.join('、') + '。', 'runtime-requests:' + phase);
       }
       return observed;
     }
@@ -185,6 +191,8 @@
         issue('navigation', nav ?? document.body, '多页面系统须在导航内按业务模块分组，每个页面都应有二级菜单入口。');
         return;
       }
+      const top = ['full-width-table', 'list-detail', 'card-list'].includes(document.body.dataset.demoStyle);
+      const main = top && nav.parentElement.querySelector(':scope > main');
       for (const entry of entries) {
         const { toggle, list } = groups.get(entry);
         const page = navigation.get(entry);
@@ -198,6 +206,15 @@
         const collapsed = toggle.getAttribute('aria-expanded') === 'false' && !visible(list);
         toggle.click();
         const expanded = toggle.getAttribute('aria-expanded') === 'true' && visible(entry);
+        if (expanded && main) {
+          const header = nav.getBoundingClientRect();
+          const submenu = list.getBoundingClientRect();
+          const content = main.getBoundingClientRect();
+          const open = nav.querySelectorAll('[data-studio-nav-group] > button[aria-expanded="true"]');
+          if (submenu.top < header.bottom - 1 || Math.abs(content.top - header.bottom) > 1 || submenu.right > content.left + 1 || open.length !== 1) {
+            issue('navigation', entry, '顶部一级菜单下方应左侧显示当前分组的二级菜单，右侧显示业务内容。');
+          }
+        }
         toggle.click();
         location.hash = page;
         showLocation();
@@ -353,7 +370,7 @@
           if (location.hash !== initialHash) location.hash = initialHash;
           report(issues, Boolean(document.querySelector('[data-demo-filters]')));
         } catch {
-          report([{ rule: 'navigation', page: '', element: '页面', reason: '检查时页面交互未能完成，请检查组件初始化。' }]);
+          report([...issues, { rule: 'navigation', page: '', element: '页面', reason: '检查时页面交互未能完成，请检查组件初始化。' }]);
         }
       }, 300);
     }, { once: true });

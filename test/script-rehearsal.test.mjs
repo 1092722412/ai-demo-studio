@@ -3,6 +3,7 @@ import test from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { createArtifactService } from '../dist-server/artifacts.js';
 import { createScriptService } from '../dist-server/scripts.js';
+import { AiTaskError } from '../dist-server/ai/contracts.js';
 import { fixture, makePlan, runningTask, sourceZip, waitForTask } from '../test-support/plan-fixture.mjs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -18,7 +19,7 @@ async function until(repository, taskId, matches) {
   assert.fail('任务未进入预期阶段');
 }
 
-async function setup(t, rehearse, repair) {
+async function setup(t, rehearse, repair, preflight) {
   const { repository, id } = await fixture(t);
   const task = runningTask(repository, id, 't-source');
   const source = await createArtifactService(repository).publishArtifact(task.id, { kind: 'source', extension: '.zip',
@@ -33,7 +34,7 @@ async function setup(t, rehearse, repair) {
   const scripts = createScriptService(repository, { draft: (_id, token) => {
     assert.equal(token, snapshot.editToken);
     return snapshot;
-  }, rehearse, repair });
+  }, rehearse, repair, preflight });
   t.after(() => scripts.close());
   const start = (requestId) => scripts.start(id, { requestId, operationPlanToken: snapshot.editToken });
   const awaiting = (taskId) => until(repository, taskId, (value) => value.state === 'waiting_input');
@@ -41,6 +42,129 @@ async function setup(t, rehearse, repair) {
   const ended = (taskId) => until(repository, taskId, (value) => value.endedAt);
   return { scripts, repository, id, body, snapshot, start, awaiting, confirm, ended };
 }
+
+test('下一步短时提示失效时改为标注已核对的业务结果', async (t) => {
+  const markers = [];
+  const ctx = await setup(t, undefined, async () => assert.fail('应根据已有可见性证据修正标框'), async (_id, { plan }) => {
+    const box = plan.layers.find(({ id }) => id === 'result-box');
+    markers.push(box.target);
+    assert.equal(box.stepId, 'followup-step');
+    assert.ok(plan.steps[0].checks.some(({ target, op, expected }) => target === 'result' && op === 'visible' && expected));
+    assert.deepEqual(plan.steps[1].checks, [{ op: 'visible', target: 'followup-result', expected: true }]);
+    return box.target === 'followup-result' ? { ok: true } : { ok: false, code: 'STEP_FAILED', stepId: 'followup-step',
+      message: '标注位置校验失败。', checks: [{ target: 'result', op: 'annotation', actual: '目标不可见', passed: false }] };
+  });
+  ctx.snapshot.body.steps[0].actions = [{ op: 'click', target: 'result' }];
+  ctx.snapshot.body.steps[0].checks.push({ op: 'visible', target: 'result', expected: true });
+  ctx.snapshot.body.layers.push({ id: 'result-box', type: 'box', z: 2, target: 'result', stepId: 'followup-step',
+    anchor: 'verified', color: '#FFFF00' });
+  const { taskId } = await ctx.start('move-transient-marker');
+  const done = await ctx.ended(taskId);
+  assert.equal(done.state, 'succeeded', JSON.stringify(done.error));
+  assert.deepEqual(markers, ['result', 'followup-result']);
+  assert.equal(ctx.repository.getPlan(ctx.id).body.layers.find(({ id }) => id === 'result-box').target, 'followup-result');
+});
+
+test('后台发现失败后带证据修复并复测，通过后直接发布脚本', async (t) => {
+  const order = [];
+  const ctx = await setup(t, async () => {
+    order.push('桌面');
+    return { ok: true };
+  }, async (_id, { body, instruction }) => {
+    order.push('修复');
+    assert.match(instruction, /目标被遮挡/);
+    const revised = structuredClone(body);
+    revised.elements[0].value = 'fixed-result';
+    return revised;
+  }, async (_id, input) => {
+    order.push('预检');
+    return input.plan.elements[0].value === 'fixed-result' ? { ok: true } :
+      { ok: false, code: 'STEP_FAILED', message: '目标被遮挡', stepId: 'read' };
+  });
+  const { taskId } = await ctx.start('browser-first');
+  const done = await ctx.ended(taskId);
+  assert.deepEqual(order, ['预检', '修复', '预检']);
+  assert.equal(done.state, 'succeeded');
+  assert.equal(done.result.verification, 'browser');
+  assert.equal(ctx.repository.getPlan(ctx.id).state, 'ready');
+});
+
+test('修复循环拒绝已试候选，并从第一步验证同一功能中的下一个失败步骤', async (t) => {
+  const attempts = [];
+  const instructions = [];
+  const ctx = await setup(t, async () => assert.fail('浏览器校验不启动桌面'), async (_id, { body, instruction }) => {
+    instructions.push(instruction);
+    const next = structuredClone(body);
+    if (instructions.length === 1) next.elements[0].value = 'result-2';
+    if (instructions.length === 2) next.elements[0].value = 'result';
+    if (instructions.length === 3) next.elements[0].value = 'result-final';
+    if (instructions.length === 4) next.steps[1].timeoutMs += 200;
+    return next;
+  }, async (_id, { plan }) => {
+    const value = plan.elements[0].value;
+    attempts.push(value);
+    if (value !== 'result-final') return { ok: false, code: 'STEP_FAILED', message: '找不到控件', stepId: 'read' };
+    if (attempts.length === 3) return { ok: false, code: 'STEP_FAILED', message: '第二步执行超时', stepId: 'followup-step' };
+    return { ok: true };
+  });
+  ctx.body.steps[1].featureId = 'readback';
+  ctx.body.features.pop();
+  const { taskId } = await ctx.start('browser-repair-loop');
+  const done = await ctx.ended(taskId);
+  assert.equal(done.state, 'succeeded', JSON.stringify(done.error));
+  assert.deepEqual(attempts, ['result', 'result-2', 'result-final', 'result-final']);
+  assert.match(instructions[2], /已验证过的候选/);
+  assert.match(instructions[3], /第二步执行超时/);
+});
+
+test('预检观察持续无响应时保留步骤证据，避免让 AI 修改脚本', async (t) => {
+  const ctx = await setup(t, async () => assert.fail('不能启动桌面自测'),
+    async () => assert.fail('观察链路超时不应改脚本'), async () => ({ ok: false, code: 'PREFLIGHT_UNAVAILABLE',
+      message: '浏览器未返回观察响应', stepId: 'read', checks: [{ target: 'result', actual: '观察响应超时' }] }));
+  const { taskId } = await ctx.start('browser-observation-timeout');
+  const failed = await ctx.ended(taskId);
+  assert.equal(failed.error.code, 'PREFLIGHT_UNAVAILABLE');
+  assert.equal(failed.error.stepId, 'read');
+  assert.equal(failed.error.checks[0].actual, '观察响应超时');
+});
+
+test('浏览器会话暂时中断先重建，AI 无效交付作为下一轮修复证据', async (t) => {
+  let verifications = 0;
+  let repairs = 0;
+  const ctx = await setup(t, async () => assert.fail('不能启动桌面自测'), async (_id, { body, instruction }) => {
+    if (++repairs === 1) throw new AiTaskError('OUTPUT_INVALID', '缺少结构化交付');
+    assert.match(instruction, /缺少结构化交付/);
+    const next = structuredClone(body);
+    next.elements[0].value = 'fixed-result';
+    return next;
+  }, async (_id, { plan }) => {
+    if (++verifications === 1) return { ok: false, code: 'PREFLIGHT_UNAVAILABLE', message: '观察暂时中断' };
+    if (plan.elements[0].value !== 'fixed-result') return { ok: false, code: 'STEP_FAILED', message: '找不到目标', stepId: 'read' };
+    return { ok: true };
+  });
+  assert.equal((await ctx.ended((await ctx.start('recover-before-repair')).taskId)).state, 'succeeded');
+  assert.equal(verifications, 3);
+  assert.equal(repairs, 2);
+});
+
+test('同一步持续没有可执行修复时停止循环并保留失败证据', async (t) => {
+  let repairs = 0;
+  let verifications = 0;
+  const ctx = await setup(t, async () => assert.fail('不能启动桌面自测'), async (_id, { body }) => {
+    repairs++;
+    return structuredClone(body);
+  }, async () => {
+    verifications++;
+    return { ok: false, code: 'STEP_FAILED', message: '查不到结果', stepId: 'read', checks: [{ actual: '空' }] };
+  });
+  const task = await ctx.ended((await ctx.start('repair-limit')).taskId);
+  assert.equal(task.error.code, 'REHEARSAL_NEEDS_INPUT');
+  assert.equal(task.error.stepId, 'read');
+  assert.deepEqual(task.error.checks, [{ actual: '空' }]);
+  assert.equal(repairs, 4);
+  assert.equal(verifications, 1);
+  assert.equal(ctx.repository.listArtifacts(ctx.id, 'script').length, 0);
+});
 
 test('业务脚本等待桌面同意，修复单项后再次等待，通过后才发布分项和录制方案', async (t) => {
   const attempts = [];
@@ -86,6 +210,16 @@ test('业务脚本等待桌面同意，修复单项后再次等待，通过后�
   assert.equal(after.state, 'succeeded', JSON.stringify(after.error));
   assert.equal(attempts[2].elements[0].value, 'fixed-result');
   assert.equal(attempts[2].steps[1].holdMs, ctx.snapshot.body.steps[1].holdMs);
+});
+
+test('无法确认桌面标签已关闭时结束自测任务，暂停自动修复和发布', async (t) => {
+  const ctx = await setup(t, async () => ({ ok: false, code: 'REHEARSAL_TAB_OPEN', message: '自测标签尚未确认关闭。',
+    stepId: 'read' }), async () => assert.fail('标签未收尾时不能修复'));
+  const { taskId } = await ctx.start('desktop-tab-open');
+  await ctx.confirm(await ctx.awaiting(taskId));
+  const done = await ctx.ended(taskId);
+  assert.equal(done.error.code, 'REHEARSAL_TAB_OPEN');
+  assert.equal(ctx.repository.listArtifacts(ctx.id, 'script').length, 0);
 });
 
 test('取消待确认任务不会触发桌面，修复不得改写业务结果', async (t) => {
@@ -140,7 +274,7 @@ test('第一轮修复没有改动时继续尝试，允许补齐失败步骤的�
   assert.equal((await ctx.ended(taskId)).state, 'succeeded');
 });
 
-test('操作方案 HTTP 流程编译手填步骤，发布受同意和当前版本限制', async (t) => {
+test('操作方案 HTTP 流程编译手填步骤，后台通过后发布并保持版本限制', async (t) => {
   let spawned = 0;
   let ctx;
   const worker = fileURLToPath(new URL('../test-support/fake-desktop-worker.mjs', import.meta.url));
@@ -158,6 +292,7 @@ test('操作方案 HTTP 流程编译手填步骤，发布受同意和当前版�
     return { reply: '已准备操作方案。', delivery: { kind: 'plan', draft } };
   };
   ctx = await fixture(t, execute, {
+    checkScriptInBrowser: async () => ({ ok: true }),
     spawnSpec() { spawned++; return { command: process.execPath, args: [worker, 'success', join(ctx.root, 'rehearsal.log')] }; },
     resolveRehearsalTarget: async () => ({ url: 'http://127.0.0.1:12345/', workerPort: 12345, framePath: null, close() {} }),
   });
@@ -180,15 +315,10 @@ test('操作方案 HTTP 流程编译手填步骤，发布受同意和当前版�
   const accepted = await ctx.request('POST', '/scripts', { requestId: 'http-script', operationPlanToken: version });
   assert.equal(accepted.statusCode, 202, accepted.body);
   const { taskId } = accepted.json().data;
-  await until(ctx.repository, taskId, (value) => value.state === 'waiting_input');
-  assert.equal((await ctx.request('GET', '/operation-plan')).json().data.scriptTaskId, taskId);
-  const consent = (await ctx.send('GET', `/api/v1/tasks/${taskId}`)).json().data;
-  assert.ok(consent.waitingInput.confirmationId);
-  assert.equal(spawned, 0);
-  assert.equal((await ctx.request('POST', `/scripts/${taskId}/confirm`, consent.waitingInput)).statusCode, 202);
   const released = await waitForTask(ctx.send, taskId);
   assert.equal(released.state, 'succeeded', JSON.stringify(released.error));
-  assert.equal(spawned, 1);
+  assert.equal((await ctx.request('GET', '/operation-plan')).json().data.scriptTaskId, taskId);
+  assert.equal(spawned, 0);
   assert.equal(ctx.repository.getPlan(ctx.id).body.steps[0].operation, '查看列表中的测试值');
   assert.equal(ctx.repository.getPlan(ctx.id).body.features[0].sourceRef, 'app.js#readback');
 
@@ -199,5 +329,5 @@ test('操作方案 HTTP 流程编译手填步骤，发布受同意和当前版�
   const record = await ctx.request('POST', '/recordings', { requestId: 'stale-record', planToken: released.result.manifest.planToken,
     scriptArtifactId: released.result.artifactId });
   assert.equal(record.json().error.code, 'PLAN_STALE');
-  assert.equal(spawned, 1);
+  assert.equal(spawned, 0);
 });

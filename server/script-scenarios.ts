@@ -47,6 +47,32 @@ export function orderScenarios(body: RecordValue): RecordValue {
   return { ...body, steps: [...steps, ...planRecords(body.steps).filter((step) => !included.has(step))] };
 }
 
+export function retargetExpiredMarkers(body: RecordValue, stepId: string, checks: unknown): RecordValue | undefined {
+  const steps = planRecords(body.steps);
+  const index = steps.findIndex(({ id }) => id === stepId);
+  const previous = steps[index - 1];
+  const actions = planRecords(steps[index]?.actions);
+  if (!previous || !planRecords(previous.actions).some(({ op }) => op !== 'observe') ||
+      actions.some(({ op }) => op !== 'observe')) return;
+  const previouslyVisible = new Set(planRecords(previous.checks).filter(({ op, expected }) =>
+    op === 'visible' && expected === true).map(({ target }) => target));
+  const expired = new Set(planRecords(checks).filter(({ op, actual, passed, target }) =>
+    op === 'annotation' && actual === '目标不可见' && passed === false && previouslyVisible.has(target)).map(({ target }) => target));
+  if (!expired.size) return;
+  const verified = new Set(planRecords(steps[index]?.checks).filter(({ op, expected }) =>
+    (op === 'visible' && expected === true) || (op === 'contains' && typeof expected === 'string' && expected.length))
+    .map(({ target }) => target));
+  const replacement = actions.find(({ target }) => verified.has(target) && !expired.has(target))?.target;
+  if (typeof replacement !== 'string') return;
+  let changed = false;
+  const layers = planRecords(body.layers).map((layer) => {
+    if (layer.type !== 'box' || layer.stepId !== stepId || layer.anchor !== 'verified' || !expired.has(layer.target)) return layer;
+    changed = true;
+    return { ...layer, target: replacement };
+  });
+  return changed ? { ...body, layers } : undefined;
+}
+
 export function scenarioKey(base: Scenario, body: RecordValue) {
   return createHash('sha256').update(JSON.stringify({ base, source: body.source, data: body.data })).digest('hex');
 }

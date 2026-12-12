@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { createGeneratedServer } from '../template/generated-server.mjs';
-import { MockConfigError, parseMockPages } from '../template/demo-api.mjs';
+import { inspectMockPages } from '../template/demo-api.mjs';
 import { readDemoUiAssets } from './demo-ui-assets.mjs';
 
 const timeoutMs = 20_000;
@@ -23,7 +23,7 @@ export function generationCheckBrowser() {
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(existsSync) ?? null;
 }
 
-async function stopBrowser(child, closed) {
+export async function stopBrowser(child, closed) {
   if (child.pid && child.exitCode === null && child.signalCode === null) {
     if (process.platform === 'win32') {
       await new Promise((resolve) => {
@@ -42,24 +42,26 @@ async function stopBrowser(child, closed) {
 
 export async function checkGeneratedSystem(project, signal, uiPreset, { requireMockPages = false } = {}) {
   signal.throwIfAborted();
+  const { pages: mockPages, issues: declarations } = inspectMockPages(project.mockPagesJson, project.seedJson, project.stateJson);
   if (requireMockPages && project.mockPagesJson === undefined) {
-    return [{ rule: 'business-api', page: '', element: '', reason: '交付缺少业务接口声明 mockPagesJson。' }];
+    declarations.push({ page: '', element: '', check: 'manifest', reason: '交付缺少业务接口声明 mockPagesJson。' });
   }
-  let mockPages;
-  try { mockPages = parseMockPages(project.mockPagesJson, project.seedJson, project.stateJson); }
-  catch (error) {
-    if (!(error instanceof MockConfigError)) throw error;
-    return [{ rule: 'business-api', page: '', element: '', reason: error.message }];
-  }
+  const declarationIssues = declarations.map((issue) => ({ ...issue, rule: 'business-api',
+    reason: issue.reason + ' 实际接口调用校验受阻，修复声明后复查。' }));
   const browser = generationCheckBrowser();
   if (!browser) throw new Error('找不到用于生成校验的 Edge 或 Chrome。可通过 DEMO_STUDIO_CHECK_BROWSER 指定路径。');
-  const { issues, hasFilters } = await checkAtWidth(browser, 1440, project, signal, uiPreset, mockPages);
-  if (issues.length || !hasFilters) return issues;
-  const narrow = await checkAtWidth(browser, 720, project, signal, uiPreset, mockPages);
-  return narrow.issues.map((issue) => ({ ...issue, reason: '窄宽视口下，' + issue.reason }));
+  const checkUiWithoutMockRoutes = declarationIssues.length > 0;
+  const { issues, hasFilters } = await checkAtWidth(browser, 1440, project, signal, uiPreset, mockPages, checkUiWithoutMockRoutes);
+  const combined = [...declarationIssues, ...issues];
+  if (!hasFilters) return combined;
+  const narrow = await checkAtWidth(browser, 720, project, signal, uiPreset, mockPages, checkUiWithoutMockRoutes);
+  const wideIssues = new Set(issues.map(({ rule, page, element, reason }) => JSON.stringify([rule, page, element, reason])));
+  const narrowOnly = narrow.issues.filter(({ rule, page, element, reason }) =>
+    !wideIssues.has(JSON.stringify([rule, page, element, reason])));
+  return [...combined, ...narrowOnly.map((issue) => ({ ...issue, reason: '窄宽视口下，' + issue.reason }))];
 }
 
-async function checkAtWidth(browser, width, project, signal, uiPreset, mockPages) {
+async function checkAtWidth(browser, width, project, signal, uiPreset, mockPages, checkUiWithoutMockRoutes) {
   signal.throwIfAborted();
   const directory = await mkdtemp(join(tmpdir(), 'studio-generation-check-'));
   let server;
@@ -81,7 +83,7 @@ async function checkAtWidth(browser, width, project, signal, uiPreset, mockPages
       ...ui,
     }).map(([file, content]) => writeFile(join(directory, file), content)));
     // 浏览器执行工作台内置检查器。令牌仅在检查脚本的闭包内使用。
-    const verification = { token, report, script: `(${script.trim()})((() => {
+    const verification = { token, report, checkUiWithoutMockRoutes, script: `(${script.trim()})((() => {
       const send = fetch.bind(window);
       const url = new URL('/__studio_check/result', location.href);
       return (issues, hasFilters) => { void send(url, { method: 'POST',
@@ -92,17 +94,21 @@ async function checkAtWidth(browser, width, project, signal, uiPreset, mockPages
       server.once('error', reject);
       server.listen(0, '127.0.0.1', () => resolve(server.address()));
     });
-    const timeout = AbortSignal.timeout(timeoutMs);
+    const timeout = AbortSignal.timeout(timeoutMs + (width === 1440 ? (mockPages?.length ?? 0) * 2600 : 0));
     const stop = AbortSignal.any([signal, timeout]);
     stop.throwIfAborted();
     const failed = Promise.withResolvers();
     const abort = () => failed.reject(stop.reason);
     stop.addEventListener('abort', abort, { once: true });
     try {
+      // Windows Edge 的兼容层会重启浏览器进程，使启动进程在回传结果前退出。
+      const edgeFlags = process.platform === 'win32' && basename(browser).toLowerCase() === 'msedge.exe'
+        ? ['--edge-skip-compat-layer-relaunch'] : [];
       child = spawn(browser, [
         '--headless', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
         '--user-data-dir=' + join(directory, 'browser-profile'), `--window-size=${width},900`,
+        ...edgeFlags,
         'http://127.0.0.1:' + address.port + '/',
       ], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
       closed = new Promise((resolve) => child.once('close', resolve));

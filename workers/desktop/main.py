@@ -8,6 +8,7 @@ import tempfile
 import threading
 import traceback
 from pathlib import Path
+from ntpath import basename
 from urllib.parse import urlsplit
 
 from capture import Capture, CaptureError, ffmpeg_command, monotonic_ms
@@ -198,7 +199,7 @@ def run_steps(control, observer, plan, audio, current_step, rehearsal=False):
                 if not rehearsal or error.checks is not None:
                     raise
                 raise StepError([{"target": action["target"], "op": action["op"], "expected": "可执行",
-                                  "actual": "无法执行", "passed": False}]) from error
+                                  "actual": error.diagnostic or "输入或页面观察未完成", "passed": False}]) from error
         timeout = monotonic_ms() + step["timeoutMs"]
         checks = None
         while True:
@@ -228,12 +229,22 @@ def run_steps(control, observer, plan, audio, current_step, rehearsal=False):
         control.emit("step.finished", stepId=step["id"], monotonicMs=monotonic_ms())
 
 
-def record(control, prepare, current_step):
+def record(control, prepare, current_step, tab_cleanup):
     data = prepare["payload"]
     mode = data.get("mode", "recording")
     if mode not in ("recording", "rehearsal"):
         raise InvalidPreparation()
     rehearsal = mode == "rehearsal"
+    selection = data.get("recordingBrowser")
+    browser_executable = None
+    if not rehearsal:
+        if not isinstance(selection, dict) or selection.get("browser") not in ("edge", "chrome"):
+            raise InvalidPreparation()
+        browser_executable = selection.get("executablePath")
+        expected = "msedge.exe" if selection["browser"] == "edge" else "chrome.exe"
+        if (not isinstance(browser_executable, str) or not re.match(r"^[a-zA-Z]:\\", browser_executable)
+                or basename(browser_executable).lower() != expected):
+            raise InvalidPreparation()
     target = data["target"]
     if not valid_recording_url(target.get("url")):
         raise InvalidPreparation()
@@ -266,7 +277,7 @@ def record(control, prepare, current_step):
         control.guard()
         prepare_data(data["preparation"], target, control)
         page = RecordingPage(target)
-        tab = RecordingTab(native, pyautogui, uiautomation, control)
+        tab = RecordingTab(native, pyautogui, uiautomation, control, browser_executable)
         try:
             tab.open(page.address(plan["source"]["entryFragment"]))
             observer = EdgeObserver(tab, page, native, pyautogui, uiautomation, control, plan)
@@ -284,7 +295,7 @@ def record(control, prepare, current_step):
                 current_step.clear()
             control.guard()
             control.emit("ready", commandId=prepare["commandId"],
-                         checks=["dependencies", "edgeMonitor", "taskbar", "data", "edge", "calibration"])
+                         checks=["dependencies", "browserMonitor", "taskbar", "data", "browser", "calibration"])
             start = control.next("start")
             if start["payload"].get("prepareCommandId") != prepare["commandId"]:
                 raise ValueError("准备指令已失效")
@@ -313,24 +324,30 @@ def record(control, prepare, current_step):
             raise StopRequested() from error
         finally:
             try:
-                tab.close()
+                tab_cleanup.append(tab.close(verify=rehearsal))
             except pyautogui.FailSafeException:
-                pass
+                if rehearsal:
+                    tab_cleanup.append(False)
 
 
 def main():
     control = Control()
     sys.stdout = sys.stderr
     current_step = []
+    tab_cleanup = []
 
     def fail(code, **details):
         if control.task_id:
+            if tab_cleanup == [False]:
+                details["tabCleanup"] = "unconfirmed"
             control.emit("failed", code=code, **({"stepId": current_step[0]} if current_step else {}), **details)
 
     try:
-        samples = record(control, control.next("prepare"), current_step)
+        samples = record(control, control.next("prepare"), current_step, tab_cleanup)
         control.guard()
-        if samples is None:
+        if tab_cleanup == [False]:
+            fail("REHEARSAL_TAB_OPEN")
+        elif samples is None:
             control.emit("rehearsal.finished")
         else:
             control.emit("capture.finished", syncSamples=samples)

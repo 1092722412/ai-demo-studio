@@ -10,6 +10,7 @@ import {
   type SystemDelivery,
 } from './ai/contracts.js';
 import { planObject, type Issue } from './plans.js';
+import { startTrace } from './run-trace.js';
 
 export type TaskState = 'queued' | 'running' | 'waiting_input' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 
@@ -22,10 +23,16 @@ export type TaskSummary = {
 
 export type TaskRuntimeDependencies = Omit<AiRuntime, 'signal' | 'emit' | 'awaitPermission'>;
 
+type GenerationIssue = { key: string; message: string; rule?: string };
+type GenerationHandoff = {
+  candidate: SystemDelivery;
+  issues: Array<GenerationIssue & { attempts: number }>;
+};
+
 export type TaskServiceOptions = {
   adapter: AiAdapter;
   createRuntime(input: AiInput): TaskRuntimeDependencies | Promise<TaskRuntimeDependencies>;
-  checkSystem?(delivery: SystemDelivery, signal: AbortSignal, preset: ContextBundle['uiPreset']): Promise<string[]>;
+  checkSystem?(delivery: SystemDelivery, signal: AbortSignal, preset: ContextBundle['uiPreset']): Promise<GenerationIssue[]>;
   checkPlan?(input: AiInput, draft: Record<string, unknown>): Issue[];
   onEvent?(taskId: string, event: AiEvent): void | Promise<void>;
   maxEventBytes?: number;
@@ -43,6 +50,7 @@ type TaskRun = {
   controller: AbortController;
   state: TaskState;
   result: AiResult | null;
+  generationHandoff?: GenerationHandoff;
   error: AiTaskError | null;
   execution: Promise<void>;
   cancelRequested: boolean;
@@ -96,6 +104,10 @@ export class TaskService {
     if (!pending || run.state !== 'waiting_input') {
       throw new AiTaskError('REQUEST_CONFLICT', '任务当前没有等待此项人工输入。');
     }
+    if (pending.event.choices && (!response || typeof response !== 'object' || !('decision' in response) ||
+        !pending.event.choices.some(({ id }) => id === response.decision))) {
+      throw new AiTaskError('VALIDATION_FAILED', '请选择当前权限请求提供的操作。');
+    }
     run.permissions.delete(requestId);
     pending.removeAbort();
     run.state = 'running';
@@ -117,17 +129,36 @@ export class TaskService {
     return this.requireRun(taskId).result;
   }
 
+  takeGenerationHandoff(taskId: string): GenerationHandoff | undefined {
+    const run = this.requireRun(taskId);
+    const handoff = run.generationHandoff;
+    delete run.generationHandoff;
+    return handoff;
+  }
+
   async executeOperationPlanRepair(input: AiInput, signal = new AbortController().signal): Promise<AiResult> {
     signal.throwIfAborted();
     const dependencies = await this.options.createRuntime(input);
-    return this.options.adapter.execute(input, {
+    return this.executeRound(input, {
       ...dependencies, signal,
       emit: async (event) => {
         if (!signal.aborted && (event.type === 'tool.started' || event.type === 'tool.finished')) {
           await this.options.onEvent?.(input.taskId, event);
         }
       },
-    });
+    }, 'plan_repair');
+  }
+
+  private async executeRound(input: AiInput, runtime: AiRuntime, name = 'round'): Promise<AiResult> {
+    const round = startTrace(runtime, name);
+    try {
+      const result = await this.options.adapter.execute(input, { ...runtime, traceParent: round.id });
+      round.finish(runtime.signal.aborted ? 'cancelled' : 'succeeded');
+      return result;
+    } catch (error) {
+      round.fail(error, runtime.signal.aborted);
+      throw error;
+    }
   }
 
   private async execute(run: TaskRun): Promise<void> {
@@ -150,7 +181,7 @@ export class TaskService {
         },
         awaitPermission: (event) => this.awaitPermission(run, event),
       };
-      const systemResult = await this.runWithSystemChecks(input, runtime);
+      const systemResult = await this.runWithSystemChecks(run, runtime);
       const result = await this.runWithPlanCheck(input, runtime, systemResult);
       if (run.controller.signal.aborted) {
         this.finishError(run, new AiTaskError('TASK_CANCELLED', 'AI 任务已取消。'));
@@ -179,46 +210,73 @@ export class TaskService {
     }
   }
 
-  private async runWithSystemChecks(input: AiInput, runtime: AiRuntime): Promise<AiResult> {
-    const { adapter, checkSystem } = this.options;
-    let result = await adapter.execute(input, runtime);
+  private async runWithSystemChecks(run: TaskRun, runtime: AiRuntime): Promise<AiResult> {
+    const { input } = run;
+    const { checkSystem } = this.options;
+    let result: AiResult = input.generationCandidate
+      ? { delivery: input.generationCandidate, reply: '已复查上次交接的演示系统。', nativeSessionRef: input.nativeSessionRef ?? '' }
+      : await this.executeRound(input, runtime);
     if (!checkSystem || (input.context.scopeReview && !isScopedSystemTurn(input))) return result;
 
-    const maxRepairs = 2;
+    const maxRepairs = 5;
+    const attempts = new Map<string, number>();
+    let repairing = new Set<string>();
+    let resumeCandidate = input.generationCandidate;
     for (let attempt = 0; result.delivery?.kind === 'system'; attempt += 1) {
       runtime.signal.throwIfAborted();
       const callId = 'generation-check-' + (attempt + 1);
       const label = attempt === 0 ? '检查生成系统' : `检查第 ${attempt} 次修复`;
       await runtime.emit({ type: 'tool.started', callId, name: 'generation_check', label });
-      let issues: string[];
+      const trace = startTrace(runtime, 'generation_check');
+      let issues: GenerationIssue[];
       try {
         issues = await checkSystem(result.delivery, runtime.signal, input.context.uiPreset);
       } catch (error) {
+        trace.finish(runtime.signal.aborted ? 'cancelled' : 'failed', { errorCode: 'GENERATION_CHECK_UNAVAILABLE' });
         runtime.signal.throwIfAborted();
         const summary = error instanceof Error ? error.message : '生成校验环境未能运行。';
         await runtime.emit({ type: 'tool.finished', callId, ok: false, summary });
         throw new AiTaskError('GENERATION_CHECK_UNAVAILABLE', summary, true);
       }
+      trace.finish(runtime.signal.aborted ? 'cancelled' : issues.length ? 'failed' : 'succeeded',
+        { issueCount: issues.length, rules: issues.flatMap(({ rule }) => rule ? [rule] : []) });
       runtime.signal.throwIfAborted();
-      const summary = issues.length ? issues.join('；') : '演示系统生成检查通过';
+      for (const key of new Set(issues.map(({ key }) => key))) {
+        if (repairing.has(key)) attempts.set(key, (attempts.get(key) ?? 0) + 1);
+      }
+      const remaining = issues.map((issue) => ({ ...issue, attempts: attempts.get(issue.key) ?? 0 }));
+      const summary = remaining.length ? remaining.map(({ message, attempts }) =>
+        `${message}（已尝试修复 ${attempts} 次）`).join('；') : '演示系统生成检查通过';
       await runtime.emit({ type: 'tool.finished', callId, ok: issues.length === 0, summary });
-      if (!issues.length) return result;
-      if (attempt === maxRepairs) throw new AiTaskError('GENERATION_CHECK_FAILED', summary, true);
+      if (!remaining.length) {
+        delete run.generationHandoff;
+        return result;
+      }
+      run.generationHandoff = { candidate: result.delivery, issues: remaining };
+      if (remaining.some(({ attempts }) => attempts >= maxRepairs)) {
+        throw new AiTaskError('GENERATION_CHECK_FAILED', '自动修复已暂停，请人工接手。' + summary, true);
+      }
 
-      result = await adapter.execute({
-        ...input,
-        nativeSessionRef: result.nativeSessionRef,
-        context: { ...input.context, generationFeedback: issues },
-      }, runtime);
-      if (result.delivery?.kind !== 'system') {
-        throw new AiTaskError('GENERATION_CHECK_FAILED', '自动修复未交付完整系统。' + summary, true);
+      repairing = new Set(remaining.map(({ key }) => key));
+      try {
+        const repaired = await this.executeRound({
+          ...input,
+          nativeSessionRef: result.nativeSessionRef || null,
+          context: { ...input.context, generationFeedback: issues.map(({ message }) => message), generationCandidate: resumeCandidate },
+        }, runtime, 'system_repair');
+        if (repaired.delivery?.kind === 'system') resumeCandidate = undefined;
+        result = repaired.delivery?.kind === 'system' ? repaired : { ...result, nativeSessionRef: repaired.nativeSessionRef };
+      } catch (error) {
+        if (!(error instanceof AiTaskError) || error.code !== 'OUTPUT_INVALID') throw error;
+        // 回复没有提供可检查的替代版本，复查仍以最后一版有效候选为准。
+        runtime.signal.throwIfAborted();
       }
     }
     return result;
   }
 
   private async runWithPlanCheck(input: AiInput, runtime: AiRuntime, initial: AiResult): Promise<AiResult> {
-    const { adapter, checkPlan } = this.options;
+    const { checkPlan } = this.options;
     const system = isScopedSystemTurn(input) && initial.delivery?.kind === 'system'
       ? initial.delivery : null;
     if (!checkPlan || (!system && input.purpose !== 'plan')) return initial;
@@ -230,7 +288,15 @@ export class TaskService {
       runtime.signal.throwIfAborted();
       const callId = repair ? 'plan-check-2' : 'plan-check-1';
       await runtime.emit({ type: 'tool.started', callId, name: 'plan_check', label: repair ? '复查修正后的方案' : '检查演示方案' });
-      const issues = draft ? checkPlan(input, draft) : [{ path: '/', code: 'PLAN_MISSING', message: 'AI 未交付方案草稿。' }];
+      const trace = startTrace(runtime, 'plan_check');
+      let issues: Issue[];
+      try {
+        issues = draft ? checkPlan(input, draft) : [{ path: '/', code: 'PLAN_MISSING', message: 'AI 未交付方案草稿。' }];
+        trace.finish(issues.length ? 'failed' : 'succeeded', { issueCount: issues.length });
+      } catch (error) {
+        trace.fail(error, runtime.signal.aborted);
+        throw error;
+      }
       await runtime.emit({ type: 'tool.finished', callId, ok: !issues.length,
         summary: issues.length ? `发现 ${issues.length} 项方案问题` : '方案交付检查通过' });
       return issues;
@@ -240,11 +306,11 @@ export class TaskService {
     const issues = await inspect(original, false);
     if (!issues.length) return { ...initial, planIssues: issues };
     try {
-      const repaired = await adapter.execute({
+      const repaired = await this.executeRound({
         ...input, nativeSessionRef: initial.nativeSessionRef,
         context: { ...input.context, currentPlan: original ?? input.context.currentPlan,
           planFeedback: issues.map((issue) => describePlanIssue(issue, original)) },
-      }, runtime);
+      }, runtime, 'plan_repair');
       const draft = draftFrom(repaired);
       if (!draft) return { ...initial, nativeSessionRef: repaired.nativeSessionRef, planIssues: issues };
       const remaining = await inspect(draft, true);

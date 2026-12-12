@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { checkGeneratedSystem, generationCheckBrowser } from '../server/generation-check.mjs';
+import { inspectMockPages } from '../template/demo-api.mjs';
 import { createGeneratedServer } from '../template/generated-server.mjs';
 
 const empty = (name) => ({ path: '/api/v1/' + name, method: 'GET', source: 'empty' });
@@ -50,9 +51,23 @@ test('生成校验在 Edge 核对单页和主要按钮的接口绑定', async ()
 });
 
 test('新生成交付缺少接口声明时阻止发布', async () => {
-  const issues = await checkGeneratedSystem({}, new AbortController().signal, undefined, { requireMockPages: true });
+  const project = { title: '合成检查', body: '<main></main>', script: '', css: '', seedJson: '{}', stateJson: '{}' };
+  const issues = await checkGeneratedSystem(project, new AbortController().signal, undefined, { requireMockPages: true });
   assert.equal(issues[0]?.rule, 'business-api');
   assert.match(issues[0].reason, /mockPagesJson/);
+});
+
+test('诊断一次报告不同页面的接口冲突、数据集合和路径数量', () => {
+  const { pages: runnable, issues } = inspectMockPages(JSON.stringify([
+    pages[0],
+    { page: 'detail', enter: [empty('port-metrics')], actions: [{ button: 'detail-read', routes: [query] }] },
+    { page: 'summary', enter: [{ ...query, collection: 'absent' }], actions: [{ button: 'summary-read', routes: [null] }] },
+  ]), JSON.stringify(data), JSON.stringify(initial));
+  assert.equal(runnable, undefined);
+  assert.ok(issues.some(({ page, check }) => page === 'detail' && check === 'route-conflict'));
+  assert.ok(issues.some(({ page, check }) => page === 'detail' && check === 'route-count'));
+  assert.ok(issues.some(({ page, check }) => page === 'summary' && check === 'collection'));
+  assert.ok(issues.some(({ page, check }) => page === 'summary' && check === 'route'));
 });
 
 test('生成校验拒绝只有声明和阶段错位的业务请求', async () => {

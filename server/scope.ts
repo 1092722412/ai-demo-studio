@@ -5,6 +5,10 @@ import { PlanError, planObject, type Issue } from './plans.js';
 import { stableStringify, type ProjectRecord, type ProjectScope, type ScopeItem, type StudioRepository } from './store/repository.js';
 
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
+export const scopeItemLimit = 200;
+export const scopeFieldLimits = { text: 12_000, system: 2_000, demonstration: 4_000, outcome: 4_000,
+  question: 2_000, recommendation: 2_000 } as const;
+export const scopeSourceLimits = { artifactId: 128, locator: 200, quote: 2_000 } as const;
 const previewTarget = /^[A-Za-z][A-Za-z0-9_-]{0,59}$/;
 
 function scopeContent(item: ScopeItem) {
@@ -31,7 +35,7 @@ function fieldText(value: unknown, path: string, limit: number, optional = false
 }
 
 function normalizeItems(repository: StudioRepository, projectId: string, values: unknown, previous: ScopeItem[], analysis = false) {
-  if (!Array.isArray(values) || values.length > 200) throw new PlanError('VALIDATION_FAILED', '需求表最多支持 200 项。', 422, '/items');
+  if (!Array.isArray(values) || values.length > scopeItemLimit) throw new PlanError('VALIDATION_FAILED', '需求表最多支持 200 项。', 422, '/items');
   const existing = new Map(previous.map((entry) => [entry.id, entry]));
   const seen = new Set<string>();
   return values.map((value, index): ScopeItem => {
@@ -47,19 +51,20 @@ function normalizeItems(repository: StudioRepository, projectId: string, values:
     let sourceRef = old?.sourceRef ?? null;
     if (analysis && item.sourceRef != null) {
       const ref = planObject(item.sourceRef);
-      const artifactId = fieldText(ref?.artifactId, path + '/sourceRef/artifactId', 128);
+      const artifactId = fieldText(ref?.artifactId, path + '/sourceRef/artifactId', scopeSourceLimits.artifactId);
       const artifact = repository.getArtifact(artifactId, projectId);
       if (artifact?.kind !== 'attachment' || artifact.state !== 'available') {
         throw new PlanError('VALIDATION_FAILED', '需求出处必须引用本项目的可用附件。', 422, path + '/sourceRef');
       }
-      sourceRef = { artifactId, locator: fieldText(ref?.locator, path + '/sourceRef/locator', 200),
-        quote: fieldText(ref?.quote, path + '/sourceRef/quote', 2_000) };
+      sourceRef = { artifactId, locator: fieldText(ref?.locator, path + '/sourceRef/locator', scopeSourceLimits.locator),
+        quote: fieldText(ref?.quote, path + '/sourceRef/quote', scopeSourceLimits.quote) };
     }
     const normalized: ScopeItem = { id, sourceRef, origin: old?.origin ?? (analysis ? 'analysis' : 'user'), excluded: item.excluded === true,
-      text: fieldText(item.text, path + '/text', 12_000), system: fieldText(item.system, path + '/system', 2_000, true),
-      demonstration: fieldText(item.demonstration, path + '/demonstration', 4_000, true),
-      outcome: fieldText(item.outcome, path + '/outcome', 4_000, true), question: fieldText(item.question, path + '/question', 2_000, true),
-      recommendation: fieldText(item.recommendation, path + '/recommendation', 2_000, true) };
+      text: fieldText(item.text, path + '/text', scopeFieldLimits.text), system: fieldText(item.system, path + '/system', scopeFieldLimits.system, true),
+      demonstration: fieldText(item.demonstration, path + '/demonstration', scopeFieldLimits.demonstration, true),
+      outcome: fieldText(item.outcome, path + '/outcome', scopeFieldLimits.outcome, true),
+      question: fieldText(item.question, path + '/question', scopeFieldLimits.question, true),
+      recommendation: fieldText(item.recommendation, path + '/recommendation', scopeFieldLimits.recommendation, true) };
     // 旧行可能没有建议字段，保留原表示以兼容已确认的范围令牌。
     if (old && old.recommendation === undefined && !normalized.recommendation) delete normalized.recommendation;
     if (analysis && item.scene != null) {
@@ -72,16 +77,20 @@ function normalizeItems(repository: StudioRepository, projectId: string, values:
   });
 }
 
-export function applyScopeAnalysis(repository: StudioRepository, projectId: string, values: unknown) {
-  const scope = repository.getScope(projectId);
-  if (!scope) return { scopeChanged: false, storyboardChanged: false };
-  const available = new Set(scope.items.filter(({ excluded }) => !excluded).map(({ id }) => id));
+export function validateScopeUpdateIds(values: unknown, validIds: readonly (string | undefined)[]) {
+  const available = new Set(validIds);
   if (Array.isArray(values)) for (const value of values) {
     const id = planObject(value)?.id;
     if (id !== undefined && (typeof id !== 'string' || !available.delete(id))) {
       throw new PlanError('OUTPUT_INVALID', '需求更新返回了无效、已排除或重复的条目编号。');
     }
   }
+}
+
+export function applyScopeAnalysis(repository: StudioRepository, projectId: string, values: unknown) {
+  const scope = repository.getScope(projectId);
+  if (!scope) return { scopeChanged: false, storyboardChanged: false };
+  validateScopeUpdateIds(values, scope.items.filter(({ excluded }) => !excluded).map(({ id }) => id));
   const proposed = normalizeItems(repository, projectId, values, scope.items, true);
   const comparable = (item: ScopeItem) => item.sourceRef
     ? JSON.stringify([item.sourceRef.artifactId, item.sourceRef.locator, item.sourceRef.quote]) : item.text.replace(/\s+/g, '');
@@ -99,7 +108,7 @@ export function applyScopeAnalysis(repository: StudioRepository, projectId: stri
   if (additions.length || replacements.length) {
     const replaced = new Map(replacements.map((item) => [item.id, item]));
     const items = [...scope.items.map((item) => replaced.get(item.id) ?? item), ...additions];
-    if (items.length > 200) throw new PlanError('VALIDATION_FAILED', '需求表最多支持 200 项。', 422, '/items');
+    if (items.length > scopeItemLimit) throw new PlanError('VALIDATION_FAILED', '需求表最多支持 200 项。', 422, '/items');
     const scopeChanged = additions.length > 0 || replacements.some((item) =>
       !isDeepStrictEqual(scopeContent(previous.get(item.id)!), scopeContent(item)));
     const storyboardChanged = additions.some((item) => item.scene != null) || replacements.some((item) =>
@@ -135,6 +144,11 @@ export function confirmedScope(project: ProjectRecord, scope: ProjectScope | nul
   return scope && scope.confirmedToken === scopeToken(project, scope.items) ? scope.confirmedToken : null;
 }
 
+export function latestScopeBatch(repository: StudioRepository, projectId: string) {
+  return repository.listTasks(projectId).find((task) =>
+    task.kind === 'ai' && task.purpose === 'requirements' && Array.isArray(planObject(task.request)?.scopeAnswers));
+}
+
 export function createScopeService(repository: StudioRepository) {
   function read(projectId: string) {
     const project = repository.getProject(projectId);
@@ -146,9 +160,12 @@ export function createScopeService(repository: StudioRepository) {
     }));
     const editToken = scopeToken(project, items);
     const binding = sourceScope(repository, projectId);
+    const latestBatch = scope ? latestScopeBatch(repository, projectId) : undefined;
+    const retryScopeTaskId = latestBatch?.state === 'failed' && planObject(latestBatch.request)?.scopeToken === editToken
+      ? latestBatch.id : null;
     return { enabled: Boolean(scope), items: items.map((item) => scope && !item.excluded ? { ...item, sceneToken: storyboardToken(item) } : item),
       editToken, confirmed: Boolean(scope?.confirmedToken === editToken),
-      publishedToken: binding.token, previewTargets: binding.previewTargets };
+      publishedToken: binding.token, previewTargets: binding.previewTargets, retryScopeTaskId };
   }
 
   return { read, save(projectId: string, body: unknown, token: string | null) {

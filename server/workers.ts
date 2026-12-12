@@ -12,18 +12,24 @@ const eventTypes = new Set(['accepted', 'ready', 'step.started', 'step.verified'
   'capture.started', 'capture.finished', 'rehearsal.finished', 'failed', 'cancelled', 'heartbeat']);
 const workerErrors: Record<string, string> = {
   RESOURCE_BUSY: '当前桌面已被其他录制占用，请结束该任务后手动重试。',
-  WORKER_UNAVAILABLE: '请检查 Windows、Edge、Python、PyAutoGUI、UI Automation 和 FFmpeg。',
-  DESKTOP_UNAVAILABLE: '请保持录制用的 Edge 窗口在前台和同一屏幕内，并检查页面定位。',
+  WORKER_UNAVAILABLE: '请检查 Windows、录制浏览器、Python、PyAutoGUI、UI Automation 和 FFmpeg。',
+  DESKTOP_UNAVAILABLE: '请保持录制浏览器窗口在前台和同一屏幕内，并检查页面定位。',
   EDGE_FOCUS_UNAVAILABLE: '请打开常用 Edge，并把要录制的 Edge 窗口保持在前台后重试。',
+  BROWSER_FOCUS_UNAVAILABLE: '无法确认所选浏览器窗口在前台。请将用于录制的浏览器窗口放在前台后重试。',
+  BROWSER_LAUNCH_FAILED: '无法启动所选浏览器。请检查安装，或在设置中更新录制浏览器路径。',
+  BROWSER_WINDOW_UNAVAILABLE: '等待所选浏览器窗口就绪超时。请检查浏览器启动状态，关闭首次启动提示后重试。',
   RECORDING_TAB_INACTIVE: '录制标签未获得焦点、已切换或已关闭。请重新开始录制，并停留在自动打开的演示标签。',
   FRAME_UNAVAILABLE: '录制页面中的业务界面未能加载，请检查当前源码预览后重试。',
   PAGE_UNAVAILABLE: '录制页面已离开当前项目入口，请重新开始录制。',
-  VIEWPORT_UNAVAILABLE: '无法校准 Edge 页面视口，请检查页面是否完整显示后重试。',
-  DISPLAY_CHANGED: '无法保持录制屏幕。请让 Edge 留在同一屏幕，并保持显示布局和缩放稳定后重试。',
-  TASKBAR_NOT_VISIBLE: 'Edge 所在屏幕的 Windows 任务栏不可见。请在该屏显示任务栏，并关闭自动隐藏后重试。',
+  PAGE_OBSERVATION_TIMEOUT: '未收到演示标签的页面观察响应。请保持该标签在前台并重新执行。',
+  POINTER_MOVED: '点击前鼠标位置发生变化，桌面自测已停止。请在自测期间暂时停止使用鼠标。',
+  VIEWPORT_UNAVAILABLE: '无法校准录制浏览器页面视口，请检查页面是否完整显示后重试。',
+  DISPLAY_CHANGED: '无法保持录制屏幕。请让录制浏览器留在同一屏幕，并保持显示布局和缩放稳定后重试。',
+  TASKBAR_NOT_VISIBLE: '录制浏览器所在屏幕的 Windows 任务栏不可见。请在该屏显示任务栏，并关闭自动隐藏后重试。',
   DATA_PREPARATION_FAILED: '无法准备当前项目的演示数据，请核对准备策略。',
   CAPTURE_FAILED: '无法开始或封闭桌面采集，请检查 FFmpeg 与当前显示设置。',
   STEP_FAILED: '步骤定位、动作或结果检查失败，请核对方案中的目标与预期。',
+  REHEARSAL_TAB_OPEN: '无法确认自测标签已关闭。请关闭本次自动打开的 Edge 标签，再重新发起自测。',
   WORKER_TIMEOUT: '与桌面 Worker 通信中断，录制已进入收尾。',
 };
 
@@ -115,6 +121,9 @@ export function runDesktopWorker(options: {
         acknowledgedTerminal = true;
         worker.stdin.end();
         const code = typeof data.code === 'string' && Object.hasOwn(workerErrors, data.code) ? data.code : 'STEP_FAILED';
+        const cleanupFailed = options.rehearsal && data.tabCleanup === 'unconfirmed';
+        const message = cleanupFailed && code !== 'REHEARSAL_TAB_OPEN'
+          ? workerErrors[code] + ' ' + workerErrors.REHEARSAL_TAB_OPEN : workerErrors[code]!;
         const field = typeof data.stepId === 'string' && /^[a-z][a-z0-9-]{0,100}$/.test(data.stepId) ? data.stepId : undefined;
         if (type === 'failed' && field && !outcome) {
           onEvent({ type: 'step.failed', payload: { stepId: field, code,
@@ -122,7 +131,7 @@ export function runDesktopWorker(options: {
         }
         const result: WorkerExit = type === 'cancelled' && (signal.aborted || data.reason === 'desktop_hotkey' || data.reason === 'desktop_failsafe') ? { state: 'cancelled' }
           : { state: code === 'WORKER_TIMEOUT' ? 'interrupted' : 'failed',
-            error: new PlanError(code, workerErrors[code]!, code === 'RESOURCE_BUSY' ? 409 : 422, field) };
+            error: new PlanError(cleanupFailed ? 'REHEARSAL_TAB_OPEN' : code, message, code === 'RESOURCE_BUSY' ? 409 : 422, field) };
         stop(result, false);
         return;
       }

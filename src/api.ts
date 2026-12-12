@@ -9,14 +9,18 @@ export type Project = {
   connectionId: string | null;
   currentSourceId: string | null;
   sourceUiPreset?: DemoUiSnapshot | null;
+  templateUiPreset?: DemoUiPreset | null;
   currentVideoId: string | null;
   currentConversationId: string | null;
   activeTasks: string[];
+  generationHandoff?: { candidateArtifactId: string; message: string; taskId: string; purpose: 'system' | 'discuss' } | null;
   latestRecordingTaskId: string | null;
   latestRenderTaskId: string | null;
   createdAt: string;
   updatedAt: string;
 };
+
+export type Playback = { videoArtifactId: string; timeMs: number };
 
 export type Message = {
   id: string;
@@ -26,11 +30,12 @@ export type Message = {
   text: string;
   state: 'pending' | 'complete' | 'partial';
   createdAt: string;
+  playback?: Playback;
 };
 
-export type AiMessageRequest = { requestId: string; conversationId?: string; purpose: 'discuss' | 'requirements' | 'system' | 'plan';
+export type AiMessageRequest = { requestId: string; conversationId?: string; purpose: 'discuss' | 'requirements' | 'system' | 'plan' | 'handoff';
   text: string; textSource?: 'user' | 'project' | 'action'; scopeToken?: string; scopeAnswers?: ScopeAnswer[];
-  storyboardFeedback?: { itemId: string; token: string } };
+  storyboardFeedback?: { itemId: string; token: string }; generationHandoffTaskId?: string; playback?: Playback };
 export type AiRequestDetails = { prompt: string; userMessage: string; model: string | null; outputSchema: unknown;
   purpose: AiMessageRequest['purpose']; textSource: AiMessageRequest['textSource']; reason: 'initial' | 'system-repair' | 'plan-repair' | 'skill-reload';
   reusedFrom: { taskId: string; turnKey: string } | null };
@@ -50,6 +55,7 @@ export type Task = {
   phase: string;
   waitingInput?: { confirmationId: string } | null;
   result: unknown;
+  canRetryCaptureRender?: boolean;
   error: { code: string; message: string; retryable: boolean; field?: string; lastCompletedStepId?: string; stepId?: string; featureId?: string;
     checks?: Array<{ target: string; expected: string | number | boolean | null; actual: string | number | boolean | null }> } | null;
   lastSeq: number;
@@ -70,12 +76,29 @@ export type SettingsValue = string | number | null;
 export type SettingsValues = Record<string, SettingsValue | Record<string, SettingsValue>>;
 export type Settings = { values: SettingsValues; effective: SettingsValues; sources: Record<string, string>; editToken: string };
 export type SavedDemoUiPreset = DemoUiPreset & { editToken: string };
-export type SavedPresentationSettings = {
-  profile: SettingsValues;
-  editToken: string;
+export const recordingBrowserNames = { edge: 'Microsoft Edge', chrome: 'Google Chrome' } as const;
+export type RecordingBrowser = keyof typeof recordingBrowserNames;
+type RecordingBrowserSettings = { browser: RecordingBrowser; executablePath: string | null };
+export type PresentationEditorSettings = RecordingBrowserSettings & { profile: SettingsValues; hostname: string | null; editToken: string };
+type PresentationEditorChanges = { values?: SettingsValues; hostname?: string; recordingBrowser?: RecordingBrowserSettings };
+export type ConnectionProbe = { available: boolean; capabilities: { purposes: string[] }; detail: string;
+  checks?: { startup: boolean; structuredOutput: boolean; tools: boolean }; model?: string | null; version?: string;
+  status?: 'ready' | 'startup' | 'auth_required' | 'failed' };
+export type Connection = { id: string; name: string; kind: string; provider: string | null; model: string | null;
+  baseUrl: string | null; enabled: boolean; credentialConfigured: boolean; lastProbe: (ConnectionProbe & { at: string }) | null;
+  selectable?: boolean; options?: { agentId?: string; executablePath?: string | null; authMethod?: 'cli' | 'key' } };
+export type AgentType = {
+  id: string; name: string; kind: string; edition?: string; supported?: boolean;
+  auth?: Array<{ id: 'cli' | 'key'; label: string }>; guide?: string; billing?: string;
 };
-export type ConnectionProbe = { available: boolean; capabilities: { purposes: string[] }; detail: string };
-export type Connection = { id: string; name: string; kind: string; model: string | null; enabled: boolean; lastProbe: (ConnectionProbe & { at: string }) | null };
+export type AgentDiscovery = { agentId: string } & (
+  { status: 'found'; executablePath: string } | { status: 'not_found' | 'unsupported'; executablePath: null }
+);
+export type AcpConnectionInput = {
+  name: string; agentId: string; executablePath: string | null; authMethod: 'cli' | 'key'; enabled: boolean; apiKey?: string;
+};
+export type NewProjectConnection = { connectionId: string | null; editToken: string };
+type PiConnectionInput = { name: string; provider: string; model: string; baseUrl: string | null; apiKey?: string };
 export type Attachment = { id: string; taskId: string | null; metadata?: { name?: string }; extractionState?: Task['state']; extractionError?: { message: string } };
 export type PlanDraft = Record<string, unknown>;
 export type ScopeRow = {
@@ -94,7 +117,7 @@ export type ScopeRow = {
 };
 export type ScopeAnswer = { id: string; answer: string };
 export type ProjectScope = { items: ScopeRow[]; editToken: string; enabled: boolean; confirmed: boolean;
-  publishedToken: string | null; previewTargets: Record<string, string> };
+  publishedToken: string | null; previewTargets: Record<string, string>; retryScopeTaskId: string | null };
 export type PlanIssue = { path: string; code: string; message: string };
 export type Plan = {
   proposal?: PlanDraft | null;
@@ -156,21 +179,34 @@ function json(body: unknown, method = 'POST'): RequestInit {
 
 export const api = {
   listConnections: () => request<Connection[]>('/api/v1/connections'),
-  probeConnection: (id: string) => request<ConnectionProbe>(`/api/v1/connections/${encodeURIComponent(id)}/probe`, json({})),
+  listAgentTypes: (signal?: AbortSignal) => request<AgentType[]>('/api/v1/agent-types', { signal }),
+  discoverAcpAgents: (signal: AbortSignal) =>
+    request<AgentDiscovery[]>('/api/v1/agent-types/discover', { ...json({}), signal }),
+  readNewProjectConnection: () => request<NewProjectConnection>('/api/v1/new-project-connection'),
+  saveNewProjectConnection: (connectionId: string | null, token: string) =>
+    request<NewProjectConnection>('/api/v1/new-project-connection', {
+      ...json({ connectionId }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
+    }),
+  savePiConnection: (input: PiConnectionInput, id?: string) => id
+    ? request<Connection>(`/api/v1/connections/${encodeURIComponent(id)}`, json(input, 'PATCH'))
+    : request<Connection>('/api/v1/connections', json({ ...input, kind: 'api_key' })),
+  saveAcpConnection: (input: AcpConnectionInput, id?: string) => id
+    ? request<Connection>(`/api/v1/connections/${encodeURIComponent(id)}`, json(input, 'PATCH'))
+    : request<Connection>('/api/v1/connections', json({ ...input, kind: 'acp' })),
+  probeConnection: (id: string, full = false) =>
+    request<ConnectionProbe>(`/api/v1/connections/${encodeURIComponent(id)}/probe`, json({ full })),
+  probePiDraft: (input: Omit<PiConnectionInput, 'name'>, connectionId?: string) =>
+    request<ConnectionProbe>('/api/v1/connections/probe-draft', json({ ...input, ...(connectionId ? { connectionId } : {}) })),
   readSettings: (id?: string) => request<Settings>(settingsPath(id)),
   readDemoUiPreset: () => request<SavedDemoUiPreset>('/api/v1/demo-ui-preset'),
   saveDemoUiPreset: (preset: DemoUiPreset, token: string) => request<SavedDemoUiPreset>('/api/v1/demo-ui-preset', {
     ...json(preset, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
   }),
-  readRecordingAddress: () => request<{ hostname: string | null; editToken: string }>('/api/v1/recording-address'),
-  saveRecordingAddress: (hostname: string, editToken: string) =>
-    request<{ hostname: string | null; editToken: string }>('/api/v1/recording-address', {
-      ...json({ hostname }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${editToken}"` },
-    }),
-  readPresentationSettings: () => request<SavedPresentationSettings>('/api/v1/presentation-settings'),
-  savePresentationSettings: (values: SettingsValues, token: string) =>
-    request<SavedPresentationSettings>('/api/v1/presentation-settings', {
-      ...json({ values }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
+  readRecordingBrowser: () => request<RecordingBrowserSettings & { editToken: string }>('/api/v1/recording-browser'),
+  readPresentationEditor: () => request<PresentationEditorSettings>('/api/v1/presentation-settings/editor'),
+  savePresentationEditor: (changes: PresentationEditorChanges, token: string) =>
+    request<PresentationEditorSettings>('/api/v1/presentation-settings/editor', {
+      ...json(changes, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
     }),
   listAttachments: (id: string) => request<Attachment[]>(`/api/v1/projects/${encodeURIComponent(id)}/artifacts?kind=attachment`),
   uploadAttachment: (id: string, file: File) => {
@@ -221,7 +257,7 @@ export const api = {
     return request<void>(`/api/v1/projects/${encodeURIComponent(id)}/${item}/open-folder`, json({}));
   },
   startRender: (id: string, body: { requestId: string } &
-    ({ captureArtifactId: string; settingsOverride?: RenderStyle } | { videoArtifactId: string })) =>
+    ({ captureArtifactId: string; settingsOverride?: RenderStyle } | { videoArtifactId: string } | { retryRenderTaskId: string })) =>
     request<{ taskId: string }>(`/api/v1/projects/${encodeURIComponent(id)}/renders`, json(body)),
   openMediaStudio: (id: string, videoArtifactId: string) =>
     request<{ url: string }>(`/api/v1/projects/${encodeURIComponent(id)}/media-studio`, json({ videoArtifactId })),
@@ -232,7 +268,8 @@ export const api = {
   openPreview: (id: string) => request<{ previewUrl: string }>(
     `/api/v1/projects/${encodeURIComponent(id)}/preview`, { method: 'POST' },
   ),
-  createProject: (body: { title: string; brief: string; scopeReview?: boolean }) => request<Project>('/api/v1/projects', json(body)),
+  createProject: (body: { title: string; brief: string; scopeReview?: boolean; connectionId?: string;
+    template?: { uiPreset: DemoUiPreset; recording: SettingsValues } }) => request<Project>('/api/v1/projects', json(body)),
   deleteProject: (id: string) => request<void>(`/api/v1/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   patchProject: (id: string, body: { title?: string; brief?: string; connectionId?: string | null }) =>
     request<Project>(`/api/v1/projects/${encodeURIComponent(id)}`, json(body, 'PATCH')),
@@ -241,7 +278,7 @@ export const api = {
     if (conversationId) query.set('conversationId', conversationId);
     return request<{ conversationId?: string; items: Message[]; nextAfterId: string | null }>(`/api/v1/projects/${encodeURIComponent(projectId)}/messages?${query}`);
   },
-  postMessage: (projectId: string, body: AiMessageRequest) =>
+  postMessage: (projectId: string, body: AiMessageRequest | { requestId: string; retryScopeTaskId: string }) =>
     request<{ taskId: string; projectId: string; conversationId: string; state: Task['state']; requestId: string }>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/messages`, json(body),
     ),

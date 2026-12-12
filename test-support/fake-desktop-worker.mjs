@@ -22,10 +22,12 @@ input.on('line', (line) => {
   if (op === 'prepare') {
     capture = payload.capturePath;
     rehearsal = payload.mode === 'rehearsal';
+    if (mode === 'browser-chrome' && (payload.recordingBrowser?.browser !== 'chrome' ||
+        payload.recordingBrowser?.executablePath !== 'C:\\Browsers\\chrome.exe')) throw new Error('未收到开录时的浏览器配置');
     if (rehearsal && (capture || payload.audio)) throw new Error('自测不能请求媒体');
     if (mode === 'prepare-wait') return;
     if (mode === 'alias-unavailable' && new URL(payload.target.url).hostname !== '127.0.0.1') {
-      emit('failed', { code: 'FRAME_UNAVAILABLE' });
+      emit('failed', { code: 'PAGE_OBSERVATION_TIMEOUT' });
       finish();
       return;
     }
@@ -37,6 +39,12 @@ input.on('line', (line) => {
     emit('ready', { commandId });
   } else if (op === 'start') {
     if (rehearsal) {
+      if (mode === 'rehearsal-pointer-and-tab') {
+        emit('step.started', { stepId: 'read', monotonicMs: 1010, rects: [] });
+        emit('failed', { code: 'POINTER_MOVED', stepId: 'read', tabCleanup: 'unconfirmed' });
+        finish();
+        return;
+      }
       if (mode !== 'rehearsal-empty') {
         emit('step.started', { stepId: 'read', monotonicMs: 1010, rects: [] });
         emit('step.verified', { stepId: 'read', monotonicMs: 1100,

@@ -1,5 +1,6 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { join } from 'node:path';
 import { demoBrief } from '../dist-server/ai/demo-brief.js';
 
 const mode = process.env.FAKE_CODEX_MODE || 'success';
@@ -26,6 +27,15 @@ async function finishTurn(status = 'completed', output) {
     if (context) trace({ event: 'context', purpose: context.purpose,
       requirements: context.requirements, fileIndex: context.fileIndex, messages: context.messages });
     await sendReceipts(context);
+    if (process.argv[3] && context?.attachmentIndex?.[0]) {
+      const { artifactId, path } = context.attachmentIndex[0];
+      if (mode !== 'missing-receipt') {
+        const quote = readFileSync(join(process.argv[3], path), 'utf8');
+        await sendTool('read_attachment', { artifactId, offset: 0, limit: 1 },
+          JSON.stringify({ artifactId, sourceRefs: [{ artifactId, locator: 'line:1', quote }] }), 'probe-attachment');
+      }
+      output ??= JSON.stringify({ reply: context.brief, project: null });
+    }
     const outputs = JSON.parse(process.env.FAKE_CODEX_OUTPUTS || '{}');
     if (process.env.FAKE_CODEX_SCOPED_DELIVERY && context?.scopeReview) {
       const { chat = {}, ...delivery } = JSON.parse(readFileSync(process.env.FAKE_CODEX_SCOPED_DELIVERY, 'utf8'));
@@ -64,6 +74,12 @@ async function sendTool(tool, args, content, callId) {
 }
 
 async function sendReceipts(context) {
+  if (mode === 'missing-receipt') {
+    notify('item/completed', { threadId, turnId, item: {
+      id: 'tool-list', type: 'mcpToolCall', server: 'codex', tool: 'list_mcp_resources',
+      status: 'completed', result: { content: [{ type: 'text', text: '[]' }] },
+    } });
+  }
   if (mode !== 'missing-receipt' && shouldReadSkill) {
     await sendTool('load_bid_demo_system_skill', {}, process.env.FAKE_CODEX_SKILL || '', 'tool-skill');
   }
@@ -77,7 +93,7 @@ async function sendReceipts(context) {
   }
   const sourceArtifactId = process.env.FAKE_CODEX_SOURCE_ARTIFACT_ID;
   if (sourceArtifactId) await sendTool('get_current_source', { artifactId: sourceArtifactId }, '<h1>已有源码</h1>', 'tool-source');
-  if (context?.fileIndex[0]) {
+  if (mode !== 'missing-source' && context?.fileIndex[0]) {
     await sendTool('get_current_source', { artifactId: context.fileIndex[0].artifactId, file: 'app.js' },
       'const readback = true;', 'tool-source');
   }
@@ -86,7 +102,7 @@ async function sendReceipts(context) {
     const ref = JSON.parse(attachment);
     await sendTool('read_attachment', { artifactId: ref.artifactId, offset: 0, limit: 1 }, JSON.stringify({ sourceRefs: [ref] }), 'tool-attachment');
   }
-  if (context?.purpose === 'requirements' && context.attachmentIndex?.[0]) {
+  if (mode !== 'missing-attachment' && context?.purpose === 'requirements' && context.attachmentIndex?.[0]) {
     const artifactId = context.attachmentIndex[0].artifactId;
     await sendTool('read_attachment', { artifactId, offset: 0, limit: 1 },
       JSON.stringify({ sourceRefs: [{ artifactId, locator: 'line:1', quote: '核对测试值' }] }), 'tool-attachment');
@@ -134,7 +150,7 @@ lines.on('line', (line) => {
     return;
   }
   if (message.method === 'turn/start') {
-    shouldReadSkill = !message.params.input?.[0]?.text.includes('沿用本会话已读取的 bid-demo-system 技能');
+    shouldReadSkill = !message.params.input?.[0]?.text.includes('沿用本会话已提供的 bid-demo-system 技能');
     turnCounter += 1;
     turnId = `turn-${turnCounter}`;
     const requestedThread = message.params.threadId;

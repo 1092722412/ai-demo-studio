@@ -10,19 +10,23 @@ import { recordingResults, type Audio, type RecordingPlan } from './recording-re
 import { compileInputs, type Preparation } from './scripts.js';
 import type { EffectiveProfile } from './settings.js';
 import { acquireRecordingHostname, recordingAddressScope, savedRecordingHostname } from './recording-address.js';
+import { recordingBrowserScope, resolveRecordingBrowser, savedRecordingBrowser,
+  type RecordingBrowser, type ResolveRecordingBrowser } from './recording-browser.js';
 import { SpeechRenderError } from './speech.js';
 import type { ArtifactRecord, StudioRepository, TaskRecord } from './store/repository.js';
 import { isDeepStrictEqual } from 'node:util';
 import { desktopSpawnSpec, desktopWorkerAlive, runDesktopWorker, type WorkerTimings } from './workers.js';
 
 export type RecordingTarget = { url: string; workerPort: number; framePath: string | null; data?: { statePath: string; seedPath: string };
-  observer?: { worker: string; browser: string }; close?: () => void | Promise<void> };
+  observer?: { worker: string; browser: string }; close?: () => void | Promise<void>; takeFailedRequests?: () => string[] };
 export type ResolveTarget = (projectId: string, sourceId: string, hostname?: string) => Promise<RecordingTarget>;
 export type RecordingOptions = {
   resolveTarget?: ResolveTarget;
   resolveRehearsalTarget?: (projectId: string, sourceId: string, strategy: Preparation['strategy']) => Promise<RecordingTarget>;
+  checkScriptInBrowser?: typeof import('../server/script-browser-check.mjs').checkScriptInBrowser;
   acquireHostname?: typeof acquireRecordingHostname;
   spawnSpec?: typeof desktopSpawnSpec;
+  resolveBrowser?: ResolveRecordingBrowser;
   prepareSpeech?: typeof prepareSpeech;
   probeCapture?: typeof probeCapture;
   timings?: WorkerTimings;
@@ -31,6 +35,7 @@ export type RecordingOptions = {
 type RecordRequest = { requestId: string; planToken: string; scriptArtifactId: string };
 type RecordInput = ReturnType<typeof compileInputs> & {
   scriptArtifactId: string; rawArtifactId: string; captureArtifactId: string; hostname?: string;
+  recordingBrowser: RecordingBrowser & { executablePath: string };
 };
 export type RehearsalResult = { ok: true } | { ok: false; code: string; message: string; stepId?: string; checks?: unknown };
 type RecordState = 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
@@ -251,9 +256,10 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
         signal.throwIfAborted();
       }
       let lastCheckpoint = 0;
+      let desktopReady = false;
       const worker = await runDesktopWorker({ taskId: task.id, signal, spec, timings: options.timings,
         payload: { manifest: input.manifest, plan: input.plan, effectiveProfile: input.plan.profile,
-          preparation: input.preparation, target, audio, capturePath: raw.partialPath },
+          preparation: input.preparation, target, audio, capturePath: raw.partialPath, recordingBrowser: input.recordingBrowser },
         stepBudget(stepId) {
           const step = plan.steps.find(({ id }) => id === stepId);
           if (!step) return 25_000;
@@ -274,7 +280,10 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
         },
         onEvent(event) {
           results.accept(event);
-          if (event.type === 'ready') phase(task.id, 'desktop_ready', '桌面已就绪，正在准备首帧', 'recording');
+          if (event.type === 'ready') {
+            desktopReady = true;
+            phase(task.id, 'desktop_ready', '桌面已就绪，正在准备首帧', 'recording');
+          }
           if (event.type === 'capture.started') phase(task.id, 'capture', '正在采集桌面');
           if (event.type === 'step.started') phase(task.id, 'step:' + String(event.payload.stepId), '正在执行步骤 ' + String(event.payload.stepId));
           if (event.type === 'step.finished') {
@@ -286,9 +295,10 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
       await releaseRecordingAddress();
       if (worker.state !== 'finished') {
         workerState = worker.state;
-        if (input.hostname && worker.error?.code === 'FRAME_UNAVAILABLE') {
+        if (input.hostname && !desktopReady &&
+            (worker.error?.code === 'FRAME_UNAVAILABLE' || worker.error?.code === 'PAGE_OBSERVATION_TIMEOUT')) {
           throw new PlanError('RECORDING_HOST_UNAVAILABLE',
-            'Edge 未能通过自定义域名打开录制页面。请检查浏览器代理是否允许该域名直连后重试。', 422, 'hostname');
+            '所选浏览器未能通过自定义域名加载录制页面。请检查该域名能否通过 HTTP 直连，以及浏览器是否要求使用 HTTPS。', 422, 'hostname');
         }
         throw worker.error ?? new PlanError('TASK_CANCELLED', '录制已停止。');
       }
@@ -464,6 +474,7 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
       const { plan, sourceId, profile } = current(projectId, request);
       if (repository.listTasks(projectId).some(({ state }) => activeStates.has(state))) throw busy();
       const hostname = savedRecordingHostname(repository.getSettings(recordingAddressScope)?.values) ?? undefined;
+      const browserSettings = savedRecordingBrowser(repository.getSettings(recordingBrowserScope)?.values);
       const [source, script] = await Promise.all([
         readArchive(repository, projectId, sourceId, 'source', () => new PlanError('SOURCE_CHECK_FAILED', '当前源码文件不可用。')),
         readArchive(repository, projectId, request.scriptArtifactId, 'script', staleScript),
@@ -474,9 +485,16 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
       }
       const sourceRef = { projectId, artifactId: sourceId, planToken: request.planToken, kind: metadata.sourceKind,
         adapterId: metadata.adapterId, archive: source.bytes, confirmedRequirementIds: sourceRequirementIds(repository, projectId) } as const;
-      const input: RecordInput = { ...compileInputs(plan.body, sourceRef, profile), scriptArtifactId: request.scriptArtifactId,
-        rawArtifactId: 'a-' + randomUUID(), captureArtifactId: 'a-' + randomUUID(), ...(hostname ? { hostname } : {}) };
-      checkScript(script.bytes, input);
+      const compiled = compileInputs(plan.body, sourceRef, profile);
+      checkScript(script.bytes, compiled);
+      const executablePath = await (options.resolveBrowser ?? resolveRecordingBrowser)(browserSettings);
+      if (!executablePath) {
+        const name = browserSettings.browser === 'edge' ? 'Microsoft Edge' : 'Google Chrome';
+        throw new PlanError('RECORDING_BROWSER_UNAVAILABLE', `找不到可用的 ${name}。请检查安装，或在「设置 → 演示表现」更新录制浏览器路径。`, 422, 'executablePath');
+      }
+      const input: RecordInput = { ...compiled, scriptArtifactId: request.scriptArtifactId,
+        rawArtifactId: 'a-' + randomUUID(), captureArtifactId: 'a-' + randomUUID(), ...(hostname ? { hostname } : {}),
+        recordingBrowser: { ...browserSettings, executablePath } };
       const task: TaskRecord = { id: 't-' + randomUUID(), projectId, kind: 'record', state: 'running', phase: 'speech_preparation',
         input, requestId: request.requestId, request: { operation: 'record', ...request }, createdAt: now(), startedAt: now() };
       const raw = recordOutput(repository, task, input.rawArtifactId, 'capture');
@@ -489,6 +507,9 @@ export function createRecordingService(repository: StudioRepository, resolveTarg
         if (!isDeepStrictEqual(latest.profile, profile)) throw new PlanError('EDIT_CONFLICT', '录制设置已变更，请核对生效设置后重新开始。', 409);
         if ((savedRecordingHostname(tx.getSettings(recordingAddressScope)?.values) ?? undefined) !== hostname) {
           throw new PlanError('EDIT_CONFLICT', '录制域名已变更，请重新开始录制。', 409);
+        }
+        if (!isDeepStrictEqual(savedRecordingBrowser(tx.getSettings(recordingBrowserScope)?.values), browserSettings)) {
+          throw new PlanError('EDIT_CONFLICT', '录制浏览器已变更，请重新开始录制。', 409);
         }
         if (closing || tx.listTasks(projectId).some(({ state }) => activeStates.has(state))) throw busy();
         tx.saveTask(task);

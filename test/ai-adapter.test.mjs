@@ -62,7 +62,9 @@ async function createAdapter(mode, input = makeInput(), extraEnv = {}) {
     startupTimeoutMs: 3_000,
     interruptTimeoutMs: 800,
     terminateTimeoutMs: 800,
-    buildLaunch: () => ({ command: process.execPath, args: [fixture] }),
+    buildLaunch: (contextFile, cwd) => ({
+      command: process.execPath, args: cwd === root ? [fixture] : [fixture, contextFile, cwd],
+    }),
     spawnProcess: (command, args, options) => spawn(command, args, {
       ...options,
       env: {
@@ -150,6 +152,26 @@ test('从 Codex 桌面中启动工作台时，独立 app-server 不接入父会�
   t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
   const result = await adapter.execute(input, makeRuntime(input, []));
   assert.equal(result.reply, '已根据当前需求完成。');
+});
+
+test('录制与审片使用仅回复的 Codex Schema，携带字幕且不登记技能加载', async (t) => {
+  const input = makeInput({ purpose: 'handoff', context: {
+    messages: [{ role: 'user', text: '请精简当前字幕。' }],
+    handoff: { stage: 'review', scriptReady: true, video: { videoArtifactId: 'video', timeMs: 1200, durationMs: 3000,
+      cues: [{ startMs: 1000, endMs: 2000, text: '当前页面显示测试值。' }] } },
+  } });
+  const { adapter, dataRoot } = await createAdapter('success', input,
+    { FAKE_CODEX_OUTPUT: JSON.stringify({ reply: '建议改为「显示测试值」。' }) });
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  const entries = [];
+  const runtime = { ...makeRuntime(input, []), recordInput: (entry) => entries.push(entry) };
+  const result = await adapter.execute(input, runtime);
+  assert.equal(result.reply, '建议改为「显示测试值」。');
+  assert.equal(result.delivery, null);
+  const request = entries.find(({ kind }) => kind === 'request');
+  assert.deepEqual(request.outputSchema.required, ['reply']);
+  assert.match(request.prompt, /当前页面显示测试值/);
+  assert.ok(!entries.some(({ kind }) => kind === 'skill-state'));
 });
 
 test('requirements 使用独立原生输出 Schema，保留已读取的原文引用', async (t) => {
@@ -319,7 +341,7 @@ test('Codex 拒绝输出格式时返回具体提示', async (t) => {
   const { adapter, dataRoot } = await createAdapter('schema-rejected', input);
   t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
   await assert.rejects(adapter.execute(input, makeRuntime(input, [])), { code: 'OUTPUT_INVALID',
-    message: 'Codex 拒绝了工作台发送的输出格式，请确认工作台已更新并重启后重试。' });
+    message: '当前 Codex 连接拒绝了工作台的结构化输出格式，请在「AI 连接」重新检查。' });
 });
 
 test('最终结构化输出缺字段时拒绝交付', async (t) => {
@@ -329,11 +351,50 @@ test('最终结构化输出缺字段时拒绝交付', async (t) => {
   await assert.rejects(adapter.execute(input, makeRuntime(input, [])), { code: 'OUTPUT_INVALID' });
 });
 
-test('缺少当前任务的技能或需求读取 receipt 时拒绝结果', async (t) => {
-  const input = makeInput({ purpose: 'discuss' });
-  const { adapter, dataRoot } = await createAdapter('missing-receipt', input);
+test('模型只列出工具时，仍可根据直接发送的资料返回合格需求', async (t) => {
+  const input = makeInput({ purpose: 'requirements', context: { scopeReview: true } });
+  const output = { reply: '已整理需求。', items: [{ id: null, text: '核对测试值', outcome: '看到核对结果',
+    system: '显示状态', demonstration: '点击核对', question: '', recommendation: '', scene: null, sourceRef: null }] };
+  const { adapter, dataRoot } = await createAdapter('missing-receipt', input, { FAKE_CODEX_OUTPUT: JSON.stringify(output) });
   t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
-  await assert.rejects(adapter.execute(input, makeRuntime(input, [])), { code: 'SOURCE_CHECK_FAILED' });
+  const entries = [];
+  const result = await adapter.execute(input, { ...makeRuntime(input, []), recordInput: (entry) => entries.push(entry) });
+  assert.equal(result.delivery.items[0].text, '核对测试值');
+  const request = entries.find(({ kind }) => kind === 'request');
+  assert.ok(request.prompt.includes(input.context.brief));
+  assert.ok(request.prompt.includes(skillText));
+  assert.ok(!entries.some(({ kind }) => kind === 'tool'));
+});
+
+test('连接检查分别验证后台、实际结构化结果和实际材料读取', async () => {
+  for (const [mode, expected] of [
+    ['success', { startup: true, structuredOutput: true, tools: true }],
+    ['missing-receipt', { startup: true, structuredOutput: true, tools: false }],
+    ['invalid-output', { startup: true, structuredOutput: false, tools: true }],
+  ]) {
+    const { adapter, dataRoot, traceFile } = await createAdapter(mode);
+    try {
+      const result = await adapter.probe(makeRuntime(makeInput(), []).connection);
+      assert.deepEqual(result.checks, expected);
+      assert.equal(result.available, expected.structuredOutput);
+      assert.equal(result.model, 'fake-model');
+      const thread = (await trace(traceFile)).find(({ method }) => method === 'thread/start');
+      assert.equal(thread.params.ephemeral, true);
+      assert.notEqual(thread.params.cwd, root);
+    } finally {
+      await adapter.close();
+      await rm(dataRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('直接发送资料后，仍然拒绝没有附件原文读取记录的需求分析', async (t) => {
+  const input = makeInput({ purpose: 'requirements', context: { scopeReview: true,
+    attachmentIndex: [{ artifactId: 'attachment-1', name: '材料.txt', path: '材料.txt', mime: 'text/plain', bytes: 12 }] } });
+  const { adapter, dataRoot } = await createAdapter('missing-attachment', input, { FAKE_CODEX_OUTPUT: '{"reply":"已整理需求。","items":[]}' });
+  t.after(async () => { await adapter.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  await assert.rejects(adapter.execute(input, makeRuntime(input, [])),
+    { code: 'SOURCE_CHECK_FAILED', message: '本轮未成功读取附件原文，请检查连接的材料读取能力。' });
 });
 
 test('复用技能后发生上下文压缩时，重新读取后才接受本轮结果', async (t) => {
@@ -351,7 +412,9 @@ test('复用技能后发生上下文压缩时，重新读取后才接受本轮�
   };
   const first = await adapter.execute(input, runtime);
   await adapter.execute({ ...input, nativeSessionRef: first.nativeSessionRef }, runtime);
-  assert.deepEqual(entries.filter((entry) => entry.kind === 'request').map(({ reason }) => reason), ['initial', 'initial', 'skill-reload']);
+  const requests = entries.filter((entry) => entry.kind === 'request');
+  assert.deepEqual(requests.map(({ reason }) => reason), ['initial', 'initial', 'skill-reload']);
+  assert.deepEqual(requests.map(({ prompt }) => prompt.includes(skillText)), [true, false, true]);
   assert.equal(entries.filter((entry) => entry.kind === 'tool' && entry.name === 'load_bid_demo_system_skill').length, 2);
 });
 

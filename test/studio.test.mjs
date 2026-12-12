@@ -86,7 +86,7 @@ test('启动迁移旧项目目录，保留成果及项目编号并跳过已占�
   let id;
   const initial = await createStudio({ dataRoot });
   try {
-    const result = await injectHttp(initial.app, { method: 'POST', url: '/api/v1/projects', payload: { title, brief: '合成迁移项目' } });
+    const result = await injectHttp(initial.app, { method: 'POST', url: '/api/v1/projects', payload: { title, brief: '合成迁移项目', connectionId: null } });
     id = result.json().data.id;
     const relativePath = 'media/video.mp4';
     await writeFile(initial.repository.getNewArtifactPath(id, relativePath), '合成媒体');

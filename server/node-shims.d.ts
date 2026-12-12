@@ -15,7 +15,7 @@ declare module 'node:crypto' {
 
 declare module 'node:buffer' {
   export class Buffer extends Uint8Array {
-    static from(value: string | Uint8Array): Buffer;
+    static from(value: string | Uint8Array, encoding?: string): Buffer;
     static concat(values: Uint8Array[]): Buffer;
     static byteLength(value: string, encoding?: string): number;
     toString(encoding?: string): string;
@@ -27,6 +27,7 @@ declare module 'node:util' {
 }
 
 declare module 'node:fs' {
+  export const constants: { X_OK: number; R_OK: number };
   export function readFileSync(path: URL | string, encoding: 'utf8'): string;
   export function renameSync(from: string, to: string): void;
   export function unlinkSync(path: string): void;
@@ -55,6 +56,7 @@ declare module 'node:sqlite' {
 }
 
 declare module 'node:fs/promises' {
+  export function access(path: string, mode: number): Promise<void>;
   export function copyFile(from: string, to: string): Promise<void>;
   export function mkdir(path: string): Promise<void>;
   export function open(path: string, flags: string): Promise<{
@@ -83,12 +85,15 @@ declare module 'node:os' {
 }
 
 declare module 'node:path' {
+  export function basename(path: string): string;
   export function dirname(path: string): string;
+  export function extname(path: string): string;
   export function isAbsolute(path: string): boolean;
   export function join(...paths: string[]): string;
   export function relative(from: string, to: string): string;
   export function resolve(...paths: string[]): string;
   export const sep: string;
+  export const delimiter: string;
 }
 
 declare module 'node:url' {

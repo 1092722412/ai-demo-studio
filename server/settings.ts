@@ -1,7 +1,8 @@
 import type { StudioRepository } from './store/repository.js';
 import { normalizeRecordingHostname, recordingAddressScope, savedRecordingHostname } from './recording-address.js';
+import { parseRecordingBrowser, recordingBrowserScope, resolveRecordingBrowser, savedRecordingBrowser } from './recording-browser.js';
 import { parseDemoUiPreset } from '../shared/demo-ui-presets.mjs';
-import { demoUiPresetScope, savedDemoUiPreset } from './demo-ui-presets.js';
+import { demoUiPresetScope, projectTemplateScope, savedDemoUiPreset } from './demo-ui-presets.js';
 
 const defaults = {
   moveMs: 650, preClickMs: 300,
@@ -13,6 +14,13 @@ const forced = { display: 'edgeMonitor', devtools: 'optional', capture: 'fullDes
 export type EffectiveProfile = typeof defaults & typeof forced;
 
 const presentationScope = 'presentation-presets';
+const newProjectConnectionScope = 'new-project-connection';
+
+export function newProjectConnectionId(repository: StudioRepository): string | null {
+  const values = repository.getSettings(newProjectConnectionScope)?.values;
+  return values && typeof values === 'object' && 'connectionId' in values && typeof values.connectionId === 'string'
+    ? values.connectionId : null;
+}
 const legacyPresetDefaults = [
   {},
   { moveMs: 1050, preClickMs: 450, tts: { voice: 'zh-CN-YunxiNeural' },
@@ -33,6 +41,8 @@ function savedPresentationProfile(values: unknown): EffectiveProfile | undefined
 }
 
 export function currentProfile(repository: StudioRepository, projectId: string): EffectiveProfile {
+  const template = repository.getSettings(projectTemplateScope(projectId))?.values as { recording?: unknown } | undefined;
+  if (template?.recording) return resolveProfile(template.recording);
   return savedPresentationProfile(repository.getSettings(presentationScope)?.values)
     ?? resolveProfile(repository.getSettings('global')?.values, repository.getSettings('project:' + projectId)?.values);
 }
@@ -65,10 +75,18 @@ export function validateSettings(value: unknown): Record<string, unknown> {
   return result;
 }
 
-export function createSettingsService(repository: StudioRepository) {
+export function createSettingsService(repository: StudioRepository, resolveBrowser = resolveRecordingBrowser) {
+  function readNewProjectConnection() {
+    const { editToken } = repository.ensureSettings(newProjectConnectionScope);
+    return { connectionId: newProjectConnectionId(repository), editToken };
+  }
   function readRecordingAddress() {
     const { values, editToken } = repository.ensureSettings(recordingAddressScope);
     return { hostname: savedRecordingHostname(values), editToken };
+  }
+  function readRecordingBrowser() {
+    const { values, editToken } = repository.ensureSettings(recordingBrowserScope);
+    return { ...savedRecordingBrowser(values), editToken };
   }
   function readDemoUiPreset() {
     const { values, editToken } = repository.ensureSettings(demoUiPresetScope);
@@ -80,6 +98,45 @@ export function createSettingsService(repository: StudioRepository) {
     return { profile, editToken };
   }
 
+  function readEditorState() {
+    const presentation = readPresentation();
+    const address = readRecordingAddress();
+    const browser = readRecordingBrowser();
+    const editToken = [presentation.editToken, address.editToken, browser.editToken, repository.ensureSettings('global').editToken].join('.');
+    return { presentation, address, browser, editToken };
+  }
+
+  function readPresentationEditor() {
+    const { presentation, address, browser, editToken } = readEditorState();
+    return { profile: presentation.profile, hostname: address.hostname, browser: browser.browser,
+      executablePath: browser.executablePath, editToken };
+  }
+
+  function addressValues(hostname: unknown) {
+    const normalized = normalizeRecordingHostname(hostname);
+    if (normalized === undefined) throw new SettingsError('VALIDATION_FAILED', '请输入域名，例如 ops-demo.test，无需填写协议、端口或路径。', 422, 'hostname');
+    return normalized ? { hostname: normalized } : {};
+  }
+
+  async function browserValues(values: unknown) {
+    const selection = parseRecordingBrowser(values);
+    if (!selection || Object.keys(values as object).length !== 2) {
+      throw new SettingsError('VALIDATION_FAILED', '请选择 Edge 或 Chrome，并填写对应 exe 的本机完整路径或留空。', 422, 'executablePath');
+    }
+    if (selection.executablePath && !await resolveBrowser(selection)) {
+      throw new SettingsError('VALIDATION_FAILED', '指定路径未找到所选浏览器的有效签名程序，请检查安装位置。', 422, 'executablePath');
+    }
+    return selection;
+  }
+
+  function presentationValues(current: EffectiveProfile, values: unknown) {
+    const patch = validateSettings(values);
+    const extraVoiceField = Object.keys(patch.tts ?? {}).find((field) => field !== 'voice');
+    if (extraVoiceField) invalid(`tts.${extraVoiceField}`);
+    const { moveMs, preClickMs, tts, subtitle, output } = current;
+    return { profile: applyPatch({ moveMs, preClickMs, tts, subtitle, output }, patch) };
+  }
+
   function saveValues(scope: string, values: Record<string, unknown>, ifMatch: string) {
     const saved = repository.compareAndSaveSettings({ scope, expectedEditToken: ifMatch.replace(/^"([^"\s]+)"$/, '$1'),
       values, updatedAt: new Date().toISOString() });
@@ -87,6 +144,18 @@ export function createSettingsService(repository: StudioRepository) {
   }
 
   return {
+    readNewProjectConnection,
+    saveNewProjectConnection(connectionId: unknown, ifMatch: string | null) {
+      if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);
+      if (connectionId !== null) {
+        const connection = typeof connectionId === 'string' ? repository.getConnection(connectionId) : null;
+        if (!connection?.enabled || !canUseConnection(connection)) {
+          throw new SettingsError('VALIDATION_FAILED', '请选择已启用的 AI 连接。', 422);
+        }
+      }
+      saveValues(newProjectConnectionScope, { connectionId }, ifMatch);
+      return readNewProjectConnection();
+    },
     readDemoUiPreset,
     writeDemoUiPreset(values: Record<string, unknown>, ifMatch: string | null) {
       if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);
@@ -97,37 +166,63 @@ export function createSettingsService(repository: StudioRepository) {
       return readDemoUiPreset();
     },
     readRecordingAddress,
+    readRecordingBrowser,
+    async saveRecordingBrowser(values: Record<string, unknown>, ifMatch: string | null) {
+      if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);
+      const selection = await browserValues(values);
+      repository.ensureSettings(recordingBrowserScope);
+      saveValues(recordingBrowserScope, selection, ifMatch);
+      return readRecordingBrowser();
+    },
     saveRecordingAddress(hostname: unknown, ifMatch: string | null) {
       if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);
-      const normalized = normalizeRecordingHostname(hostname);
-      if (normalized === undefined) throw new SettingsError('VALIDATION_FAILED', '请输入域名，例如 ops-demo.test，无需填写协议、端口或路径。', 422, 'hostname');
+      const values = addressValues(hostname);
       repository.ensureSettings(recordingAddressScope);
-      saveValues(recordingAddressScope, normalized ? { hostname: normalized } : {}, ifMatch);
+      saveValues(recordingAddressScope, values, ifMatch);
       return readRecordingAddress();
     },
     readPresentation,
     savePresentation(values: unknown, ifMatch: string | null) {
       if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);
-      const patch = validateSettings(values);
-      const extraVoiceField = Object.keys(patch.tts ?? {}).find((field) => field !== 'voice');
-      if (extraVoiceField) invalid(`tts.${extraVoiceField}`);
-      const { moveMs, preClickMs, tts, subtitle, output } = readPresentation().profile;
-      const profile = applyPatch({ moveMs, preClickMs, tts, subtitle, output }, patch);
-      saveValues(presentationScope, { profile }, ifMatch);
+      saveValues(presentationScope, presentationValues(readPresentation().profile, values), ifMatch);
       return readPresentation();
+    },
+    readPresentationEditor,
+    async savePresentationEditor(body: Record<string, unknown>, ifMatch: string | null) {
+      if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);
+      const fields = Object.keys(body);
+      if (!fields.length || fields.some((field) => !['values', 'hostname', 'recordingBrowser'].includes(field))) invalid('演示表现');
+      const base = readEditorState();
+      const token = ifMatch.replace(/^"([^"\s]+)"$/, '$1');
+      const requireCurrent = (current: string) => {
+        if (current !== token) throw new SettingsError('EDIT_CONFLICT', '配置已被其他操作修改，请重新读取。', 409);
+      };
+      requireCurrent(base.editToken);
+      const profile = 'values' in body ? presentationValues(base.presentation.profile, body.values) : undefined;
+      const address = 'hostname' in body ? addressValues(body.hostname) : undefined;
+      const browser = 'recordingBrowser' in body ? await browserValues(body.recordingBrowser) : undefined;
+      return repository.transaction(() => {
+        requireCurrent(readEditorState().editToken);
+        if (profile) saveValues(presentationScope, profile, base.presentation.editToken);
+        if (address) saveValues(recordingAddressScope, address, base.address.editToken);
+        if (browser) saveValues(recordingBrowserScope, browser, base.browser.editToken);
+        return readPresentationEditor();
+      });
     },
     read(scope: string) {
       const record = repository.ensureSettings(scope);
       const global = scope === 'global' ? record : repository.ensureSettings('global');
       const projectValues = scope === 'global' ? {} : record.values;
       const presentation = scope === 'global' ? undefined : savedPresentationProfile(repository.getSettings(presentationScope)?.values);
-      const effective = presentation ?? resolveProfile(global.values, projectValues);
+      const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : null;
+      const fromTemplate = projectId && repository.getSettings(projectTemplateScope(projectId));
+      const effective = projectId ? currentProfile(repository, projectId) : resolveProfile(global.values, projectValues);
       const sources: Record<string, string> = {};
       for (const [key, value] of Object.entries(effective)) {
         if (!(key in defaults)) { sources[key] = 'system'; continue; }
         for (const leaf of value && typeof value === 'object' ? Object.keys(value) : ['']) {
           const field = leaf ? `${key}.${leaf}` : key;
-          sources[field] = presentation ? 'presentation' : hasValue(projectValues, key, leaf) ? 'project' : hasValue(global.values, key, leaf) ? 'global' : 'default';
+          sources[field] = fromTemplate ? 'template' : presentation ? 'presentation' : hasValue(projectValues, key, leaf) ? 'project' : hasValue(global.values, key, leaf) ? 'global' : 'default';
         }
       }
       return { scope, values: record.values, effective, sources, editToken: record.editToken, updatedAt: record.updatedAt };
@@ -194,3 +289,4 @@ function validLeaf(leaf: string, value: unknown): boolean {
     default: return false;
   }
 }
+import { canUseConnection } from './ai/agent-registry.js';

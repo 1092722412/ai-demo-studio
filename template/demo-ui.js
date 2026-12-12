@@ -5,6 +5,8 @@
   const pagination = new WeakMap();
   const titles = new Map();
   const groups = new Map();
+  const topStyle = ['full-width-table', 'list-detail', 'card-list'].includes(document.body.dataset.demoStyle);
+  let openTopGroup;
   let currentPage;
 
   function showPage(id) {
@@ -32,7 +34,14 @@
       const toggle = group.querySelector(':scope > button[type="button"][aria-expanded][aria-controls]');
       const list = toggle && document.getElementById(toggle.getAttribute('aria-controls'));
       if (list?.localName !== 'div' || list.parentElement !== group) continue;
+      const inTopBar = topStyle && group.parentElement.matches('[data-demo-shell] > nav');
       const setOpen = (open) => {
+        if (inTopBar) {
+          if (open) {
+            if (openTopGroup !== setOpen) openTopGroup?.(false);
+            openTopGroup = setOpen;
+          } else if (openTopGroup === setOpen) openTopGroup = undefined;
+        }
         toggle.setAttribute('aria-expanded', String(open));
         list.hidden = !open;
       };

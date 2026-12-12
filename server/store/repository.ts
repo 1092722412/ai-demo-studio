@@ -4,7 +4,7 @@ import { rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { StoryboardScene } from '../../shared/storyboard.mjs';
-import { STORE_SCHEMA_SQL } from './schema.js';
+import { CONNECTION_SCHEMA_SQL, STORE_SCHEMA_SQL } from './schema.js';
 
 export type ProjectRecord = {
   id: string;
@@ -46,7 +46,7 @@ export type ProjectScope = { items: ScopeItem[]; confirmedToken: string | null }
 export type ConnectionRecord = {
   id: string;
   name: string;
-  kind: 'codex_app_server' | 'external' | 'api_key';
+  kind: 'codex_app_server' | 'external' | 'api_key' | 'acp';
   provider: string | null;
   model: string | null;
   baseUrl: string | null;
@@ -201,7 +201,7 @@ export type StudioRepository = {
   getTask(taskId: string): TaskRecord | null;
   getTaskByRequest(projectId: string, requestId: string): TaskRecord | null;
   listTasks(projectId: string): TaskRecord[];
-  listEvents(taskId: string, afterSeq?: number, limit?: number): EventRecord[];
+  listEvents(taskId: string, afterSeq?: number, limit?: number, diagnostic?: boolean): EventRecord[];
   listAiInput(taskId: string): AiInputEntry[];
   appendAiInput(taskId: string, entry: AiInputEntry): void;
   priorAiSkill(projectId: string, conversationId: string, threadId: string, digest: string): SkillReadRef | null;
@@ -242,12 +242,34 @@ export async function initializeStore(dataRoot: string): Promise<StudioRepositor
   try {
     database.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
     database.exec(STORE_SCHEMA_SQL);
+    migrateConnectionKinds(database);
     const repository = new SqliteStudioRepository(database, root);
     repository.ensureGlobalSettings();
     return repository;
   } catch (error) {
     database.close();
     throw error;
+  }
+}
+
+function migrateConnectionKinds(database: DatabaseSync) {
+  const readSchema = () => database.prepare("SELECT sql FROM sqlite_schema WHERE name = 'connection'").get() as { sql: string };
+  if (readSchema().sql.includes("'acp'")) return;
+  database.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+  try {
+    if (!readSchema().sql.includes("'acp'")) {
+      database.exec(CONNECTION_SCHEMA_SQL.replace('EXISTS connection', 'EXISTS connection_upgrade'));
+      database.exec('INSERT INTO connection_upgrade SELECT * FROM connection; DROP TABLE connection; ALTER TABLE connection_upgrade RENAME TO connection;');
+      for (const table of ['project', 'task', 'conversation']) {
+        if (database.prepare('PRAGMA foreign_key_check(' + table + ')').get()) throw new Error('连接升级后的外键检查失败。');
+      }
+    }
+    database.exec('COMMIT;');
+  } catch (error) {
+    database.exec('ROLLBACK;');
+    throw error;
+  } finally {
+    database.exec('PRAGMA foreign_keys = ON;');
   }
 }
 
@@ -405,7 +427,7 @@ class SqliteStudioRepository implements StudioRepository {
     renameSync(projectRoot, tombstone);
     try {
       this.transaction(() => {
-        this.database.prepare('DELETE FROM settings WHERE scope = ?').run(`project:${projectId}`);
+        this.database.prepare('DELETE FROM settings WHERE scope IN (?, ?)').run(`project:${projectId}`, `project-template:${projectId}`);
         const result = this.database.prepare('DELETE FROM project WHERE id = ?').run(projectId);
         if (Number(result.changes) !== 1) throw new StoreError('VALIDATION_FAILED', '找不到此项目。');
       });
@@ -490,7 +512,7 @@ class SqliteStudioRepository implements StudioRepository {
           SELECT * FROM message WHERE conversation_id = ?
             AND (created_at > ? OR (created_at = ? AND id > ?))
           ORDER BY created_at, id LIMIT ?
-        `).all(conversationId, cursor!.created_at, cursor!.created_at, afterId, safeLimit) as DbRow[]
+        `).all(conversationId, String(cursor!.created_at), String(cursor!.created_at), afterId, safeLimit) as DbRow[]
       : this.database.prepare('SELECT * FROM message WHERE conversation_id = ? ORDER BY created_at, id LIMIT ?')
         .all(conversationId, safeLimit) as DbRow[];
     return rows.map(messageFromRow);
@@ -538,11 +560,13 @@ class SqliteStudioRepository implements StudioRepository {
       .all(projectId) as DbRow[]).map(taskFromRow);
   }
 
-  listEvents(taskId: string, afterSeq = 0, limit = 500): EventRecord[] {
+  listEvents(taskId: string, afterSeq = 0, limit = 500, diagnostic = false): EventRecord[] {
     this.assertOpen();
     const safeLimit = Math.max(1, Math.min(1000, Math.trunc(limit)));
     return (this.database.prepare(`
-      SELECT * FROM event WHERE task_id = ? AND seq > ? ORDER BY seq LIMIT ?
+      SELECT * FROM event WHERE task_id = ? AND seq > ? AND ${diagnostic
+        ? "type IN ('trace.span', 'task.started', 'task.phase', 'task.succeeded', 'task.failed', 'task.cancelled', 'task.interrupted', 'tool.started', 'tool.finished')"
+        : "type <> 'trace.span'"} ORDER BY seq LIMIT ?
     `).all(taskId, afterSeq, safeLimit) as DbRow[]).map(eventFromRow);
   }
 
