@@ -67,6 +67,7 @@ export type ResolvedConnection = {
 };
 
 export type AiInput = {
+  agent?: { role: 'coordinator' | 'inspect' | 'requirements' | 'system' | 'plan'; objective?: string; findings?: string };
   taskId: string;
   projectId: string;
   conversationId: string;
@@ -124,6 +125,7 @@ export type AiRuntime = import('../run-trace.js').TraceRuntime & {
   tools: ToolGateway;
   awaitPermission?(event: Extract<AiEvent, { type: 'permission.requested' }>): Promise<unknown>;
   invalidateSession?(nativeSessionRef: string): void;
+  onAgentEnd?(release: () => Promise<void>): void;
   recordInput?(entry: AiInputEntry): void;
   priorSkill?(threadId: string, digest: string): SkillReadRef | null;
 };
@@ -172,6 +174,7 @@ export type PlanDelivery = { kind: 'plan'; draft: Record<string, unknown> };
 export type AiDelivery = SystemDelivery | RequirementsDelivery | StoryboardDelivery | PlanDelivery | null;
 
 export type AiResult = {
+  action?: 'reply' | 'inspect' | 'requirements' | 'system';
   reply: string;
   nativeSessionRef: string;
   delivery: AiDelivery;

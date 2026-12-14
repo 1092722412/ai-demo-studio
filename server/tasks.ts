@@ -11,6 +11,7 @@ import {
 } from './ai/contracts.js';
 import { planObject, type Issue } from './plans.js';
 import { startTrace } from './run-trace.js';
+import { orchestrate } from './ai/orchestration.js';
 
 export type TaskState = 'queued' | 'running' | 'waiting_input' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 
@@ -59,6 +60,7 @@ type TaskRun = {
 
 export class TaskService {
   private readonly runs = new Map<string, TaskRun>();
+  private readonly recent = new Map<string, TaskSummary>();
   private readonly activeProjectTasks = new Map<string, string>();
   private readonly maxEventBytes: number;
 
@@ -67,7 +69,7 @@ export class TaskService {
   }
 
   async startAi(input: AiInput): Promise<TaskSummary> {
-    if (this.runs.has(input.taskId)) throw new AiTaskError('REQUEST_CONFLICT', '任务编号已存在。');
+    if (this.runs.has(input.taskId) || this.recent.has(input.taskId)) throw new AiTaskError('REQUEST_CONFLICT', '任务编号已存在。');
     if (this.activeProjectTasks.has(input.projectId)) {
       throw new AiTaskError('REQUEST_CONFLICT', '该项目已有 AI 任务正在执行。', true);
     }
@@ -89,7 +91,8 @@ export class TaskService {
   }
 
   async cancel(taskId: string): Promise<TaskSummary> {
-    const run = this.requireRun(taskId);
+    const run = this.runs.get(taskId);
+    if (!run) return this.get(taskId);
     if (isTerminal(run.state)) return this.summary(run);
     if (run.state === 'cancelling') return this.summary(run);
     run.cancelRequested = true;
@@ -116,24 +119,36 @@ export class TaskService {
   }
 
   get(taskId: string): TaskSummary {
-    return this.summary(this.requireRun(taskId));
+    const saved = this.recent.get(taskId);
+    return saved ? structuredClone(saved) : this.summary(this.requireRun(taskId));
   }
 
   async wait(taskId: string): Promise<TaskSummary> {
-    const run = this.requireRun(taskId);
+    const run = this.runs.get(taskId);
+    if (!run) return this.get(taskId);
     await run.execution;
     return this.summary(run);
   }
 
   getResult(taskId: string): AiResult | null {
-    return this.requireRun(taskId).result;
+    return this.recent.has(taskId) ? null : this.requireRun(taskId).result;
   }
 
   takeGenerationHandoff(taskId: string): GenerationHandoff | undefined {
+    if (this.recent.has(taskId)) return undefined;
     const run = this.requireRun(taskId);
     const handoff = run.generationHandoff;
     delete run.generationHandoff;
     return handoff;
+  }
+
+  release(taskId: string): void {
+    const run = this.runs.get(taskId);
+    if (!run || !isTerminal(run.state)) return;
+    // 持久化后的迟到等待者只需模型终态。未确认停止的项目仍由 activeProjectTasks 占用。
+    this.runs.delete(taskId);
+    this.recent.set(taskId, this.summary(run));
+    if (this.recent.size > 64) this.recent.delete(this.recent.keys().next().value!);
   }
 
   async executeOperationPlanRepair(input: AiInput, signal = new AbortController().signal): Promise<AiResult> {
@@ -181,8 +196,12 @@ export class TaskService {
         },
         awaitPermission: (event) => this.awaitPermission(run, event),
       };
-      const systemResult = await this.runWithSystemChecks(run, runtime);
-      const result = await this.runWithPlanCheck(input, runtime, systemResult);
+      const result = await orchestrate(input, runtime,
+        (turn, scoped) => this.executeRound(turn, scoped),
+        async (turn, scoped) => {
+          const candidate = await this.runWithSystemChecks(run, scoped, turn);
+          return this.runWithPlanCheck(turn, scoped, candidate);
+        });
       if (run.controller.signal.aborted) {
         this.finishError(run, new AiTaskError('TASK_CANCELLED', 'AI 任务已取消。'));
         return;
@@ -210,8 +229,7 @@ export class TaskService {
     }
   }
 
-  private async runWithSystemChecks(run: TaskRun, runtime: AiRuntime): Promise<AiResult> {
-    const { input } = run;
+  private async runWithSystemChecks(run: TaskRun, runtime: AiRuntime, input: AiInput): Promise<AiResult> {
     const { checkSystem } = this.options;
     let result: AiResult = input.generationCandidate
       ? { delivery: input.generationCandidate, reply: '已复查上次交接的演示系统。', nativeSessionRef: input.nativeSessionRef ?? '' }
@@ -220,7 +238,6 @@ export class TaskService {
 
     const maxRepairs = 5;
     const attempts = new Map<string, number>();
-    let repairing = new Set<string>();
     let resumeCandidate = input.generationCandidate;
     for (let attempt = 0; result.delivery?.kind === 'system'; attempt += 1) {
       runtime.signal.throwIfAborted();
@@ -241,9 +258,6 @@ export class TaskService {
       trace.finish(runtime.signal.aborted ? 'cancelled' : issues.length ? 'failed' : 'succeeded',
         { issueCount: issues.length, rules: issues.flatMap(({ rule }) => rule ? [rule] : []) });
       runtime.signal.throwIfAborted();
-      for (const key of new Set(issues.map(({ key }) => key))) {
-        if (repairing.has(key)) attempts.set(key, (attempts.get(key) ?? 0) + 1);
-      }
       const remaining = issues.map((issue) => ({ ...issue, attempts: attempts.get(issue.key) ?? 0 }));
       const summary = remaining.length ? remaining.map(({ message, attempts }) =>
         `${message}（已尝试修复 ${attempts} 次）`).join('；') : '演示系统生成检查通过';
@@ -257,7 +271,10 @@ export class TaskService {
         throw new AiTaskError('GENERATION_CHECK_FAILED', '自动修复已暂停，请人工接手。' + summary, true);
       }
 
-      repairing = new Set(remaining.map(({ key }) => key));
+      // 每次发给模型时按问题计一次，即使该问题在中间几轮消失后又复发。
+      for (const key of new Set(issues.map(({ key }) => key))) {
+        attempts.set(key, (attempts.get(key) ?? 0) + 1);
+      }
       try {
         const repaired = await this.executeRound({
           ...input,

@@ -3,6 +3,19 @@ import { rm, writeFile } from 'node:fs/promises';
 import { attachmentType, AttachmentError, createAttachmentExtractor, maxAttachmentBytes } from '../attachments.js';
 import type { ArtifactRecord, StudioRepository, TaskRecord } from '../store/repository.js';
 
+// 持有实例锁后才可判定提取进程已丢失。原件独立保存，只有成功的提取才进入材料索引。
+export function recoverAttachmentExtractions(repository: StudioRepository) {
+  repository.transaction((tx) => {
+    for (const task of tx.listActiveTasks()) {
+      if (task.kind !== 'build' || task.phase !== 'extract') continue;
+      const endedAt = new Date().toISOString();
+      const error = { code: 'WORKER_LOST', message: '工作台重启中断了附件提取，原件已保留，请重新上传。', retryable: true };
+      tx.saveTask({ ...task, state: 'interrupted', phase: 'interrupted', waitingInput: null, endedAt, error });
+      tx.appendEvent({ taskId: task.id, type: 'task.interrupted', payload: error, createdAt: endedAt });
+    }
+  });
+}
+
 export function createArtifactJobs(repository: StudioRepository) {
   const extract = createAttachmentExtractor(repository);
   const jobs = new Map<string, Promise<void>>();
@@ -14,7 +27,7 @@ export function createArtifactJobs(repository: StudioRepository) {
     });
   }
   function assertIdle(tx: StudioRepository, projectId: string) {
-    if (tx.listTasks(projectId).some(({ state }) => ['queued', 'running', 'waiting_input', 'cancelling'].includes(state))) {
+    if (tx.listActiveTasks(projectId).length) {
       throw new AttachmentError('RESOURCE_BUSY', '项目已有任务正在执行。', 409);
     }
   }

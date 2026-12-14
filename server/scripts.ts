@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { scopePlanIssues, sourceRequirementIds } from './scope.js';
 import { AiTaskError } from './ai/contracts.js';
+import { workspaceConnectionId } from './settings.js';
 import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { strFromU8, strToU8, zipSync } from 'fflate';
@@ -33,6 +34,7 @@ type RepairInput = { taskId: string; editToken: string; featureId: string; body:
 type PreflightData = { initialState?: unknown };
 export type RehearsalResult = { ok: true } | { ok: false; code: string; message: string; stepId?: string; checks?: unknown };
 type OperationOptions = {
+  defaultConnectionId?: string;
   draft(projectId: string, editToken: string): OperationDraft;
   preflight?(projectId: string, input: ReturnType<typeof compileInputs>, signal: AbortSignal,
     onStep: (stepId: string) => void, data: PreflightData): Promise<RehearsalResult>;
@@ -495,16 +497,27 @@ export function createScriptService(repository: StudioRepository, options?: Oper
     if (repository.listTasks(projectId).some(({ state }) => activeStates.has(state))) {
       throw new PlanError('RESOURCE_BUSY', '该项目已有任务正在执行。', 409);
     }
+    // 脚本可能在预检失败后才需要 AI。允许未选连接时本地通过，禁止途中改用新账号。
+    const selectedConnection = (tx: StudioRepository) => {
+      if (!options.prepare && !options.repair) return null;
+      const id = workspaceConnectionId(tx, tx.getProject(projectId)?.connectionId ?? options.defaultConnectionId);
+      return id ? tx.getConnection(id) : null;
+    };
+    const connection = selectedConnection(repository);
     const source = await sourceForScript(repository, projectId, snapshot.sourceId, randomUUID());
     const binding = sourceBindingIssue(snapshot.body, { sourceKind: source.kind, adapterId: source.adapterId });
     if (binding) rejectSource(binding.message, binding.path);
     const now = new Date().toISOString();
-    const task: TaskRecord = { id: 't-' + randomUUID(), projectId, kind: 'script', purpose: 'rehearsal', state: 'running', phase: 'compile_script',
+    const task: TaskRecord = { id: 't-' + randomUUID(), projectId, connectionId: connection?.id ?? null,
+      kind: 'script', purpose: 'rehearsal', state: 'running', phase: 'compile_script',
       input: { operationPlanToken, manifest: { sourceArtifactId: source.artifactId } }, requestId, request, createdAt: now, startedAt: now };
     const accepted = repository.transaction((tx) => {
       const existing = priorRequest(projectId, requestId, request);
       if (existing) return existing;
       requireCurrent(projectId, snapshot, readyToken);
+      if (!isDeepStrictEqual(connection, selectedConnection(tx))) {
+        throw new PlanError('EDIT_CONFLICT', 'AI 连接已改变，请重新生成脚本。', 409);
+      }
       if (tx.listTasks(projectId).some(({ state }) => activeStates.has(state))) {
         throw new PlanError('RESOURCE_BUSY', '该项目已有任务正在执行。', 409);
       }

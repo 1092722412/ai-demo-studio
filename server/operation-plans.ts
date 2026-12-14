@@ -247,6 +247,9 @@ export function createOperationPlanService(repository: StudioRepository, project
       }
       repository.transaction((tx) => {
         const draft = editable(projectId, request?.editToken);
+        if (tx.listActiveTasks(projectId).some(({ kind }) => kind === 'record' || kind === 'render')) {
+          throw new PlanError('RESOURCE_BUSY', '录制或渲染期间不能保存操作方案，请在任务结束后重试。', 409);
+        }
         const next = sourcePlan(body, projectId, binding(projectId, draft.sourceId));
         const pendingIds = draft.pendingIds.filter((entry) => lists.some((key) =>
           rows(next, key).some((row) => rowKey(key, row.id) === entry && isDeepStrictEqual(row, rowIndex(draft.body, key).get(row.id)))));

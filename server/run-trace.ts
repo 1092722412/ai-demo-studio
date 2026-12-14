@@ -16,7 +16,8 @@ export type TraceSpan = {
 };
 export type TraceRuntime = { recordTrace?(span: TraceSpan): void; traceParent?: string };
 
-const names = new Set(['round', 'system_repair', 'plan_repair', 'acp_launch', 'acp_spawn', 'initialize', 'session/new',
+const names = new Set(['agent_coordinator', 'agent_inspect', 'agent_requirements', 'agent_system', 'agent_plan',
+  'round', 'system_repair', 'plan_repair', 'acp_launch', 'acp_spawn', 'initialize', 'session/new',
   'session/resume', 'session/load', 'session/prompt', 'acp_delivery', 'acp_tool', 'project_tool', 'generation_check', 'plan_check']);
 const tools = new Set(['get_demo_brief', 'read_attachment', 'load_bid_demo_system_skill', 'get_current_source',
   'submit_operation_plan', 'submit_demo_system', 'submit_requirements', 'read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']);

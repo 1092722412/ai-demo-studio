@@ -60,6 +60,14 @@ async function readProject({ restricted = false, submitPlan = false, submitSyste
     send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } });
     await lines.next();
     send({ method: 'notifications/initialized' });
+    if (mode === 'coordinate') {
+      send({ id: 2, method: 'tools/list', params: {} });
+      const names = JSON.parse((await lines.next()).value).result.tools.map(tool => tool.name);
+      assert.deepEqual(names.sort(), ['get_current_source', 'get_demo_brief', 'read_attachment']);
+      send({ id: 3, method: 'tools/call', params: { name: 'submit_requirements', arguments: { reply: '越权', items: [] } } });
+      assert.equal(JSON.parse((await lines.next()).value).result.isError, true);
+      return;
+    }
     if (submitRequirements) {
       const request = async (id, method, params) => {
         send({ id, method, params });
@@ -170,11 +178,28 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (mode === 'slow-session') await delay(10_400);
       session = '合成会话';
       tools = params.mcpServers[0];
+      if (mode === 'coordinate') session = tools.args.includes('--acp-read') ? 'primary' : 'child';
       if (mode === 'resume') await writeFile(join(params.cwd, 'fixture-session'), session);
       reply(id, { sessionId: session });
       break;
     case 'session/prompt':
       promptId = id;
+      if (mode === 'coordinate') {
+        const main = session === 'primary';
+        if (main) {
+          assert.match(params.prompt[0].text, /总控/);
+          await readProject();
+        } else {
+          assert.match(params.prompt[0].text, /专业助手/);
+          assert.ok(tools.args.includes('scoped'));
+        }
+        const result = main ? { reply: '整理合成清单', action: 'requirements' }
+          : { reply: '已整理清单', items: [{ id: null, text: '合成记录查询', system: '查询', demonstration: '查看记录',
+            outcome: '显示清单', question: '', recommendation: '', sourceRef: null, scene: null }] };
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(result) } });
+        reply(id, { stopReason: 'end_turn' });
+        break;
+      }
       if (mode.startsWith('requirements-submit-')) {
         await readProject({ submitRequirements: true });
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '工作台将核对本轮结果。' } });

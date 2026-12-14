@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { scheduleNarration } from './narration.js';
 import { checkCaptureManifest, planObject, PlanError } from './plans.js';
 import type { CaptureProbe, PreparedSpeech } from './recording-media.js';
 import type { WorkerEvent } from './workers.js';
@@ -86,12 +87,15 @@ export function recordingResults(plan: RecordingPlan, audio: Audio[], rehearsal 
         }));
       }
       if (anchor === 'end') {
-        const span = (trigger: 'start' | 'verified') => plan.narration.filter((line) => line.stepId === step.id && line.anchor === trigger)
-          .reduce((total, line) => total + (audio.find((clip) => clip.narrationId === line.id)?.durationMs ?? 0), 0);
-        const started = events.at(-2)!.monotonicMs;
-        const verified = events.at(-1)!.monotonicMs;
-        if (!rehearsal && monotonicMs < Math.max(started + span('start'), verified + span('verified'), verified + step.holdMs)) {
-          invalid('原片步骤的保留时间短于讲解或方案要求。');
+        if (!rehearsal) {
+          const started = events.at(-2)!.monotonicMs;
+          const verified = events.at(-1)!.monotonicMs;
+          const lines = plan.narration.filter((line) => line.stepId === step.id);
+          const { endMs } = scheduleNarration(lines, started, verified, (line) =>
+            audio.find((clip) => clip.narrationId === line.id)?.durationMs ?? invalid('步骤缺少讲解音频。'));
+          if (monotonicMs < Math.max(endMs, verified + step.holdMs)) {
+            invalid('原片步骤的保留时间短于讲解或方案要求。');
+          }
         }
         stepIndex++;
         anchorIndex = 0;

@@ -7,7 +7,7 @@ import { PlanError } from './plans.js';
 
 export type StudioLauncher = (input: { projectDir: string; parentOrigin: string }) =>
   Promise<{ url: string; close(): Promise<void>; alive?: () => boolean; pauseWrites?: () => (() => void) | undefined }>;
-type StudioSession = Awaited<ReturnType<StudioLauncher>> & { directory: string; parentOrigin: string };
+type StudioSession = Awaited<ReturnType<StudioLauncher>> & { directory: string; parentOrigin: string; stopping?: Promise<void> };
 
 const worker = new URL('../workers/media-studio.mjs', import.meta.url).href;
 const htmlLimit = 16 * 1024 * 1024;
@@ -131,17 +131,25 @@ export function createMediaStudio(launch?: StudioLauncher) {
   const opening = new Map<string, Promise<StudioSession>>();
   let closing = false;
 
+  async function stop(projectId: string, session: StudioSession) {
+    // 成片发布和项目删除可能相继触发关闭。进程退出前保留会话，让后来的调用等待同一结果。
+    try {
+      await (session.stopping ??= session.close());
+      if (sessions.get(projectId) === session) sessions.delete(projectId);
+    } catch {
+      delete session.stopping;
+      throw new PlanError('STUDIO_BUSY', '无法关闭该项目的 Studio，请关闭编辑器后重试。', 409);
+    }
+  }
+
   async function open(projectId: string, directory: string, parentOrigin: string, capture: CaptureManifest,
     manifest: RenderManifest, paths: ReadonlyMap<string, string>) {
     const prior = opening.get(projectId);
     const next = (prior?.catch(() => {}) ?? Promise.resolve()).then(async () => {
       if (closing) throw new PlanError('STUDIO_UNAVAILABLE', '工作台正在关闭。', 503);
       const session = sessions.get(projectId);
-      if (session?.directory === directory && session.parentOrigin === parentOrigin && session.alive?.() !== false) return session;
-      if (session) {
-        sessions.delete(projectId);
-        await session.close();
-      }
+      if (session?.directory === directory && session.parentOrigin === parentOrigin && !session.stopping && session.alive?.() !== false) return session;
+      if (session) await stop(projectId, session);
       if (!(await stat(directory).catch(() => null))?.isDirectory()) {
         const staging = await mkdtemp(directory + '-');
         try {
@@ -170,6 +178,12 @@ export function createMediaStudio(launch?: StudioLauncher) {
 
   return {
     open,
+    async closeProject(projectId: string) {
+      // 删除入口已禁止新打开。等待该项目排队中的最后一次启动，再取实际持有的会话。
+      await opening.get(projectId)?.catch(() => {});
+      const session = sessions.get(projectId);
+      if (session) await stop(projectId, session);
+    },
     freeze(projectId: string, directory: string) {
       if (opening.has(projectId)) throw new PlanError('STUDIO_BUSY', 'Studio 正在打开工程，请稍后再渲染。', 409);
       const candidate = sessions.get(projectId);
@@ -181,17 +195,14 @@ export function createMediaStudio(launch?: StudioLauncher) {
           resume?.();
           return;
         }
-        if (session && sessions.get(projectId) === session) {
-          sessions.delete(projectId);
-          await session.close();
-        }
+        if (session && sessions.get(projectId) === session) await stop(projectId, session);
         await rm(directory, { recursive: true, force: true, maxRetries: 3 });
       };
     },
     async close() {
       closing = true;
       await Promise.allSettled(opening.values());
-      await Promise.allSettled([...sessions.values()].map((session) => session.close()));
+      await Promise.allSettled([...sessions].map(([id, session]) => stop(id, session)));
       sessions.clear();
     },
   };

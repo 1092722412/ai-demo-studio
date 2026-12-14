@@ -191,7 +191,10 @@ export type StudioRepository = {
   getConnection(connectionId: string): ConnectionRecord | null;
   saveConnection(connection: ConnectionRecord): ConnectionRecord;
   listConnections(): ConnectionRecord[];
-  hasActiveConnectionTask(connectionId: string): boolean;
+  queueCredentialCleanup(connectionId: string, ref: string): void;
+  finishCredentialCleanup(ref: string): void;
+  listCredentialCleanup(): { connectionId: string; ref: string }[];
+  hasActiveConnectionTask(connectionId?: string): boolean;
   getConversation(conversationId: string, projectId?: string): ConversationRecord | null;
   listConversations(projectId: string): ConversationRecord[];
   saveConversation(conversation: ConversationRecord): ConversationRecord;
@@ -201,6 +204,7 @@ export type StudioRepository = {
   getTask(taskId: string): TaskRecord | null;
   getTaskByRequest(projectId: string, requestId: string): TaskRecord | null;
   listTasks(projectId: string): TaskRecord[];
+  listActiveTasks(projectId?: string): TaskRecord[];
   listEvents(taskId: string, afterSeq?: number, limit?: number, diagnostic?: boolean): EventRecord[];
   listAiInput(taskId: string): AiInputEntry[];
   appendAiInput(taskId: string, entry: AiInputEntry): void;
@@ -465,11 +469,28 @@ class SqliteStudioRepository implements StudioRepository {
     return (this.database.prepare('SELECT * FROM connection ORDER BY created_at, id').all() as DbRow[]).map(connectionFromRow);
   }
 
-  hasActiveConnectionTask(connectionId: string): boolean {
+  queueCredentialCleanup(connectionId: string, ref: string): void {
+    this.assertOpen();
+    this.database.prepare('INSERT OR IGNORE INTO credential_cleanup (connection_id, credential_ref) VALUES (?, ?)').run(connectionId, ref);
+  }
+
+  finishCredentialCleanup(ref: string): void {
+    this.assertOpen();
+    this.database.prepare('DELETE FROM credential_cleanup WHERE credential_ref = ?').run(ref);
+  }
+
+  listCredentialCleanup() {
+    this.assertOpen();
+    return this.database.prepare('SELECT connection_id AS connectionId, credential_ref AS ref FROM credential_cleanup')
+      .all() as { connectionId: string; ref: string }[];
+  }
+
+  hasActiveConnectionTask(connectionId?: string): boolean {
     this.assertOpen();
     return Boolean(this.database.prepare(`
-      SELECT 1 FROM task WHERE connection_id = ? AND state IN ('queued','running','waiting_input','cancelling') LIMIT 1
-    `).get(connectionId));
+      SELECT 1 FROM task WHERE connection_id IS NOT NULL AND (? IS NULL OR connection_id = ?)
+        AND state IN ('queued','running','waiting_input','cancelling') LIMIT 1
+    `).get(connectionId ?? null, connectionId ?? null));
   }
 
   getConversation(conversationId: string, projectId?: string): ConversationRecord | null {
@@ -558,6 +579,14 @@ class SqliteStudioRepository implements StudioRepository {
     this.assertOpen();
     return (this.database.prepare('SELECT * FROM task WHERE project_id = ? ORDER BY created_at DESC')
       .all(projectId) as DbRow[]).map(taskFromRow);
+  }
+
+  listActiveTasks(projectId?: string): TaskRecord[] {
+    this.assertOpen();
+    const query = "SELECT * FROM task WHERE state IN ('queued','running','waiting_input','cancelling')";
+    const rows = projectId === undefined ? this.database.prepare(query).all()
+      : this.database.prepare(query + ' AND project_id = ?').all(projectId);
+    return (rows as DbRow[]).map(taskFromRow);
   }
 
   listEvents(taskId: string, afterSeq = 0, limit = 500, diagnostic = false): EventRecord[] {

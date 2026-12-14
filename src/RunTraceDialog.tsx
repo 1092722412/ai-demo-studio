@@ -15,6 +15,8 @@ type Node = Span & { startedAt?: string; endedAt?: string; children: Node[] };
 
 const names: Record<string, string> = {
   round: 'AI 轮次', system_repair: '系统修复轮次', plan_repair: '方案修复轮次',
+  agent_coordinator: '总控决策', agent_inspect: '资料核对', agent_requirements: '需求分析',
+  agent_system: '系统开发', agent_plan: '方案编排',
   acp_launch: '准备 ACP 启动', acp_spawn: '启动 ACP 进程', initialize: 'ACP 握手', 'session/new': '新建会话',
   'session/resume': '恢复会话', 'session/load': '加载会话', 'session/prompt': '执行 AI 请求',
   acp_tool: 'ACP 工具通知', project_tool: '项目 MCP 工具', acp_delivery: '验证 Agent 交付', generation_check: '系统生成校验',

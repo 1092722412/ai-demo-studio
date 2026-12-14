@@ -220,7 +220,12 @@ test('浏览器自测等待旁白后发现下一步的短时提示标框已失�
   t.after(() => previews.close());
   async function run(markerTarget) {
     const target = await previews.rehearsalTarget(ctx.id, source.id, 'keep');
-    try { return await checkScriptInBrowser(target, { preparation: { strategy: 'keep' }, plan: {
+    const starts = [];
+    const narration = [
+      { stepId: 'save', anchor: 'start', text: '现在点击保存按钮。' },
+      { stepId: 'save', anchor: 'verified', text: '保存完成后查看列表。' },
+    ];
+    const plan = {
       source: { entryFragment: '' },
       elements: ['save', 'toast', 'result'].map((id) => ({ id, by: 'id', value: id })),
       steps: [
@@ -229,10 +234,17 @@ test('浏览器自测等待旁白后发现下一步的短时提示标框已失�
         { id: 'result', holdMs: 200, timeoutMs: 1000, actions: [{ op: 'observe', target: 'result' }],
           checks: [{ op: 'visible', target: 'result', expected: true }] },
       ],
-      narration: [{ stepId: 'save', anchor: 'verified', text: '保存完成后继续查看列表和统计结果。' }],
+      narration,
       layers: [{ type: 'box', stepId: 'result', anchor: 'verified', target: markerTarget }],
-    } }, AbortSignal.timeout(30_000)); }
-    finally { await target.close(); }
+    };
+    try {
+      const result = await checkScriptInBrowser(target, { preparation: { strategy: 'keep' }, plan },
+        AbortSignal.timeout(30_000), () => starts.push(performance.now()));
+      assert.equal(starts.length, 2, JSON.stringify(result));
+      const speechMs = narration.reduce((sum, line) => sum + line.text.length * 250, 0);
+      assert.ok(starts[1] - starts[0] >= speechMs, '下一步应等到起步和结果讲解全部结束');
+      return result;
+    } finally { await target.close(); }
   }
   const outcome = await run('toast');
   assert.equal(outcome.code, 'STEP_FAILED', JSON.stringify(outcome));

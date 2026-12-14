@@ -259,14 +259,20 @@ function App() {
   const [connections, setConnections] = useState<Connection[]>([]);
   const [connectionListError, setConnectionListError] = useState('');
   const [newProjectConnection, setNewProjectConnection] = useState<NewProjectConnection | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   useEffect(() => {
     let active = true;
-    void api.listConnections().then((items) => { if (active) setConnections(items); })
-      .catch((reason) => { if (active) setConnectionListError(errorMessage(reason)); });
-    void api.readNewProjectConnection().then((value) => { if (active) setNewProjectConnection(value); })
-      .catch((reason) => { if (active) setConnectionListError(errorMessage(reason)); });
+    void Promise.all([api.listConnections(), api.readNewProjectConnection()]).then(([items, value]) => {
+      if (!active) return;
+      setConnections((current) => items.map((item) => {
+        const previous = current.find(({ id }) => id === item.id);
+        return previous?.updatedAt === item.updatedAt && previous.issue ? { ...item, issue: previous.issue } : item;
+      }));
+      setNewProjectConnection(value);
+      setConnectionListError('');
+    }).catch((reason) => { if (active) setConnectionListError(errorMessage(reason)); });
     return () => { active = false; };
-  }, []);
+  }, [settingsOpen]);
   const [initialFiles, setInitialFiles] = useState<File[]>([]);
   const [attachmentProgress, setAttachmentProgress] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
@@ -282,7 +288,6 @@ function App() {
   const [reviewSeek, setReviewSeek] = useState<Playback | null>(null);
   const [view, setView] = useState<View>('build');
   const [handoffTab, setHandoffTab] = useState<HandoffTab>('production');
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   const settingsDialog = useRef<HTMLDialogElement>(null);
   const deliveryDrawer = useRef<HTMLDialogElement>(null);
@@ -453,6 +458,24 @@ function App() {
     setProjects((items) => items.map(applyUpdate));
   }, []);
 
+  // 切换连接只刷新当前项目的会话，保留草稿、预览和审片位置。
+  useEffect(() => {
+    if (!project || !newProjectConnection || project.connectionId === newProjectConnection.connectionId ||
+        submitting || isTaskActive(task?.state)) return;
+    const id = project.id;
+    let current = true;
+    void api.getProject(id).then(async (updated) => {
+      if (!current || updated.connectionId === project.connectionId) return;
+      const history = await api.listMessages(id, updated.currentConversationId);
+      if (!current) return;
+      setMessages(history.items);
+      setProject(updated);
+      setProjects((items) => items.map((item) => item.id === id ? updated : item));
+      setError('');
+    }).catch((reason) => { if (current) setError(errorMessage(reason)); });
+    return () => { current = false; };
+  }, [newProjectConnection, project?.id, project?.connectionId, submitting, task?.state]);
+
   const onTaskEvent = useCallback((event: TaskEvent) => {
     const currentTask = taskRef.current;
     if (currentTask?.taskId !== event.taskId) return;
@@ -552,6 +575,11 @@ function App() {
           void refreshProject(currentTask.projectId).catch(showError);
         }
       } else if (state === 'failed' || state === 'interrupted') {
+        if (currentTask.projectId === project?.id && finished.error &&
+            ['AUTH_REQUIRED', 'CONNECTION_UNAVAILABLE'].includes(finished.error.code) && currentTask.kind === 'ai') {
+          const issue = finished.error.message;
+          setConnections((items) => items.map((item) => item.id === project.connectionId ? { ...item, issue } : item));
+        }
         const payload = event.payload as { message?: unknown };
         if (typeof payload.message === 'string') setError(payload.message);
         if (event.payload.generationHandoff) void refreshProject(currentTask.projectId).catch(showError);
@@ -559,7 +587,7 @@ function App() {
       setWaitingInput(null);
       setLiveReply((current) => current?.taskId === event.taskId ? null : current);
     }
-  }, [finishScene, refreshMessages, refreshOperationPlan, refreshProject]);
+  }, [finishScene, refreshMessages, refreshOperationPlan, refreshProject, project?.id, project?.connectionId]);
 
   useTaskEvents(task && (!handoffTaskName(task) || isTaskActive(task.state)) ? task.taskId : null, onTaskEvent);
 
@@ -1036,7 +1064,7 @@ function App() {
   const matchingTarget = !stalePreview && scope?.confirmed ? scope.previewTargets[previewScopeId] : undefined;
   const busy = active || submitting;
   const currentPlayback = playback?.videoArtifactId === project?.currentVideoId ? playback ?? undefined : undefined;
-  const selectedConnection = connections.find(({ id }) => id === (project ? project.connectionId : newProjectConnection?.connectionId));
+  const selectedConnection = connections.find(({ id }) => id === (newProjectConnection ? newProjectConnection.connectionId : project?.connectionId));
   const agentName = selectedConnection && selectedConnection.kind !== 'codex_app_server' ? selectedConnection.name : 'Codex';
   const sourceSyncing = Boolean(publishedSourceId && publishedSourceId !== projectSource);
 
@@ -1309,14 +1337,9 @@ function App() {
         <div className="workspace-settings-header"><h2 id="workspace-settings-title">设置</h2>
           <button type="button" className="button secondary" autoFocus onClick={() => settingsDialog.current?.close()}>关闭设置</button>
         </div>
-        {settingsOpen && <SettingsPanel project={project} busy={active || submitting}
-        connections={connections} setConnections={setConnections} connectionListError={connectionListError}
-        newProjectConnection={newProjectConnection} onNewProjectConnectionChange={setNewProjectConnection} onProjectChange={(updated) => {
-        if (updated.id !== project?.id) return;
-        setProject(updated);
-        setProjects((items) => items.map((item) => item.id === updated.id ? updated : item));
-        void refreshMessages(updated.id, updated.currentConversationId).catch((reason) => setError(errorMessage(reason)));
-      }} />}
+        {settingsOpen && <SettingsPanel busy={busy} connections={connections} setConnections={setConnections}
+          connectionListError={connectionListError} newProjectConnection={newProjectConnection}
+          onNewProjectConnectionChange={setNewProjectConnection} />}
       </dialog>
       <dialog ref={rehearsalDialog} className="project-delete-dialog" aria-labelledby="rehearsal-confirm-title"
         onCancel={(event) => { event.preventDefault(); void respondRehearsal(false); }}>

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { scheduleNarration } from '../dist-server/narration.js';
 import { generationCheckBrowser, stopBrowser } from './generation-check.mjs';
 
 const keys = {
@@ -33,7 +34,7 @@ function asciiKey(char) {
   return [char, char.toUpperCase().charCodeAt(0), /^[A-Z]$/.test(char) ? 8 : 0, char];
 }
 
-function browserProtocol(child, signal) {
+export function browserProtocol(child, signal) {
   const commands = new Map();
   let buffer = '';
   let nextId = 0;
@@ -116,12 +117,14 @@ function checked(check, view) {
 function stepPacing(plan) {
   const rate = Math.max(0.25, 1 + (Number.parseInt(plan.profile?.tts?.rate ?? '', 10) || 0) / 100);
   return plan.steps.slice(0, -1).map((step) => {
-    const speech = { start: 0, verified: 0 };
-    for (const line of plan.narration ?? []) {
-      if (line.stepId === step.id) speech[line.anchor] += Math.ceil([...line.text.replace(/\s/gu, '')].length * 250 / rate);
-    }
+    const lines = (plan.narration ?? []).filter(({ stepId }) => stepId === step.id).map(({ anchor, text }) => ({
+      anchor, durationMs: Math.ceil([...text.replace(/\s/gu, '')].length * 250 / rate),
+    }));
     // 对齐桌面 step_end_ms 的停留和收尾时间。实际旁白时长在正式录制准备时取得。
-    return { start: speech.start, verified: Math.max(step.holdMs ?? 0, speech.verified), transition: 500 };
+    return (started, verified) => {
+      const { endMs } = scheduleNarration(lines, started, verified, (line) => line.durationMs);
+      return Math.max(endMs, verified + (step.holdMs ?? 0)) + 500;
+    };
   });
 }
 
@@ -258,7 +261,7 @@ async function runPlan(send, target, plan, pacing, signal, onStep) {
     const pace = pacing[index];
     if (pace) {
       const verified = performance.now();
-      const end = Math.max(started + pace.start, verified + pace.verified) + pace.transition;
+      const end = pace(started, verified);
       await delay(Math.max(0, end - verified), undefined, { signal });
     }
   }
@@ -286,7 +289,7 @@ export async function checkScriptInBrowser(target, { plan, preparation }, signal
   signal.throwIfAborted();
   const profile = await mkdtemp(join(tmpdir(), 'studio-script-check-'));
   const pacing = stepPacing(plan);
-  const pacingBudget = pacing.reduce((sum, pace) => sum + Math.max(pace.start, pace.verified) + pace.transition, 0);
+  const pacingBudget = pacing.reduce((sum, pace) => sum + pace(0, 0), 0);
   const stop = AbortSignal.any([signal, AbortSignal.timeout(180_000 + pacingBudget)]);
   let child;
   let protocol;

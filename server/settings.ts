@@ -14,12 +14,13 @@ const forced = { display: 'edgeMonitor', devtools: 'optional', capture: 'fullDes
 export type EffectiveProfile = typeof defaults & typeof forced;
 
 const presentationScope = 'presentation-presets';
-const newProjectConnectionScope = 'new-project-connection';
+export const newProjectConnectionScope = 'new-project-connection';
 
-export function newProjectConnectionId(repository: StudioRepository): string | null {
+// 沿用原设置行。只有从未设置工作台连接的旧库才读取项目绑定，显式清空后不能回退到旧账号。
+export function workspaceConnectionId(repository: StudioRepository, legacyId: string | null = null): string | null {
   const values = repository.getSettings(newProjectConnectionScope)?.values;
-  return values && typeof values === 'object' && 'connectionId' in values && typeof values.connectionId === 'string'
-    ? values.connectionId : null;
+  if (!values || typeof values !== 'object' || !('connectionId' in values)) return legacyId;
+  return typeof values.connectionId === 'string' ? values.connectionId : null;
 }
 const legacyPresetDefaults = [
   {},
@@ -78,7 +79,7 @@ export function validateSettings(value: unknown): Record<string, unknown> {
 export function createSettingsService(repository: StudioRepository, resolveBrowser = resolveRecordingBrowser) {
   function readNewProjectConnection() {
     const { editToken } = repository.ensureSettings(newProjectConnectionScope);
-    return { connectionId: newProjectConnectionId(repository), editToken };
+    return { connectionId: workspaceConnectionId(repository), editToken };
   }
   function readRecordingAddress() {
     const { values, editToken } = repository.ensureSettings(recordingAddressScope);
@@ -147,6 +148,11 @@ export function createSettingsService(repository: StudioRepository, resolveBrows
     readNewProjectConnection,
     saveNewProjectConnection(connectionId: unknown, ifMatch: string | null) {
       if (!ifMatch) throw new SettingsError('EDIT_PRECONDITION_REQUIRED', '保存配置必须提供 If-Match。', 428);
+      const current = workspaceConnectionId(repository);
+      // 尚未统一选择的旧库也可能有按项目绑定的任务，显式清空同样会改变其后续选择。
+      if ((!current || current !== connectionId) && repository.hasActiveConnectionTask()) {
+        throw new SettingsError('RESOURCE_BUSY', '有任务正在使用当前 AI 连接，请在任务结束后切换。', 409);
+      }
       if (connectionId !== null) {
         const connection = typeof connectionId === 'string' ? repository.getConnection(connectionId) : null;
         if (!connection?.enabled || !canUseConnection(connection)) {

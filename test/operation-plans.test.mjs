@@ -54,6 +54,88 @@ test('同一系统只确认一次，草稿改动持久化并与脚本绑定，�
   assert.equal(next.draft.body.steps[0].operation, '打开告警列表并核对待处理项');
 });
 
+test('录制或渲染占用期间拒绝自动保存，结束后原编辑令牌仍可提交', async (t) => {
+  const { repository, id, request } = await fixture(t);
+  const sourceId = await publish(repository, id, 't-operation-source');
+  const operations = createOperationPlanService(repository, {
+    async requestOperationPlan(projectId, input) { input.apply(repository, businessPlan(projectId)); },
+  });
+  await operations.confirm(id, { sourceId, requestId: 'confirm' });
+  const original = repository.getOperationDraft(id);
+  const body = structuredClone(original.body);
+  body.features[0].title = '编辑后的标题';
+  const save = () => request('PUT', '/operation-plan', { editToken: original.editToken, body });
+  for (const kind of ['record', 'render']) {
+    const task = runningTask(repository, id, 't-' + kind, kind);
+    for (const state of ['queued', 'running', 'waiting_input', 'cancelling']) {
+      repository.saveTask({ ...task, state });
+      const response = await save();
+      assert.equal(response.statusCode, 409, kind + '/' + state);
+      assert.equal(response.json().error.code, 'RESOURCE_BUSY');
+      assert.deepEqual(repository.getOperationDraft(id), original);
+    }
+    repository.saveTask({ ...task, state: 'cancelled' });
+  }
+  const saved = await save();
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.notEqual(saved.json().data.draft.editToken, original.editToken);
+  assert.equal(saved.json().data.draft.body.features[0].title, '编辑后的标题');
+});
+
+test('确认和反馈留在所选连接的项目主对话，独立方案会话不覆盖主线程', async (t) => {
+  const plans = [];
+  const { repository, id, request, send } = await fixture(t, async (input) => {
+    if (input.purpose === 'discuss') return { reply: '讨论回复', nativeSessionRef: 'main-thread', delivery: null };
+    plans.push(input);
+    return { reply: '方案回复', nativeSessionRef: 'private-plan', delivery: { kind: 'plan', draft: businessPlan(id) } };
+  });
+  const sourceId = await publish(repository, id, 't-operation-source');
+  async function submit(path, payload) {
+    const response = await request('POST', path, payload);
+    assert.equal(response.statusCode, 202, response.body);
+    const { taskId } = response.json().data;
+    const task = await waitForTask(send, taskId);
+    assert.equal(task.state, 'succeeded', JSON.stringify(task.error));
+    return repository.getTask(taskId).conversationId;
+  }
+  const messages = async () => (await request('GET', '/messages?recent=true')).json().data;
+  const mainId = await submit('/messages', { purpose: 'discuss', requestId: 'first', text: '原讨论' });
+  const select = (connectionId) => {
+    const scope = 'new-project-connection';
+    const { editToken } = repository.ensureSettings(scope);
+    assert.ok(repository.compareAndSaveSettings({ scope, expectedEditToken: editToken, values: { connectionId },
+      updatedAt: new Date().toISOString() }).saved);
+  };
+  repository.saveConnection({ ...repository.getConnection('codex-local'), id: 'other' });
+  select('other');
+  const otherId = await submit('/messages', { purpose: 'discuss', requestId: 'other', text: '另一连接的讨论' });
+  select('codex-local');
+  assert.equal(await submit('/operation-plan/confirm', { requestId: 'confirm', sourceId }), mainId);
+  const { editToken } = repository.getOperationDraft(id);
+  assert.equal(await submit('/operation-plan/feedback', {
+    requestId: 'feedback', editToken, featureId: 'readback', instruction: '补充说明',
+  }), mainId);
+  assert.equal(repository.listConversations(id).length, 2);
+  assert.equal(repository.getConversation(mainId).nativeSessionRef, 'main-thread');
+  assert.equal(plans.length, 2);
+  for (const input of plans) {
+    assert.notEqual(input.conversationId, mainId);
+    assert.equal(input.nativeSessionRef, null);
+  }
+  assert.notEqual(plans[0].conversationId, plans[1].conversationId);
+  select('other');
+  assert.equal((await messages()).conversationId, otherId);
+  assert.equal((await messages()).items.length, 2);
+  select('codex-local');
+  const history = await messages();
+  assert.equal(history.conversationId, mainId);
+  assert.equal((await request('GET', '')).json().data.currentConversationId, mainId);
+  assert.deepEqual(history.items.filter((item) => item.role === 'user').map((item) => item.text),
+    ['原讨论', plans[0].context.messages.at(-1).text, '补充说明']);
+  assert.deepEqual(history.items.filter((item) => item.role === 'assistant').map((item) => item.text),
+    ['讨论回复', '方案回复', '方案回复']);
+});
+
 test('AI 修改只合并指定目的，保留其余目的和人工内容', async (t) => {
   const { repository, id } = await fixture(t);
   const sourceId = await publish(repository, id, 't-operation-source-1');

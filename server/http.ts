@@ -9,6 +9,7 @@ import type { StudioRepository } from './store/repository.js';
 import type { TaskService } from './tasks.js';
 import { createSettingsService, currentProfile } from './settings.js';
 import { createConnectionsService } from './connections.js';
+import { modelProviders } from './ai/model-providers.js';
 import { discoverAcpAgents, listAgentTypes } from './ai/agent-registry.js';
 import { createArtifactJobs } from './services/artifact-jobs.js';
 import { maxAttachmentBytes } from './attachments.js';
@@ -54,18 +55,18 @@ export function createHttpApp({
   openFolder?: (directory: string) => Promise<void>;
 }): StudioHttpApp {
   const previews = createPreviewService(repository);
-  const projects = createProjectsService(repository, tasks, adapters, previews.retire);
+  const media = createMediaService(repository, mediaOptions);
+  const projects = createProjectsService(repository, tasks, adapters, previews.retire, media.closeProjectStudio);
   const settings = createSettingsService(repository, recordingOptions?.resolveBrowser);
   const connections = createConnectionsService(repository, connectionProbes, credentialStorage);
   const artifactJobs = createArtifactJobs(repository);
   const plans = createPlanService(repository);
   const requirements = createRequirementsService(repository);
   const scope = createScopeService(repository);
-  const media = createMediaService(repository, mediaOptions);
   const recordings = createRecordingService(repository, previews.recordingTarget, { ...recordingOptions,
     resolveRehearsalTarget: recordingOptions?.resolveRehearsalTarget ?? previews.rehearsalTarget }, media);
   const operationPlans = createOperationPlanService(repository, projects);
-  const scripts = createScriptService(repository, { draft: operationPlans.draftForScript,
+  const scripts = createScriptService(repository, { draft: operationPlans.draftForScript, defaultConnectionId: projects.defaultConnectionId,
     async preflight(id, input, signal, onStep, data) {
       const resolveTarget = recordingOptions?.resolveRehearsalTarget ?? previews.rehearsalTarget;
       const strategy = data.initialState === undefined ? input.preparation.strategy : 'custom';
@@ -198,14 +199,20 @@ export function createHttpApp({
 
   app.get('/api/v1/projects', async (_request, reply) => sendData(reply, 200, projects.listProjects()));
   app.get('/api/v1/agent-types', async (_request, reply) => sendData(reply, 200, listAgentTypes()));
+  app.get('/api/v1/model-providers', async (_request, reply) => sendData(reply, 200, await modelProviders()));
   app.post('/api/v1/agent-types/discover', async (_request, reply) => sendData(reply, 200, await discoverAcpAgents()));
   app.get('/api/v1/connections', async (_request, reply) => sendData(reply, 200, connections.list()));
   app.post('/api/v1/connections', async (request, reply) => sendData(reply, 201, await connections.create(request.body)));
+  app.post('/api/v1/connections/configure', async (request, reply) => {
+    const connection = await connections.configure(request.body);
+    return sendData(reply, 200, { connection, newProjectConnection: settings.readNewProjectConnection() });
+  });
   app.post('/api/v1/connections/probe-draft', async (request, reply) => sendData(reply, 200, await connections.probeDraft(request.body)));
   app.patch<{ Params: { id: string } }>('/api/v1/connections/:id', async (request, reply) =>
     sendData(reply, 200, await connections.update(pathId(request.params.id), request.body)));
   app.delete<{ Params: { id: string } }>('/api/v1/connections/:id/credential', async (request, reply) => {
-    await connections.clearCredential(pathId(request.params.id));
+    const connection = await connections.clearCredential(pathId(request.params.id));
+    if (connection.credentialCleanupPending) reply.header('X-Credential-Cleanup', 'pending');
     return reply.code(204).send();
   });
   app.post<{ Params: { id: string } }>('/api/v1/connections/:id/probe', async (request, reply) =>
@@ -317,8 +324,13 @@ export function createHttpApp({
     sendData(reply, 202, await recordings.startRecording(pathId(request.params.projectId), request.body)));
   app.post<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/renders', async (request, reply) =>
     sendData(reply, 202, media.start(pathId(request.params.projectId), request.body)));
-  app.post<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/media-studio', async (request, reply) =>
-    sendData(reply, 200, await media.openStudio(pathId(request.params.projectId), request.body, 'http://' + request.headers.host)));
+  app.post<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/media-studio', async (request, reply) => {
+    const projectId = pathId(request.params.projectId);
+    projects.assertNotDeleting(projectId);
+    const session = await media.openStudio(projectId, request.body, 'http://' + request.headers.host);
+    projects.assertNotDeleting(projectId);
+    return sendData(reply, 200, session);
+  });
   app.get<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/reviews', async (request, reply) =>
     sendData(reply, 200, reviews.list(pathId(request.params.projectId), pathId(requestSearchParams(request).get('videoArtifactId') ?? ''))));
   app.post<{ Params: { projectId: string } }>('/api/v1/projects/:projectId/reviews', async (request, reply) =>

@@ -23,7 +23,6 @@ export function retryableCaptureRender(task: TaskRecord | null | undefined) {
 const workerModule = new URL('../workers/media.mjs', import.meta.url).href;
 const renderToolErrors: Record<string, string> = {
   HYPERFRAMES_UNAVAILABLE: '找不到 HyperFrames CLI，请安装后重试，或配置 DEMO_STUDIO_HYPERFRAMES。',
-  RENDER_TIMEOUT: 'HyperFrames 渲染超时。原片可用于重新渲染。',
   RENDER_DISK_FULL: '渲染临时目录所在磁盘空间不足。释放空间后可使用原片重新渲染。',
   RENDER_BROWSER_FAILED: 'HyperFrames 渲染浏览器启动失败或连接中断。原片可用于重新渲染。',
   RENDER_FFMPEG_FAILED: 'HyperFrames 调用 FFmpeg 处理视频失败。原片可用于重新渲染。',
@@ -31,11 +30,14 @@ const renderToolErrors: Record<string, string> = {
   ENOSPC: '后期制作磁盘空间不足。释放空间后可使用原片重新渲染。',
 };
 const renderStageNames: Record<string, string> = {
+  layers: '绘制字幕和标注', composite: '合成原片与图层', fallback: '改用 HyperFrames 渲染',
   compile: '编译工程', extract_video: '提取原片帧', process_audio: '处理旁白',
   capture: '渲染画面', encode: '编码成片', assemble: '合并音视频', render_complete: '渲染已完成',
 };
 type RenderInput = { captureArtifactId: string; settingsOverride?: unknown; editedManifest?: RenderManifest };
-type Renderer = (input: { projectDir: string; outputPath: string; fps: number; signal: AbortSignal }) => Promise<void>;
+type Renderer = (input: { projectDir: string; outputPath: string; fps: number; signal: AbortSignal;
+  composition: Awaited<ReturnType<typeof writeMediaProject>>['composition'];
+  onProgress: (stage: string, percent: number) => void }) => Promise<void>;
 type Archiver = (outputPath: string, projectDir: string, files: string[], signal: AbortSignal) => Promise<void>;
 export type MediaOptions = {
   render?: Renderer;
@@ -184,11 +186,23 @@ export function createMediaService(repository: StudioRepository, options: MediaO
       await mkdir(work);
       directory = work;
       const projectDir = join(work, 'project');
-      const { files, timeline } = await writeMediaProject(projectDir, capture, manifest, paths, signal);
+      const { files, timeline, composition } = await writeMediaProject(projectDir, capture, manifest, paths, signal);
       const outputPath = join(work, 'video.mp4');
-      const worker = await import(workerModule) as { renderHyperFrames: Renderer; archiveMediaProject: Archiver };
+      const worker = await import(workerModule) as { renderMedia: Renderer; archiveMediaProject: Archiver };
       phase(task.id, 'render_video', '正在渲染成片');
-      await (options.render ?? worker.renderHyperFrames)({ projectDir, outputPath, fps: manifest.profile.output.fps, signal });
+      let lastLabel = '';
+      await (options.render ?? worker.renderMedia)({
+        projectDir, outputPath, composition, fps: manifest.profile.output.fps, signal,
+        onProgress(stage, percent) {
+          if (signal.aborted || !Object.hasOwn(renderStageNames, stage)) return;
+          const label = `${renderStageNames[stage]} · ${percent}%`;
+          if (lastLabel === label) return;
+          lastLabel = label;
+          // 进度来自子进程的异步输出，单次进度写入失败不应中断渲染或使工作台退出。
+          try { phase(task.id, 'render_video', label); }
+          catch { /* 后续阶段及成片发布仍按正常事务校验。 */ }
+        },
+      });
       signal.throwIfAborted();
       phase(task.id, 'verify_video', '正在检查成片并打包工程');
       if (!lstatSync(outputPath, { throwIfNoEntry: false })?.isFile()) {
@@ -325,6 +339,7 @@ export function createMediaService(repository: StudioRepository, options: MediaO
       return task.id;
     },
     dispatch,
+    closeProjectStudio: studio.closeProject,
     async openStudio(projectId: string, body: unknown, parentOrigin: string) {
       const videoId = planObject(body)?.videoArtifactId;
       if (typeof videoId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {

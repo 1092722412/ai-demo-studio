@@ -5,6 +5,7 @@ import { mkdir, realpath } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { AiTaskError } from '../../dist-server/ai/contracts.js';
+import { compatibleApis } from '../../dist-server/ai/model-providers.js';
 
 const config = JSON.parse(process.env.STUDIO_PI_SESSION || '{}');
 delete process.env.STUDIO_PI_SESSION;
@@ -213,11 +214,16 @@ async function selectModel(runtime, { provider, model, baseUrl, credential }) {
     await runtime.setRuntimeApiKey(provider, credential);
     return builtin;
   }
-  const url = baseUrl || (provider === 'deepseek' ? 'https://api.deepseek.com' : '');
+  // 目录外的模型也可手填 ID。使用所选服务的原生协议，保留旧兼容地址的调用方式。
+  const customApi = compatibleApis.get(provider);
+  const defaults = baseUrl || customApi ? [] : runtime.getModels(provider);
+  const fallback = defaults.find((entry) => entry.api === 'openai-completions') ?? defaults[0];
+  const url = baseUrl || fallback?.baseUrl;
   if (!url) throw new AiTaskError('VALIDATION_FAILED', '该模型需要填写服务地址。');
   const providerId = builtin ? provider : 'studio-compatible';
   runtime.registerProvider(providerId, {
-    baseUrl: url.replace(/\/+$/, ''), api: builtin?.api ?? 'openai-completions', apiKey: 'STUDIO_PI_CONNECTION_KEY',
+    baseUrl: url.replace(/\/+$/, ''), api: customApi ?? builtin?.api ?? fallback?.api ?? 'openai-completions',
+    apiKey: 'STUDIO_PI_CONNECTION_KEY',
     models: [{
       id: model, name: model, input: ['text'], reasoning: builtin?.reasoning ?? false,
       cost: builtin?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

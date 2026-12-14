@@ -8,6 +8,7 @@ import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { createArtifactService } from '../dist-server/artifacts.js';
 import { createHttpApp } from '../dist-server/http.js';
 import { probeCapture, readCues } from '../dist-server/recording-media.js';
+import { recordingResults } from '../dist-server/recording-results.js';
 import { currentProfile } from '../dist-server/plans.js';
 import { createRecordingService } from '../dist-server/recording.js';
 import { scopeToken } from '../dist-server/scope.js';
@@ -17,6 +18,28 @@ import { injectHttp } from '../test-support/http-inject.mjs';
 import { fixture, makePlan, runningTask, sourceZip, waitForTask } from '../test-support/plan-fixture.mjs';
 
 const worker = fileURLToPath(new URL('../test-support/fake-desktop-worker.mjs', import.meta.url));
+
+test('采集收尾须同时满足结果停留和顺延后的全部讲解', () => {
+  const plan = makePlan();
+  plan.narration.push({ id: 'intro', stepId: 'read', anchor: 'start', text: '先查看页面。' });
+  const audio = [{ narrationId: 'intro', durationMs: 1100 }, { narrationId: 'line', durationMs: 700 }];
+  function record(verified, end) {
+    const results = recordingResults(plan, audio);
+    const emit = (type, monotonicMs, data) => results.accept({ type, payload: { stepId: 'read', monotonicMs, ...data } });
+    emit('capture.started', 0, { widthPx: 640, heightPx: 360 });
+    emit('step.started', 250);
+    emit('step.verified', verified, { checks: [{ ...plan.steps[0].checks[0], actual: '实际测试值', passed: true }] });
+    emit('step.finished', end);
+  }
+  assert.throws(() => record(900, 2049), { code: 'OUTPUT_INVALID' });
+  record(900, 2050);
+  record(900, 2400);
+  assert.throws(() => record(1500, 2199), { code: 'OUTPUT_INVALID' });
+  record(1500, 2200);
+  plan.steps[0].holdMs = 1600;
+  assert.throws(() => record(900, 2499), { code: 'OUTPUT_INVALID' });
+  record(900, 2500);
+});
 
 test('桌面自测校验实际结果与步骤顺序，无语音或媒体成果，且清理每次会话', async (t) => {
   const ctx = await fixture(t);

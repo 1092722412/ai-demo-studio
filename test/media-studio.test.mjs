@@ -4,6 +4,107 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { mediaFixture } from '../test-support/media-fixture.mjs';
+import { createMediaStudio } from '../dist-server/media-studio.js';
+
+function deleteProject(ctx) {
+  const host = '127.0.0.1:17860';
+  return ctx.app.inject({ method: 'DELETE', url: '/api/v1/projects/' + ctx.id, headers: { host, origin: 'http://' + host } });
+}
+
+test('删除项目在移走目录前关闭 Studio，关闭失败时保留项目供重试', async (t) => {
+  let attempts = 0;
+  const ctx = await mediaFixture(t, undefined, async ({ projectDir }) => ({
+    url: 'http://127.0.0.1:12345/',
+    async close() {
+      await readFile(join(projectDir, 'index.html'));
+      if (++attempts === 1) throw new Error('模拟进程仍占用目录');
+    },
+  }));
+  const { videoArtifactId } = (await ctx.done(await ctx.start('initial'))).result;
+  assert.equal((await ctx.request('POST', '/media-studio', { videoArtifactId })).statusCode, 200);
+  assert.equal((await deleteProject(ctx)).statusCode, 409);
+  assert.equal(ctx.repository.getProject(ctx.id).currentVideoId, videoArtifactId);
+  assert.equal((await deleteProject(ctx)).statusCode, 204);
+  assert.equal(attempts, 2);
+  assert.equal(ctx.repository.getProject(ctx.id), null);
+});
+
+test('删除项目等待启动中的 Studio，收尾时拒绝再次打开', { timeout: 10000 }, async (t) => {
+  const launching = Promise.withResolvers();
+  const launched = Promise.withResolvers();
+  const closing = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  let starts = 0;
+  const ctx = await mediaFixture(t, undefined, async () => {
+    starts++;
+    launching.resolve();
+    await launched.promise;
+    return { url: 'http://127.0.0.1:12345/', async close() { closing.resolve(); await closed.promise; } };
+  });
+  const { videoArtifactId } = (await ctx.done(await ctx.start('initial'))).result;
+  const open = () => ctx.request('POST', '/media-studio', { videoArtifactId });
+  const opening = open();
+  await launching.promise;
+  const deleting = deleteProject(ctx);
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(ctx.repository.getProject(ctx.id));
+    launched.resolve();
+    assert.equal((await opening).statusCode, 409);
+    await closing.promise;
+    assert.equal((await open()).statusCode, 409);
+    assert.ok(ctx.repository.getProject(ctx.id));
+  } finally {
+    launched.resolve();
+    closed.resolve();
+    await deleting;
+  }
+  assert.equal((await deleting).statusCode, 204);
+  assert.equal(starts, 1);
+  assert.equal(ctx.repository.getProject(ctx.id), null);
+});
+
+test('成片已发布但编辑器仍在关闭时，删除项目等待同一次关闭', { timeout: 10000 }, async (t) => {
+  const closed = Promise.withResolvers();
+  let stops = 0;
+  const ctx = await mediaFixture(t, undefined, async () => ({
+    url: 'http://127.0.0.1:12345/', async close() { stops++; await closed.promise; },
+  }));
+  try {
+    const { videoArtifactId } = (await ctx.done(await ctx.start('initial'))).result;
+    assert.equal((await ctx.request('POST', '/media-studio', { videoArtifactId })).statusCode, 200);
+    const next = await ctx.request('POST', '/renders', { requestId: 'edited', videoArtifactId });
+    assert.equal((await ctx.done(next)).state, 'succeeded');
+    assert.equal(stops, 1);
+    const deleting = deleteProject(ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(ctx.repository.getProject(ctx.id));
+    closed.resolve();
+    assert.equal((await deleting).statusCode, 204);
+    assert.equal(stops, 1);
+  } finally {
+    closed.resolve();
+  }
+});
+
+test('按项目回收不关闭其他项目的 Studio，重复关闭无副作用', async (t) => {
+  const { root, repository, id } = await mediaFixture(t);
+  const closed = [];
+  const studio = createMediaStudio(async ({ projectDir }) => ({
+    url: 'http://127.0.0.1:12345/', async close() { closed.push(projectDir); },
+  }));
+  const directory = repository.getProjectRoot(id);
+  try {
+    await studio.open(id, directory, 'http://127.0.0.1:17860');
+    await studio.open('other', root, 'http://127.0.0.1:17860');
+    await studio.closeProject(id);
+    await studio.closeProject(id);
+    assert.deepEqual(closed, [directory]);
+  } finally {
+    await studio.close();
+  }
+  assert.deepEqual(closed, [directory, root]);
+});
 
 test('从当前成片打开 Studio，保存的字幕和裁剪进入新成片及其工程', async (t) => {
   let editor;

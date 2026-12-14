@@ -23,7 +23,7 @@ import type { ScopeItem } from '../store/repository.js';
 import { projectTemplateScope, resolveDemoUiSnapshot } from '../demo-ui-presets.js';
 import { parseDemoUiPreset, parseDemoUiSnapshot } from '../../shared/demo-ui-presets.mjs';
 import { operationSourceBinding } from '../operation-plans.js';
-import { newProjectConnectionId, validateSettings } from '../settings.js';
+import { workspaceConnectionId, validateSettings } from '../settings.js';
 
 const activeStates = new Set(['queued', 'running', 'waiting_input', 'cancelling']);
 const supportedPurposes = new Set<AiPurpose>(['discuss', 'requirements', 'system', 'plan', 'handoff']);
@@ -70,6 +70,7 @@ export function createProjectsService(
   tasks: TaskService,
   adapters: ProjectAdapterContext = {},
   retirePreview?: (projectId: string, force?: boolean) => Promise<void>,
+  closeProjectStudio?: (projectId: string) => Promise<void>,
 ) {
   const defaultConnection = adapters.defaultConnection === undefined ? {
     id: 'codex-local', kind: 'codex', provider: 'codex', model: '',
@@ -81,6 +82,10 @@ export function createProjectsService(
   const artifacts = createArtifactService(repository);
 
   const service = {
+    assertNotDeleting(projectId: string) {
+      if (deletingProjects.has(projectId)) throw httpError('RESOURCE_BUSY', 409, '项目正在删除。');
+    },
+    defaultConnectionId: defaultConnection?.id,
     createProject(body: unknown) {
       const input = asRecord(body);
       const title = requiredText(input.title, 'title', 80);
@@ -93,14 +98,14 @@ export function createProjectsService(
       }
       const recording = template ? validateSettings(template.recording) : null;
       const inheritConnection = input.connectionId === undefined;
-      const connectionId = inheritConnection ? newProjectConnectionId(repository) : optionalId(input.connectionId, 'connectionId');
+      const connectionId = workspaceConnectionId(repository, optionalId(input.connectionId, 'connectionId'));
       if (inheritConnection && !connectionId && !defaultConnection) {
-        throw httpError('CONNECTION_UNAVAILABLE', 503, '请先在「设置 → AI 连接」中设置新项目的默认连接。');
+        throw httpError('CONNECTION_UNAVAILABLE', 503, '请先在「设置 → AI 连接」中选择工作台使用的连接。');
       }
       if (connectionId) {
         const connection = repository.getConnection(connectionId);
         if (inheritConnection && (!connection?.enabled || !supportsConnection(connection))) {
-          throw httpError('CONNECTION_UNAVAILABLE', 503, '新项目的默认 AI 连接不可用，请在「设置 → AI 连接」中重新选择。');
+          throw httpError('CONNECTION_UNAVAILABLE', 503, '工作台的 AI 连接不可用，请在「设置 → AI 连接」中重新选择。');
         }
         if (!connection) throw httpError('VALIDATION_FAILED', 422, '找不到此连接。', 'connectionId');
       }
@@ -141,6 +146,7 @@ export function createProjectsService(
       }
       deletingProjects.add(projectId);
       try {
+        await closeProjectStudio?.(projectId);
         await retirePreview?.(projectId, true);
         await adapters.closeProjectAi?.(projectId);
         if (repository.listTasks(projectId).some((task) => activeStates.has(task.state))) {
@@ -164,6 +170,9 @@ export function createProjectsService(
       let connectionId = current.connectionId;
       if (input.connectionId !== undefined) {
         connectionId = optionalId(input.connectionId, 'connectionId');
+        if (workspaceConnectionId(repository, connectionId) !== connectionId) {
+          throw httpError('EDIT_CONFLICT', 409, '所有项目统一使用工作台连接，请在「设置 → AI 连接」中切换。');
+        }
         if (connectionId && !repository.getConnection(connectionId)) {
           throw httpError('VALIDATION_FAILED', 422, '找不到此连接。', 'connectionId');
         }
@@ -211,7 +220,7 @@ export function createProjectsService(
     },
 
     async postMessage(projectId: string, body: unknown, operation?: OperationPlanRequest, retryOf?: string): Promise<ReturnType<typeof acceptedTask>> {
-      if (deletingProjects.has(projectId)) throw httpError('RESOURCE_BUSY', 409, '项目正在删除。');
+      service.assertNotDeleting(projectId);
       const project = repository.getProject(projectId);
       if (!project) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
       const input = asRecord(body);
@@ -226,7 +235,7 @@ export function createProjectsService(
         }
         const prior = planObject(repository.getTaskByRequest(projectId, requestId)?.request);
         const conversationId = prior?.retryOf === originalId ? prior.conversationId
-          : original.connectionId === (project.connectionId ?? historicalConnectionId) ? original.conversationId
+          : original.connectionId === (workspaceConnectionId(repository, project.connectionId) ?? historicalConnectionId) ? original.conversationId
           : currentConversation(repository, project, historicalConnectionId);
         return service.postMessage(projectId, { requestId, purpose: 'requirements', text: saved.text,
           textSource: saved.textSource, scopeToken: saved.scopeToken, scopeAnswers: saved.scopeAnswers,
@@ -251,7 +260,12 @@ export function createProjectsService(
         throw httpError('VALIDATION_FAILED', 422, '分镜反馈只能单独提交到需求分析。', 'storyboardFeedback');
       }
       const scopeItemIds = scopeAnswers?.map(({ id }) => id) ?? (scopeItemId ? [scopeItemId] : []);
-      const connectionId = optionalId(input.connectionId, 'connectionId') ?? project.connectionId ?? historicalConnectionId;
+      const requestedConnection = optionalId(input.connectionId, 'connectionId');
+      const selected = workspaceConnectionId(repository, requestedConnection ?? project.connectionId);
+      if (requestedConnection && requestedConnection !== selected) {
+        throw httpError('EDIT_CONFLICT', 409, '工作台的 AI 连接已切换，请刷新后重试。');
+      }
+      const connectionId = selected ?? historicalConnectionId;
       const connection = repository.getConnection(connectionId);
       if (!connection?.enabled || !supportsConnection(connection)) throw httpError('CONNECTION_UNAVAILABLE', 503, '所选连接不可用。');
       const request = {
@@ -324,8 +338,10 @@ export function createProjectsService(
       }
       const now = new Date().toISOString();
       let conversation: ConversationRecord;
-      if (input.conversationId !== undefined) {
-        const conversationId = requiredId(input.conversationId, 'conversationId', 128);
+      // 方案入口没有对话参数，按当前项目和连接续接用户可见的主对话。
+      const conversationId = operation ? currentConversation(repository, project, historicalConnectionId)
+        : input.conversationId === undefined ? null : requiredId(input.conversationId, 'conversationId', 128);
+      if (conversationId) {
         const found = repository.getConversation(conversationId, projectId);
         if (!found) throw httpError('VALIDATION_FAILED', 404, '找不到此项目的对话。');
         if (found.connectionId !== connectionId) throw httpError('REQUEST_CONFLICT', 409, '更换连接后需新建对话。');
@@ -424,7 +440,7 @@ export function createProjectsService(
       if (operation) task.input = { ...planObject(task.input), operationPlan: operation.featureId ? 'feedback' : 'confirm',
         operationFeatureId: operation.featureId, operationEditToken: operation.editToken };
       const duplicate = repository.transaction((tx) => {
-        if (deletingProjects.has(projectId)) throw httpError('RESOURCE_BUSY', 409, '项目正在删除。');
+        service.assertNotDeleting(projectId);
         const previous = tx.getTaskByRequest(projectId, requestId);
         if (previous) {
           if (stableStringify(previous.request) !== stableStringify(request)) {
@@ -443,6 +459,9 @@ export function createProjectsService(
         }
         const latestProject = tx.getProject(projectId);
         if (!latestProject) throw httpError('VALIDATION_FAILED', 404, '找不到此项目。');
+        if (workspaceConnectionId(tx, requestedConnection ?? latestProject.connectionId) !== selected) {
+          throw httpError('EDIT_CONFLICT', 409, '工作台的 AI 连接已切换，请刷新后重试。');
+        }
         if (playback && latestProject.currentVideoId !== playback.videoArtifactId) {
           throw httpError('VIDEO_STALE', 409, '当前成片已更新，请确认时间点后重新发送。', 'playback');
         }
@@ -473,15 +492,10 @@ export function createProjectsService(
       });
       if (duplicate) return acceptedTask(duplicate);
       try {
-        await tasks.startAi(aiInput);
-        const current = tasks.get(task.id);
-        const runningTask: TaskRecord = {
-          ...task,
-          state: current.state === 'queued' ? 'running' : current.state,
-          phase: current.state === 'queued' ? 'running' : current.state,
-          startedAt: now,
-        };
+        // 先登记运行态，避免写入失败时已经发出无人收尾的模型请求。
+        const runningTask: TaskRecord = { ...task, state: 'running', phase: 'running', startedAt: now };
         repository.saveTask(runningTask);
+        await tasks.startAi(aiInput);
         void finishTask(repository, tasks, artifacts, adapters.systemSourceBuilder ?? buildSystemSource, runningTask, conversation, message,
           retirePreview, operation);
         return acceptedTask(runningTask);
@@ -511,9 +525,11 @@ export function createProjectsService(
           parent.kind !== 'script' || parent.purpose !== 'rehearsal' || parent.state !== 'running') {
         throw new PlanError('PLAN_STALE', '脚本任务或当前系统已改变。', 409);
       }
-      const connectionId = project.connectionId ?? historicalConnectionId;
-      const connection = repository.getConnection(connectionId);
-      if (!connection?.enabled || !supportsConnection(connection)) throw httpError('CONNECTION_UNAVAILABLE', 503, '所选连接不可用。');
+      const connectionId = parent.connectionId;
+      const connection = connectionId && repository.getConnection(connectionId);
+      if (!connectionId || !connection || !connection.enabled || !supportsConnection(connection)) {
+        throw new AiTaskError('CONNECTION_UNAVAILABLE', '脚本自测需要 AI，请选择可用的 AI 连接后重新生成脚本。');
+      }
       const now = new Date().toISOString();
       const conversation: ConversationRecord = { id: 'c-' + randomUUID(), projectId, connectionId, nativeSessionRef: null,
         contextSummary: null, createdAt: now, updatedAt: now };
@@ -829,6 +845,8 @@ async function finishTask(
     repository.transaction((tx) => finishFailure(tx));
   } catch {
     // 终态持久化失败时保持原任务记录，后续 GET/SSE 可继续揭示最后一次成功写入。
+  } finally {
+    tasks.release(task.id);
   }
 }
 
@@ -855,7 +873,8 @@ function ensureDefaultConnection(repository: StudioRepository, connection: Resol
 }
 
 function currentConversation(repository: StudioRepository, project: ProjectRecord, defaultConnectionId: string) {
-  return repository.listConversations(project.id).find((item) => item.connectionId === (project.connectionId ?? defaultConnectionId))?.id ?? null;
+  const selected = workspaceConnectionId(repository, project.connectionId) ?? defaultConnectionId;
+  return repository.listConversations(project.id).find((item) => item.connectionId === selected)?.id ?? null;
 }
 
 function projectDto(repository: StudioRepository, project: ProjectRecord, defaultConnectionId: string) {
@@ -867,7 +886,7 @@ function projectDto(repository: StudioRepository, project: ProjectRecord, defaul
     title: project.title,
     brief: project.brief,
     stage: project.stage,
-    connectionId: project.connectionId,
+    connectionId: workspaceConnectionId(repository, project.connectionId),
     currentSourceId: project.currentSourceId,
     sourceUiPreset: project.currentSourceId ? resolveDemoUiSnapshot(repository, project) : null,
     templateUiPreset: parseDemoUiPreset((repository.getSettings(projectTemplateScope(project.id))?.values as { uiPreset?: unknown } | undefined)?.uiPreset),

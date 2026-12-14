@@ -85,7 +85,9 @@ export type ConnectionProbe = { available: boolean; capabilities: { purposes: st
   checks?: { startup: boolean; structuredOutput: boolean; tools: boolean }; model?: string | null; version?: string;
   status?: 'ready' | 'startup' | 'auth_required' | 'failed' };
 export type Connection = { id: string; name: string; kind: string; provider: string | null; model: string | null;
-  baseUrl: string | null; enabled: boolean; credentialConfigured: boolean; lastProbe: (ConnectionProbe & { at: string }) | null;
+  baseUrl: string | null; enabled: boolean; credentialConfigured: boolean; credentialCleanupPending?: boolean;
+  lastProbe: (ConnectionProbe & { at: string }) | null;
+  updatedAt: string; issue?: string;
   selectable?: boolean; options?: { agentId?: string; executablePath?: string | null; authMethod?: 'cli' | 'key' } };
 export type AgentType = {
   id: string; name: string; kind: string; edition?: string; supported?: boolean;
@@ -98,7 +100,12 @@ export type AcpConnectionInput = {
   name: string; agentId: string; executablePath: string | null; authMethod: 'cli' | 'key'; enabled: boolean; apiKey?: string;
 };
 export type NewProjectConnection = { connectionId: string | null; editToken: string };
-type PiConnectionInput = { name: string; provider: string; model: string; baseUrl: string | null; apiKey?: string };
+type PiConnectionInput = { name: string; provider: string; model: string; baseUrl: string | null; apiKey?: string; enabled?: boolean };
+export type ConnectionSetup = { connection: Connection; newProjectConnection: NewProjectConnection };
+export type ModelProvider = { id: string; name: string; baseUrl: string;
+  models: Array<{ id: string; name: string; baseUrl: string }> };
+export type ConnectionInput = ({ kind: 'api_key' } & PiConnectionInput) | ({ kind: 'acp' } & AcpConnectionInput)
+  | { reconnect: true };
 export type Attachment = { id: string; taskId: string | null; metadata?: { name?: string }; extractionState?: Task['state']; extractionError?: { message: string } };
 export type PlanDraft = Record<string, unknown>;
 export type ScopeRow = {
@@ -179,6 +186,7 @@ function json(body: unknown, method = 'POST'): RequestInit {
 
 export const api = {
   listConnections: () => request<Connection[]>('/api/v1/connections'),
+  listModelProviders: (signal: AbortSignal) => request<ModelProvider[]>('/api/v1/model-providers', { signal }),
   listAgentTypes: (signal?: AbortSignal) => request<AgentType[]>('/api/v1/agent-types', { signal }),
   discoverAcpAgents: (signal: AbortSignal) =>
     request<AgentDiscovery[]>('/api/v1/agent-types/discover', { ...json({}), signal }),
@@ -187,16 +195,9 @@ export const api = {
     request<NewProjectConnection>('/api/v1/new-project-connection', {
       ...json({ connectionId }, 'PUT'), headers: { 'Content-Type': 'application/json', 'If-Match': `"${token}"` },
     }),
-  savePiConnection: (input: PiConnectionInput, id?: string) => id
-    ? request<Connection>(`/api/v1/connections/${encodeURIComponent(id)}`, json(input, 'PATCH'))
-    : request<Connection>('/api/v1/connections', json({ ...input, kind: 'api_key' })),
-  saveAcpConnection: (input: AcpConnectionInput, id?: string) => id
-    ? request<Connection>(`/api/v1/connections/${encodeURIComponent(id)}`, json(input, 'PATCH'))
-    : request<Connection>('/api/v1/connections', json({ ...input, kind: 'acp' })),
-  probeConnection: (id: string, full = false) =>
-    request<ConnectionProbe>(`/api/v1/connections/${encodeURIComponent(id)}/probe`, json({ full })),
-  probePiDraft: (input: Omit<PiConnectionInput, 'name'>, connectionId?: string) =>
-    request<ConnectionProbe>('/api/v1/connections/probe-draft', json({ ...input, ...(connectionId ? { connectionId } : {}) })),
+  configureConnection: (input: ConnectionInput, previous?: Connection) =>
+    request<ConnectionSetup>('/api/v1/connections/configure', json({ ...input,
+      ...(previous ? { connectionId: previous.id, updatedAt: previous.updatedAt } : {}) })),
   readSettings: (id?: string) => request<Settings>(settingsPath(id)),
   readDemoUiPreset: () => request<SavedDemoUiPreset>('/api/v1/demo-ui-preset'),
   saveDemoUiPreset: (preset: DemoUiPreset, token: string) => request<SavedDemoUiPreset>('/api/v1/demo-ui-preset', {

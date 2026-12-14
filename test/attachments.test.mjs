@@ -111,6 +111,52 @@ test('multipart 上传登记提取任务，失败保留原件，只向本项目�
   assert.equal((await waitForTask(repository, organized.json().data.taskId)).state, 'succeeded');
 });
 
+test('重启只中断遗留的附件提取一次，保留可下载原件并解除项目占用', async (t) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'studio-extract-recovery-'));
+  const start = () => createStudio({ dataRoot, adapter: { async execute(input) {
+    assert.deepEqual(input.context.attachmentIndex, []);
+    return { reply: '收到。', delivery: null };
+  } } });
+  let studio = await start();
+  t.after(async () => { await studio.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  const post = (url, payload) => injectHttp(studio.app, { method: 'POST', url, payload });
+  const cases = [];
+  for (const state of ['queued', 'running', 'cancelling']) {
+    const projectId = (await post('/api/v1/projects', { title: state, brief: '合成附件' })).json().data.id;
+    const taskId = 't-' + state;
+    const artifactId = 'a-' + state;
+    const createdAt = new Date().toISOString();
+    const relativePath = 'attachments/' + artifactId + '.txt';
+    await writeFile(studio.repository.getNewArtifactPath(projectId, relativePath), state);
+    studio.repository.saveTask({ id: taskId, projectId, kind: 'build', phase: 'extract', state, createdAt,
+      input: { artifactId }, requestId: taskId, request: { operation: 'extract', artifactId } });
+    studio.repository.registerArtifact({ id: artifactId, taskId, projectId, kind: 'attachment', state: 'available',
+      relativePath, mime: 'text/plain', bytes: state.length, createdAt, metadata: { name: 'sample.txt' } });
+    cases.push({ projectId, taskId, artifactId, state });
+  }
+  await assert.rejects(start(), { code: 'STUDIO_BUSY' });
+  assert.equal(studio.repository.getTask('t-running').state, 'running');
+  for (let restart = 0; restart < 2; restart++) {
+    await studio.close();
+    studio = await start();
+    for (const { projectId, taskId, artifactId, state } of cases) {
+      const task = studio.repository.getTask(taskId);
+      assert.equal(task.state, 'interrupted');
+      assert.equal(task.phase, 'interrupted');
+      assert.ok(task.endedAt);
+      assert.equal(task.error.code, 'WORKER_LOST');
+      const events = studio.repository.listEvents(taskId).filter((event) => event.type === 'task.interrupted');
+      assert.deepEqual(events.map((event) => event.payload), [task.error]);
+      const file = await injectHttp(studio.app, { method: 'GET', url: '/api/v1/artifacts/' + artifactId + '/content?projectId=' + projectId });
+      assert.equal(file.body, state);
+      const response = await post('/api/v1/projects/' + projectId + '/messages',
+        { purpose: 'discuss', text: '继续', requestId: 'continue-' + restart });
+      assert.equal(response.statusCode, 202, response.body);
+      assert.equal((await waitForTask(studio.repository, response.json().data.taskId)).state, 'succeeded');
+    }
+  }
+});
+
 test('生产 MCP 只读取本轮索引内的材料，并分页返回原文和位置', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'studio-attachment-mcp-'));
   const context = join(root, 'context.json');

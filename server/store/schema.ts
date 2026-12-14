@@ -16,6 +16,12 @@ export const CONNECTION_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS connection (
 export const STORE_SCHEMA_SQL = `
 ${CONNECTION_SCHEMA_SQL}
 
+-- 凭据可能在新连接入库前写入，回收记录独立于连接生命周期。
+CREATE TABLE IF NOT EXISTS credential_cleanup (
+  credential_ref TEXT PRIMARY KEY,
+  connection_id TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS project (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,

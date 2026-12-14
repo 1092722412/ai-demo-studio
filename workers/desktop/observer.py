@@ -33,7 +33,8 @@ def map_rect(rect, viewport, css_viewport, screen):
 
 
 def step_end_ms(start, verified, hold, start_audio, verified_audio):
-    return max(start + sum(start_audio), verified + sum(verified_audio), verified + hold) + 500
+    result_start = max(start + sum(start_audio), verified)
+    return max(result_start + sum(verified_audio), verified + hold) + 500
 
 
 class StepError(RuntimeError):

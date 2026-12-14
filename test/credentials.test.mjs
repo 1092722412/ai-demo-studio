@@ -5,6 +5,7 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHttpApp } from '../dist-server/http.js';
+import { createCredentialService } from '../dist-server/credentials.js';
 import { initializeStore } from '../dist-server/store/repository.js';
 import { injectHttp } from '../test-support/http-inject.mjs';
 
@@ -45,7 +46,7 @@ async function fixture(t) {
   const call = (method, url, payload) => method === 'DELETE' && payload === undefined
     ? app.inject({ method, url, headers: { host: '127.0.0.1:17860', origin: 'http://127.0.0.1:17860' } })
     : injectHttp(app, { method, url, ...(payload === undefined ? {} : { payload }) });
-  return { repository, directory, call, entries, deleted, received: () => received, rejectWrite: () => { rejectedWrite = true; } };
+  return { repository, directory, call, entries, deleted, fake, received: () => received, rejectWrite: () => { rejectedWrite = true; } };
 }
 
 test('连接 HTTP 只公开凭据状态，probe 读取凭据且不回显', async (t) => {
@@ -110,7 +111,78 @@ test('连接保存失败回收新凭据并保留原引用', async (t) => {
   assert.equal(repository.getConnection(id).credentialRef, previous);
 });
 
-test('Pi 弹窗可检查未保存配置，且已保存的 Key 只发往原服务', async (t) => {
+test('清空凭据后清理失败仍返回成功，不泄露残留引用，也不再使用旧凭据', async (t) => {
+  const { call, entries, fake } = await fixture(t);
+  const created = await call('POST', '/api/v1/connections', { name: '合成连接', kind: 'api_key', apiKey: randomUUID() });
+  const { id } = created.json().data;
+  const path = '/api/v1/connections/' + id;
+  fake.delete = async (ref) => { throw new Error(ref); };
+  const cleared = await call('DELETE', path + '/credential');
+  assert.equal(cleared.statusCode, 204);
+  assert.equal(cleared.headers['x-credential-cleanup'], 'pending');
+  const list = await call('GET', '/api/v1/connections');
+  const item = list.json().data.find((entry) => entry.id === id);
+  assert.equal(item.credentialConfigured, false);
+  assert.equal(item.credentialCleanupPending, true);
+  assert.doesNotMatch(list.body, /ai-demo-studio:/);
+  assert.equal(entries.size, 1);
+  assert.equal((await call('POST', path + '/probe', {})).statusCode, 401);
+});
+
+test('提交失败且回收失败时保留原连接，重试只删除工作台创建且已无引用的凭据', async (t) => {
+  const { repository, call, entries, fake, rejectWrite, deleted } = await fixture(t);
+  const first = randomUUID();
+  const created = await call('POST', '/api/v1/connections', { name: '原配置', kind: 'api_key', apiKey: first });
+  const { id } = created.json().data;
+  const previous = repository.getConnection(id);
+  rejectWrite();
+  const remove = fake.delete;
+  fake.delete = async () => { throw new Error('模拟回收失败'); };
+  const failed = await call('PATCH', '/api/v1/connections/' + id, { name: '新配置', apiKey: randomUUID() });
+  assert.equal(failed.statusCode, 503);
+  assert.deepEqual(repository.getConnection(id), previous);
+  assert.equal(entries.size, 2);
+  const orphan = [...entries.keys()].find((key) => key !== previous.credentialRef);
+  fake.delete = remove;
+  repository.queueCredentialCleanup(id, previous.credentialRef);
+  repository.queueCredentialCleanup(id, 'unrelated');
+  repository.queueCredentialCleanup(id, 'ai-demo-studio:other:' + randomUUID());
+  await createCredentialService(fake, repository).retryCleanup();
+  assert.deepEqual(deleted, [orphan]);
+  assert.deepEqual([...entries.values()], [first]);
+});
+
+test('模型目录只返回公开预设，不使用凭据或调用模型', async (t) => {
+  const { call, received, entries } = await fixture(t);
+  const response = await call('GET', '/api/v1/model-providers');
+  assert.equal(response.statusCode, 200);
+  const providers = response.json().data;
+  for (const id of ['deepseek', 'openai', 'minimax-cn', 'moonshotai-cn', 'anthropic', 'google']) {
+    assert.ok(providers.find((provider) => provider.id === id)?.models.length, id);
+  }
+  for (const provider of providers) {
+    assert.deepEqual(Object.keys(provider).sort(), ['baseUrl', 'id', 'models', 'name']);
+    assert.ok(provider.models.every((model) => model.id && model.name && model.baseUrl.startsWith('https://')));
+  }
+  assert.doesNotMatch(response.body, /credential|apiKey|headers|github-copilot|openai-codex/i);
+  assert.equal(entries.size, 0);
+  assert.equal(received(), null);
+});
+
+test('自定义协议必须提供地址，切换协议不能沿用旧密钥', async (t) => {
+  const { call, received } = await fixture(t);
+  const input = { kind: 'api_key', name: '合成网关', provider: 'openai-compatible',
+    baseUrl: 'https://gateway.example/v1', model: 'manual-id', apiKey: randomUUID() };
+  const { id } = (await call('POST', '/api/v1/connections', input)).json().data;
+  for (const provider of ['openai-responses-compatible', 'anthropic-compatible']) {
+    for (const change of [{ ...input, provider, baseUrl: null }, { connectionId: id, provider }]) {
+      assert.equal((await call('POST', '/api/v1/connections/configure', change)).statusCode, 422);
+    }
+  }
+  assert.equal(received(), null);
+});
+
+test('Pi 草稿可检查未保存配置，且已保存的 Key 只发往原服务', async (t) => {
   const { call, repository, entries, received } = await fixture(t);
   const draft = '/api/v1/connections/probe-draft';
   const apiKey = randomUUID();

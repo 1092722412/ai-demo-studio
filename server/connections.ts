@@ -2,16 +2,20 @@ import { randomUUID } from 'node:crypto';
 import type { AiAdapter, AiCapabilities, ResolvedConnection } from './ai/contracts.js';
 import { canUseConnection, findAcpAgent, readAcpCheck } from './ai/agent-registry.js';
 import { createCredentialService, credentialStore, type CredentialStore } from './credentials.js';
+import { workspaceConnectionId, newProjectConnectionScope } from './settings.js';
+import { compatibleApis } from './ai/model-providers.js';
 import type { ConnectionRecord, StudioRepository } from './store/repository.js';
 
 type ProbeResult = Awaited<ReturnType<AiAdapter['probe']>>;
+type Snapshot = ProbeResult & { at: string };
 type Probes = Partial<Record<ConnectionRecord['kind'], Pick<AiAdapter, 'probe'>>>;
 const kinds = ['codex_app_server', 'external', 'api_key', 'acp'] as const;
 const optionFields = ['maxSteps', 'timeoutMs', 'maxOutputBytes'];
 
 export function createConnectionsService(repository: StudioRepository, probes: Probes = {}, storage: CredentialStore = credentialStore) {
-  const credentials = createCredentialService(storage);
-  const lastProbes = new Map<string, ProbeResult & { at: string }>();
+  const credentials = createCredentialService(storage, repository);
+  const lastProbes = new Map<string, Snapshot>();
+  const configuring = new Set<string>();
   function find(id: string) {
     const connection = repository.getConnection(id);
     if (!connection) throw new ConnectionError('VALIDATION_FAILED', 404, '未找到连接。');
@@ -20,10 +24,11 @@ export function createConnectionsService(repository: StudioRepository, probes: P
   function summary(connection: ConnectionRecord) {
     const { credentialRef, ...fields } = connection;
     return { ...fields, selectable: connection.enabled && canUseConnection(connection),
+      credentialCleanupPending: credentials.pending(connection.id),
       credentialConfigured: Boolean(credentialRef), lastProbe: lastProbes.get(connection.id) ??
-        (connection.kind === 'acp' ? readAcpCheck(connection.options) : undefined) ?? null };
+        (connection.kind === 'acp' ? readAcpCheck(connection.options) : readPiCheck(connection)) ?? null };
   }
-  function commit(connection: ConnectionRecord, previous: ConnectionRecord | null) {
+  function commit(connection: ConnectionRecord, previous: ConnectionRecord | null, defaultToken?: string) {
     return repository.transaction((tx) => {
       if (previous && tx.hasActiveConnectionTask(previous.id)) {
         throw new ConnectionError('RESOURCE_BUSY', 409, '连接正在被任务使用。');
@@ -32,12 +37,19 @@ export function createConnectionsService(repository: StudioRepository, probes: P
         throw new ConnectionError('EDIT_CONFLICT', 409, '连接已有修改，请重新读取。');
       }
       const saved = tx.saveConnection(connection);
+      if (defaultToken && !workspaceConnectionId(tx) && !tx.hasActiveConnectionTask()) {
+        tx.compareAndSaveSettings({ scope: newProjectConnectionScope, expectedEditToken: defaultToken,
+          values: { connectionId: saved.id }, updatedAt: saved.updatedAt });
+      }
       lastProbes.delete(connection.id);
-      return summary(saved);
+      return saved;
     });
   }
-  async function save(id: string | null, body: unknown, clear = false) {
+  async function save(id: string | null, body: unknown, clear = false, configure?: { reconnect: boolean; updatedAt?: unknown }) {
     const previous = id ? find(id) : null;
+    if (configure?.updatedAt !== undefined && configure.updatedAt !== previous?.updatedAt) {
+      throw new ConnectionError('EDIT_CONFLICT', 409, '连接已被修改，请重新打开设置。');
+    }
     if (previous && repository.hasActiveConnectionTask(previous.id)) {
       throw new ConnectionError('RESOURCE_BUSY', 409, '连接正在被任务使用。');
     }
@@ -45,12 +57,13 @@ export function createConnectionsService(repository: StudioRepository, probes: P
     const accepted = ['name', 'kind', 'provider', 'model', 'baseUrl', 'options', 'enabled', 'apiKey', 'agentId', 'executablePath', 'authMethod'];
     if (Object.keys(input).some((key) => !accepted.includes(key))) invalid();
     const kind = input.kind ?? previous?.kind;
+    if (configure && kind !== 'acp' && kind !== 'api_key') invalid('kind');
     if (!kinds.includes(kind as ConnectionRecord['kind']) || (previous && kind !== previous.kind)) invalid('kind');
     if (kind === 'codex_app_server' && !previous) invalid('kind');
     if (kind !== 'acp' && ['agentId', 'executablePath', 'authMethod'].some((key) => Object.hasOwn(input, key))) invalid('kind');
     const name = optionalText(input.name, previous?.name ?? null, 'name');
     if (!name) invalid('name');
-    const now = new Date().toISOString();
+    const now = nextUpdate(previous);
     const next: ConnectionRecord = {
       id: id ?? 'conn-' + randomUUID(),
       name, kind: kind as ConnectionRecord['kind'],
@@ -63,6 +76,7 @@ export function createConnectionsService(repository: StudioRepository, probes: P
       createdAt: previous?.createdAt ?? now, updatedAt: now,
     };
     let storesKey = kind === 'api_key';
+    let changed = !previous || clear || input.apiKey !== undefined || !sameService(previous, next) || previous.model !== next.model;
     if (kind === 'acp') {
       if (['provider', 'model', 'baseUrl', 'options'].some((key) => Object.hasOwn(input, key))) invalid('kind');
       const old = previous ? resolveConnection(previous) : null;
@@ -74,27 +88,58 @@ export function createConnectionsService(repository: StudioRepository, probes: P
       storesKey = auth.id === 'key';
       if (!storesKey && input.apiKey !== undefined) invalid('apiKey');
       if (old?.authMethod === 'key' && !storesKey) clear = true;
-      const acpCheck = !clear && input.apiKey === undefined && old?.authMethod === auth.id &&
-        (old.executablePath ?? null) === executablePath ? readAcpCheck(previous?.options) : undefined;
+      changed = clear || input.apiKey !== undefined || old?.authMethod !== auth.id || (old.executablePath ?? null) !== executablePath;
+      const acpCheck = !changed ? readAcpCheck(previous?.options) : undefined;
       next.options = { agentId: agent.id, authMethod: auth.id, executablePath, ...(acpCheck ? { acpCheck } : {}) };
       next.provider = agent.id;
+      if (configure && !previous && auth.id === 'cli' && repository.listConnections().some((item) => {
+        const saved = resolveConnection(item);
+        return saved.kind === 'acp' && saved.agentId === agent.id && saved.authMethod === 'cli' &&
+          (!saved.executablePath || !executablePath || saved.executablePath === executablePath);
+      })) throw new ConnectionError('EDIT_CONFLICT', 409, '此 Agent 已添加，请在已有连接中编辑或重新连接。');
+    } else if (kind === 'api_key') {
+      const fields = { ...next.options as Record<string, unknown> };
+      if (changed) delete fields.piCheck;
+      next.options = fields;
     }
     if (!clear) checkOfficialModelId(next);
-    if (!clear && input.apiKey === undefined) {
-      if (previous?.credentialRef && !sameService(previous, next)) {
-        throw new ConnectionError('VALIDATION_FAILED', 422, '更改模型服务商或 API 地址后，请填写 API Key。', 'apiKey');
-      }
-      return commit(next, previous);
+    if (!clear && input.apiKey === undefined && previous?.credentialRef && !sameService(previous, next)) {
+      throw new ConnectionError('VALIDATION_FAILED', 422, '更改模型服务商或 API 地址后，请填写 API Key。', 'apiKey');
     }
-    if (!clear && !storesKey) invalid('apiKey');
-    const secret = clear ? null : readApiKey(input.apiKey);
+    if (!clear && !storesKey && input.apiKey !== undefined) invalid('apiKey');
+    const secret = clear ? null : input.apiKey === undefined ? undefined : readApiKey(input.apiKey);
+    let defaultToken: string | undefined;
+    if (configure && next.enabled && (changed || configure.reconnect || !previous?.enabled)) {
+      if (kind === 'api_key' && (!next.provider || !next.model || (compatibleApis.has(next.provider) && !next.baseUrl))) {
+        throw new ConnectionError('VALIDATION_FAILED', 422, '请填写模型服务商、模型和所需的 API 地址。');
+      }
+      if (storesKey && !secret && !next.credentialRef) {
+        throw new ConnectionError('AUTH_REQUIRED', 401, '请在编辑中填写连接所需的密钥。', 'apiKey');
+      }
+      if (!workspaceConnectionId(repository)) defaultToken = repository.ensureSettings(newProjectConnectionScope).editToken;
+      const result = await runProbe(next, secret ?? undefined, true);
+      const snapshot = { ...result, at: nextUpdate(previous) };
+      if (result.status === 'auth_required') {
+        const guide = findAcpAgent(next.provider)?.guide ?? '';
+        throw new ConnectionError('AUTH_REQUIRED', 401, storesKey ? '密钥无效或已失效，请重新填写凭据。' : '请先登录，再点「重新连接」。' + guide);
+      }
+      if (kind === 'acp' ? !readAcpCheck({ acpCheck: snapshot }) : !isReady(snapshot)) {
+        throw new ConnectionError('CONNECTION_UNAVAILABLE', 422, result.available
+          ? '模型回复或材料读取未通过，请确认所选模型支持工具调用。' : result.detail || '连接失败，请稍后重试。');
+      }
+      next.options = { ...next.options as object, [kind === 'acp' ? 'acpCheck' : 'piCheck']: snapshot };
+      next.updatedAt = snapshot.at;
+    }
+    if (secret === undefined) return summary(commit(next, previous, defaultToken));
+    let saved: ConnectionRecord;
     try {
-      return await credentials.save(next.id, next.credentialRef, secret,
-        (credentialRef) => commit({ ...next, credentialRef }, previous));
+      saved = await credentials.save(next.id, next.credentialRef, secret,
+        (credentialRef) => commit({ ...next, credentialRef }, previous, defaultToken));
     } catch (error) {
       if (error instanceof ConnectionError) throw error;
-      throw new ConnectionError('CONNECTION_UNAVAILABLE', 503, '无法保存或清理连接凭据。');
+      throw new ConnectionError('CONNECTION_UNAVAILABLE', 503, '无法保存连接凭据，原配置未更改。');
     }
+    return summary(saved);
   }
   async function runProbe(connection: ConnectionRecord, suppliedKey?: string, full = false): Promise<ProbeResult> {
     checkOfficialModelId(connection);
@@ -110,7 +155,7 @@ export function createConnectionsService(repository: StudioRepository, probes: P
             const resolved = resolveConnection(connection);
             const usesKey = resolved.kind === 'api-key' || (resolved.kind === 'acp' && resolved.authMethod === 'key');
             const credential = usesKey ? suppliedKey ?? await credentials.read(connection.credentialRef) : null;
-            if (connection.kind === 'api_key' && !credential) throw new ConnectionError('AUTH_REQUIRED', 401, '请先配置连接凭据。');
+            if (usesKey && !credential) throw new ConnectionError('AUTH_REQUIRED', 401, '请先填写连接凭据。');
             const result = await adapter.probe({ ...resolved, credential }, { full });
             const detail = connection.kind === 'external' || (credential && result.detail.includes(credential))
               ? result.available ? '连接探测通过。' : '连接探测未通过，请检查服务与凭据配置。'
@@ -143,6 +188,17 @@ export function createConnectionsService(repository: StudioRepository, probes: P
   }
   return {
     list: () => repository.listConnections().map(summary),
+    async configure(body: unknown) {
+      const { connectionId, reconnect = false, updatedAt, ...input } = record(body);
+      const id = optionalText(connectionId, null, 'connectionId');
+      if (typeof reconnect !== 'boolean' || (reconnect && !id)) invalid('reconnect');
+      if (!id && input.enabled === false) invalid('enabled');
+      const key = id ?? JSON.stringify([input.kind, input.agentId, input.provider, input.model, input.baseUrl]);
+      if (configuring.has(key)) throw new ConnectionError('RESOURCE_BUSY', 409, '正在连接，请稍候。');
+      configuring.add(key);
+      try { return await save(id, input, false, { reconnect, updatedAt }); }
+      finally { configuring.delete(key); }
+    },
     create: (body: unknown) => save(null, body),
     update: (id: string, body: unknown) => save(id, body),
     clearCredential: (id: string) => save(id, {}, true),
@@ -157,7 +213,7 @@ export function createConnectionsService(repository: StudioRepository, probes: P
       const address = baseUrl(optionalText(input.baseUrl, null, 'baseUrl'));
       if (!provider) invalid('provider');
       if (!model) invalid('model');
-      if (provider === 'openai-compatible' && !address) invalid('baseUrl');
+      if (compatibleApis.has(provider) && !address) invalid('baseUrl');
       const now = new Date().toISOString();
       const draft: ConnectionRecord = {
         id: id ?? 'probe-' + randomUUID(), name: 'Pi', kind: 'api_key', enabled: true, model, provider, baseUrl: address,
@@ -176,9 +232,15 @@ export function createConnectionsService(repository: StudioRepository, probes: P
       if (Object.keys(input).some((key) => key !== 'full') || (input.full !== undefined && typeof input.full !== 'boolean')) invalid('full');
       const full = input.full === true;
       const result = await runProbe(connection, undefined, full);
-      const snapshot = { ...result, at: new Date().toISOString() };
+      const snapshot = { ...result, at: nextUpdate(connection) };
       const current = repository.transaction((tx) => {
-        if (JSON.stringify(tx.getConnection(id)) !== JSON.stringify(connection)) return false;
+        if (tx.hasActiveConnectionTask(id) || JSON.stringify(tx.getConnection(id)) !== JSON.stringify(connection)) return false;
+        if (connection.kind === 'api_key' && connection.enabled) {
+          const options = { ...connection.options as Record<string, unknown> };
+          if (isReady(snapshot)) options.piCheck = snapshot;
+          else delete options.piCheck;
+          tx.saveConnection({ ...connection, options, updatedAt: snapshot.at });
+        }
         if (connection.kind === 'acp' && connection.enabled) {
           const options = { ...(connection.options as Record<string, unknown>) };
           const checkedVersion = readAcpCheck(options)?.version;
@@ -194,6 +256,23 @@ export function createConnectionsService(repository: StudioRepository, probes: P
       return result;
     },
   };
+}
+
+// 配置的更新时间也作为客户端编辑令牌，同一毫秒内保存仍须区分版本。
+function nextUpdate(previous: ConnectionRecord | null) {
+  const prior = previous ? Date.parse(previous.updatedAt) : NaN;
+  return new Date(Number.isFinite(prior) ? Math.max(Date.now(), prior + 1) : Date.now()).toISOString();
+}
+
+function isReady(value?: Snapshot) {
+  return value?.status === 'ready' && value.available && value.at && value.checks?.startup &&
+    value.checks.structuredOutput && value.checks.tools;
+}
+
+function readPiCheck(connection: ConnectionRecord) {
+  if (connection.kind !== 'api_key' || !connection.credentialRef) return;
+  const check = (connection.options as { piCheck?: Snapshot } | null)?.piCheck;
+  return isReady(check) ? check : undefined;
 }
 
 function checkOfficialModelId(connection: ConnectionRecord): void {

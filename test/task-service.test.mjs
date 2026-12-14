@@ -65,6 +65,29 @@ for (const purpose of ['plan', 'system']) {
   });
 }
 
+test('同轮同一问题只计一次，新问题仍能在第五次修复后通过', async () => {
+  const feedback = [];
+  let checks = 0;
+  const service = new TaskService({
+    adapter: { execute: async ({ context }) => {
+      feedback.push(context.generationFeedback);
+      return { ...result, delivery: { kind: 'system', project: {} } };
+    } },
+    createRuntime: runtime,
+    checkSystem: async () => {
+      if (++checks === 11) return [];
+      const key = checks <= 5 ? 'first' : 'second';
+      return [{ key, message: key }, { key, message: key + '（窄屏）' }];
+    },
+  });
+  const task = { ...input('repair-new'), purpose: 'system', context: {} };
+  await service.startAi(task);
+  assert.equal((await service.wait(task.taskId)).state, 'succeeded');
+  assert.equal(feedback.length, 11);
+  assert.deepEqual(feedback[5], ['first', 'first（窄屏）']);
+  assert.deepEqual(feedback[10], ['second', 'second（窄屏）']);
+});
+
 test('任务超过旧版总时限仍可完成', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const completion = Promise.withResolvers();
@@ -125,5 +148,9 @@ test('无法确认停止的 Worker 保持 interrupted 状态并占用项目', as
   await service.cancel('task-uncertain');
   await waitForState(service, 'task-uncertain', 'interrupted');
   assert.ok(traces.some(({ name, state, errorCode }) => name === 'round' && state === 'interrupted' && errorCode === 'WORKER_LOST'));
+  service.release('task-uncertain');
+  assert.equal(service.runs.size, 0);
+  assert.equal((await service.wait('task-uncertain')).error.code, 'WORKER_LOST');
+  assert.equal((await service.cancel('task-uncertain')).state, 'interrupted');
   await assert.rejects(service.startAi(input('task-blocked')), { code: 'REQUEST_CONFLICT' });
 });

@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import type { StudioRepository } from './store/repository.js';
 
 export type CredentialStore = {
   put(ref: string, secret: string): Promise<void>;
@@ -17,19 +18,53 @@ export const credentialStore: CredentialStore = {
   async delete(ref) { await run('Delete', ref); },
 };
 
-export function createCredentialService(store: CredentialStore) {
+export function createCredentialService(store: CredentialStore, repository: StudioRepository) {
+  const writing = new Set<string>();
+  async function cleanup(connectionId: string, ref: string) {
+    try {
+      // 重启时只回收本连接生成且已无任何连接使用的引用。Windows 凭据名不区分大小写。
+      const prefix = 'ai-demo-studio:' + connectionId + ':';
+      const owned = ref.startsWith(prefix) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(ref.slice(prefix.length));
+      if (owned && !repository.listConnections().some((item) => item.credentialRef?.toLowerCase() === ref.toLowerCase())) {
+        await store.delete(ref);
+      }
+      repository.finishCredentialCleanup(ref);
+    } catch {
+      // 保留回收记录，下次启动再试，不覆盖保存结果或原始提交错误。
+    }
+  }
   return {
+    pending(connectionId: string) {
+      return repository.listCredentialCleanup().some((item) => item.connectionId === connectionId && !writing.has(item.ref));
+    },
+    async retryCleanup() {
+      for (const { connectionId, ref } of repository.listCredentialCleanup()) {
+        if (!writing.has(ref)) await cleanup(connectionId, ref);
+      }
+    },
     async save<T>(connectionId: string, oldRef: string | null, secret: string | null, commit: (ref: string | null) => T): Promise<T> {
       const ref = secret === null ? null : 'ai-demo-studio:' + connectionId + ':' + randomUUID();
-      if (ref && secret !== null) await store.put(ref, secret);
+      // 先登记再写系统凭据。新引用转正、旧引用待回收和连接配置共享提交边界。
+      if (ref) {
+        repository.queueCredentialCleanup(connectionId, ref);
+        writing.add(ref);
+      }
       let saved: T;
       try {
-        saved = commit(ref);
+        if (ref && secret !== null) await store.put(ref, secret);
+        saved = repository.transaction((tx) => {
+          const value = commit(ref);
+          if (ref) tx.finishCredentialCleanup(ref);
+          if (oldRef) tx.queueCredentialCleanup(connectionId, oldRef);
+          return value;
+        });
       } catch (error) {
-        if (ref) await store.delete(ref);
+        if (ref) await cleanup(connectionId, ref);
         throw error;
+      } finally {
+        if (ref) writing.delete(ref);
       }
-      if (oldRef) await store.delete(oldRef);
+      if (oldRef) await cleanup(connectionId, oldRef);
       return saved;
     },
     async read(ref: string | null) { return ref ? store.get(ref) : null; },

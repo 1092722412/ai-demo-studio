@@ -32,7 +32,7 @@ test('源码构建拒绝超过固定模板和脚本读取上限的 UTF-8 初态'
   }), { code: 'OUTPUT_INVALID' });
 });
 
-async function setup(t, { mode = 'success', output = generated, denyPublication = false, systemSourceBuilder, scoped = false,
+async function setup(t, { mode = 'success', output = generated, denyPublication = false, systemSourceBuilder, scoped = false, adapter,
   systemGenerationCheck = async () => [] } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'studio-system-'));
   const trace = join(directory, 'codex.jsonl');
@@ -41,7 +41,7 @@ async function setup(t, { mode = 'success', output = generated, denyPublication 
   await writeFile(scopedDelivery, '{}');
   const readTrace = async () => (await readFile(trace, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
   let plan;
-  const adapter = createCodexAppServerAdapter({
+  adapter ??= createCodexAppServerAdapter({
     projectRoot: root, systemRoot: root, startupTimeoutMs: 3000, interruptTimeoutMs: 1000,
     buildLaunch: (context) => ({ command: process.execPath, args: [fakeServer, context] }),
     spawnProcess: (command, args, options) => spawn(command, args, { ...options, env: {
@@ -98,7 +98,7 @@ async function setup(t, { mode = 'success', output = generated, denyPublication 
     assert.equal(response.statusCode, 202, response.body);
     return waitForTask(send, response.json().data.taskId);
   };
-  return { id, request, send, start, save, done, seedSource, repository, directory, close, readTrace,
+  return { id, request, send, start, save, done, seedSource, repository, directory, close, readTrace, tasks: studio.tasks,
     setPlan: (draft) => { plan = draft; }, setScopedDelivery: (draft, targets, chat) =>
       writeFile(scopedDelivery, JSON.stringify({ planDraftJson: JSON.stringify(draft), previewTargetsJson: JSON.stringify(targets), chat })) };
 }
@@ -229,6 +229,88 @@ test('生成校验不通过时将明细交回同一 Codex 对话，通过后才�
   assert.notEqual(repository.getProject(id).currentSourceId, oldSource);
   assert.equal(repository.listEvents(result.taskId).filter((entry) => entry.type === 'tool.finished'
     && entry.payload.callId.startsWith('generation-check-')).length, 2);
+});
+
+test('交替失败按问题累计五次修复后保留最新候选，释放运行记录后仍能续修发布', async (t) => {
+  let rounds = 0;
+  let checks = 0;
+  let resumedFrom;
+  const { request, start, done, send, id, tasks } = await setup(t, {
+    adapter: { execute: async ({ context }) => {
+      resumedFrom = context.generationCandidate;
+      return { reply: '已生成。', nativeSessionRef: 'synthetic',
+        delivery: { kind: 'system', skill: { name: context.skill.name, digest: context.skill.digest },
+          project: { ...generated, script: 'const revision = ' + ++rounds + ';' } } };
+    } },
+    systemGenerationCheck: async () => {
+      // 给旧版无限交替的循环设一个出口，让失败用例自行结束。
+      if (++checks > 20 || resumedFrom) return [];
+      const element = checks % 2 ? 'list-a' : 'list-b';
+      return [{ rule: 'pagination', page: 'detail', element, check: 'missing', reason: '缺少分页，检查轮次 ' + checks }];
+    },
+  });
+  const paused = await done(await start());
+  assert.equal(paused.phase, 'generation_handoff');
+  assert.equal(paused.error.code, 'GENERATION_CHECK_FAILED');
+  assert.equal(checks, 11);
+  assert.equal(rounds, 11);
+  assert.equal(tasks.runs.size, 0);
+  const { candidateArtifactId } = paused.result.generationHandoff;
+  const handoff = (await send('GET', '/api/v1/artifacts/' + candidateArtifactId + '/content?projectId=' + id)).json();
+  assert.equal(handoff.candidate.project.script, 'const revision = 11;');
+  assert.equal(handoff.issues[0].attempts, 5);
+  assert.match(handoff.issues[0].message, /list-a/);
+  const resumed = await done(await request('POST', '/messages', {
+    requestId: 'resume', purpose: 'system', text: '继续修复', generationHandoffTaskId: paused.taskId,
+  }));
+  assert.equal(resumed.state, 'succeeded', JSON.stringify(resumed.error));
+  assert.deepEqual(resumedFrom, handoff.candidate);
+  assert.equal(rounds, 12);
+  assert.ok(resumed.result.sourceArtifactId);
+  assert.equal(tasks.runs.size, 0);
+  assert.equal(tasks.getResult(resumed.taskId), null);
+});
+
+test('登记运行状态失败时不调用模型，不留下无法收尾的运行记录', async (t) => {
+  let calls = 0;
+  const { id, start, repository, tasks } = await setup(t, {
+    adapter: { execute: async () => {
+      calls++;
+      return { reply: '已收到。', nativeSessionRef: 'synthetic', delivery: null };
+    } },
+  });
+  const saveTask = repository.saveTask.bind(repository);
+  t.mock.method(repository, 'saveTask', (task) => {
+    if (task.state === 'running') throw new Error('模拟写入失败');
+    return saveTask(task);
+  });
+  const response = await start('discuss');
+  assert.equal(response.statusCode, 503);
+  assert.equal(repository.listTasks(id)[0].state, 'failed');
+  assert.equal(calls, 0);
+  assert.equal(tasks.runs.size, 0);
+  assert.equal(tasks.activeProjectTasks.size, 0);
+});
+
+test('批量任务持久化后释放输入和结果，最近终态可等待，较早的任务仍可从数据库查询', async (t) => {
+  let calls = 0;
+  const { start, done, send, tasks } = await setup(t, {
+    adapter: { execute: async () => ({ reply: ++calls === 1 ? '甲'.repeat(50_000) : '已收到。',
+      nativeSessionRef: 'synthetic', delivery: null }) },
+  });
+  const completed = [];
+  for (let index = 0; index < 65; index++) {
+    const task = await done(await start('discuss', 'batch-' + index));
+    assert.equal(task.state, 'succeeded');
+    completed.push(task.taskId);
+  }
+  assert.equal(tasks.runs.size, 0);
+  assert.equal(tasks.activeProjectTasks.size, 0);
+  assert.equal((await tasks.wait(completed.at(-1))).state, 'succeeded');
+  assert.equal(tasks.getResult(completed.at(-1)), null);
+  assert.throws(() => tasks.get(completed[0]), { code: 'VALIDATION_FAILED' });
+  const history = await send('GET', '/api/v1/tasks/' + completed[0]);
+  assert.equal(history.json().data.result.reply.length, 50_000);
 });
 
 test('新问题有自己的五次修复机会，第五次仍失败时交接候选且保留已发布版本', async (t) => {
@@ -702,7 +784,7 @@ for (const [name, options, code] of [
   ['取消', { mode: 'cancel-race' }, 'TASK_CANCELLED'],
 ]) {
   test(name + '保留当前源码指针', async (t) => {
-    const { request, send, start, done, seedSource, repository, readTrace } = await setup(t, options);
+    const { request, send, start, done, seedSource, repository, readTrace, tasks } = await setup(t, options);
     const old = await seedSource();
     const accepted = await start(name === '缺少系统交付' ? 'system' : 'discuss');
     assert.equal(accepted.statusCode, 202, accepted.body);
@@ -717,6 +799,7 @@ for (const [name, options, code] of [
     }
     const task = await done(accepted);
     assert.equal(task.state, code === 'TASK_CANCELLED' ? 'cancelled' : 'failed');
+    assert.equal(tasks.runs.size, 0);
     assert.equal(task.error.code, code);
     if (code === 'TASK_CANCELLED') {
       assert.ok((await readTrace()).some((event) => event.event === 'turn-completed' && event.status === 'completed'));

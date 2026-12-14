@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from capture import desktop_input_args, sync_samples
 from main import prepare_data, run_steps, StopRequested
@@ -36,7 +36,9 @@ class DesktopMathTests(unittest.TestCase):
             map_rect(css, (-999, -300, 1000, 800), (800, 640), bounds)
 
     def test_hold_covers_narration_at_its_own_anchor(self):
-        self.assertEqual(step_end_ms(1000, 1200, 100, [300, 500], [250]), 2300)
+        self.assertEqual(step_end_ms(1000, 1200, 100, [300, 500], [250]), 2550)
+        self.assertEqual(step_end_ms(250, 1500, 500, [600, 500], [700, 200]), 2900)
+        self.assertEqual(step_end_ms(250, 900, 1600, [1100], [700]), 3000)
         self.assertEqual(step_end_ms(1000, 1200, 800, [], [250]), 2500)
 
     def test_uses_frame_pts_for_zero_point_and_elapsed_video(self):
@@ -53,6 +55,25 @@ class DesktopMathTests(unittest.TestCase):
 
 
 class InputBoundaryTests(unittest.TestCase):
+    def test_fast_verification_does_not_shorten_or_move_narration_anchors(self):
+        control, observer = Mock(), Mock()
+        step = {"id": "read", "actions": [], "checks": [{}], "timeoutMs": 1000, "holdMs": 500}
+        plan = {"steps": [step], "narration": [{"id": "intro", "stepId": "read", "anchor": "start"},
+                                              {"id": "line", "stepId": "read", "anchor": "verified"}]}
+        audio = [{"narrationId": "intro", "durationMs": 1100}, {"narrationId": "line", "durationMs": 700}]
+        with patch("main.monotonic_ms", return_value=250) as clock:
+            def check(_):
+                clock.return_value = 900
+                return {"passed": True}
+
+            def pause(duration, guard):
+                clock.return_value += duration
+
+            observer.check.side_effect = check
+            control.pause.side_effect = pause
+            run_steps(control, observer, plan, audio, [])
+        self.assertEqual([call.kwargs["monotonicMs"] for call in control.emit.call_args_list], [250, 900, 2550])
+
     def observer(self):
         observer = EdgeObserver.__new__(EdgeObserver)
         observer.profile = {"moveMs": 100, "preClickMs": 50}

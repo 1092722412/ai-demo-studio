@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { scheduleNarration } from './narration.js';
 import { checkCaptureManifest, checkRenderManifest, planObject, PlanError, validatePlan } from './plans.js';
 import { checkSpeech, type Cue, type PreparedSpeech } from './recording-media.js';
 import { validateSettings, type EffectiveProfile } from './settings.js';
@@ -102,7 +103,6 @@ export function compileTimeline(capture: CaptureManifest, profile: EffectiveProf
 
   const segments: Segment[] = [];
   let previousEnd = 0;
-  let audioEnd = 0;
   for (const [i, step] of plan.steps.entries()) {
     const anchors = ['start', 'verified', 'end'] as const;
     const [start, verified, end] = events.slice(i * 3, i * 3 + 3) as [Event, Event, Event];
@@ -115,27 +115,21 @@ export function compileTimeline(capture: CaptureManifest, profile: EffectiveProf
       start.atMs >= end.atMs || end.atMs > samples.at(-1)!.videoMs) invalid('步骤锚点或物理矩形超出原片边界。', field);
     previousEnd = end.atMs;
 
-    for (const anchor of ['start', 'verified'] as const) {
-      const trigger = anchor === 'start' ? start : verified;
-      let cursor = trigger.atMs;
-      const windowEnd = anchor === 'start' && plan.narration.some((line) => line.stepId === step.id && line.anchor === 'verified')
-        ? verified.atMs : end.atMs;
-      for (const line of plan.narration.filter((entry) => entry.stepId === step.id && entry.anchor === anchor)) {
-        const clip = clips.get(line.id)!;
-        try { checkSpeech(clip); } catch { invalid('字幕重叠或超出对应音频的时间边界。', '/audio/' + audio.indexOf(clip)); }
-        const clipEnd = cursor + clip.durationMs;
-        if (cursor < audioEnd || clipEnd > windowEnd + 1e-7) {
-          throw new PlanError('NEEDS_RERECORD', '步骤 ' + step.id + ' 的原片展示时间容不下讲解，请重新准备并人工录制。',
-            422, '/plan/narration/' + plan.narration.indexOf(line));
-        }
-        const cues = line.subtitleText ? [
-          { text: line.subtitleText, startMs: clip.cues[0]!.startMs, endMs: clip.cues.at(-1)!.endMs },
-        ] : clip.cues;
-        segments.push({ stepId: step.id, narrationId: line.id, audioArtifactId: clip.artifactId,
-          startMs: cursor, endMs: Math.min(clipEnd, windowEnd), overlays: [],
-          cues: cues.map((cue) => ({ ...cue, startMs: cursor + cue.startMs, endMs: Math.min(cursor + cue.endMs, windowEnd) })) });
-        audioEnd = cursor = Math.min(clipEnd, windowEnd);
+    const lines = plan.narration.filter((line) => line.stepId === step.id);
+    const schedule = scheduleNarration(lines, start.atMs, verified.atMs, (line) => clips.get(line.id)!.durationMs);
+    for (const { line, startMs, endMs } of schedule.clips) {
+      const clip = clips.get(line.id)!;
+      try { checkSpeech(clip); } catch { invalid('字幕重叠或超出对应音频的时间边界。', '/audio/' + audio.indexOf(clip)); }
+      if (endMs > end.atMs + 1e-7) {
+        throw new PlanError('NEEDS_RERECORD', '步骤 ' + step.id + ' 的原片展示时间容不下讲解，请重新准备并人工录制。',
+          422, '/plan/narration/' + plan.narration.indexOf(line));
       }
+      const cues = line.subtitleText ? [
+        { text: line.subtitleText, startMs: clip.cues[0]!.startMs, endMs: clip.cues.at(-1)!.endMs },
+      ] : clip.cues;
+      segments.push({ stepId: step.id, narrationId: line.id, audioArtifactId: clip.artifactId,
+        startMs, endMs: Math.min(endMs, end.atMs), overlays: [],
+        cues: cues.map((cue) => ({ ...cue, startMs: startMs + cue.startMs, endMs: Math.min(startMs + cue.endMs, end.atMs) })) });
     }
 
     const overlays: Overlay[] = [];

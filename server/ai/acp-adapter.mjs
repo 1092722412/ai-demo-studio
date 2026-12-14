@@ -8,6 +8,7 @@ import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { AiTaskError, isScopedSystemTurn } from '../../dist-server/ai/contracts.js';
+import { advisory } from '../../dist-server/ai/orchestration.js';
 import { findAcpAgent } from '../../dist-server/ai/agent-registry.js';
 import { startTrace } from '../../dist-server/run-trace.js';
 import { contextForMcp, describeAiRequest, loadProjectSpec, parseAiDelivery, recordProjectRead } from '../../dist-server/ai/project-exchange.js';
@@ -76,6 +77,7 @@ export function createAcpAdapter(systemRoot, { launch = launchAcpAgent, findAgen
   async function run(input, runtime, probe) {
     const { connection } = runtime;
     const pi = connection.kind === 'api-key';
+    const readOnlyTurn = advisory(input);
     const agent = pi ? { id: 'pi-studio', platforms: [process.platform] } : findAgent(connection.agentId);
     if (!agent?.platforms.includes(process.platform)) throw new AiTaskError('CAPABILITY_UNSUPPORTED', '此 Agent 暂不支持当前操作系统。');
     const key = JSON.stringify([input.projectId, connection.id, input.conversationId]);
@@ -148,14 +150,22 @@ export function createAcpAdapter(systemRoot, { launch = launchAcpAgent, findAgen
       directory = !pi && !probe && workspaces.get(key)?.directory;
       if (!directory) {
         directory = await mkdtemp(join(tmpdir(), 'studio-acp-'));
-        if (!probe && !pi) workspaces.set(key, { directory, projectId: input.projectId });
+        if (!probe && !pi) {
+          workspaces.set(key, { directory, projectId: input.projectId });
+          // 保留到本次专业任务的校验和修复结束，不占用主会话目录。
+          runtime.onAgentEnd?.(async () => {
+            if (workspaces.get(key)?.directory !== directory) return;
+            workspaces.delete(key);
+            await removeWorkspace(directory);
+          });
+        }
       }
       const executable = await traceCall('acp_launch', () => launch(agent, connection, directory, pi ? {
         projectRoot: runtime.projectRoot, conversationId: input.conversationId, ...input.limits,
-      } : { readOnly: !!probe || input.purpose === 'handoff' || input.purpose === 'plan' }));
+      } : { readOnly: !!probe || readOnlyTurn || input.purpose === 'handoff' || input.purpose === 'plan' }));
       if (probe) probe.version = executable.version;
       else if (!pi && (connection.checkedVersion || launch === launchAcpAgent) && connection.checkedVersion !== executable.version) {
-        throw new AiTaskError('CONNECTION_UNAVAILABLE', '当前 CLI 版本有变动或尚未检查，请在 AI 连接设置中运行完整检查。');
+        throw new AiTaskError('CONNECTION_UNAVAILABLE', 'CLI 版本已变更或尚未连接，请在「设置 → AI 连接」中点击「重新连接」。');
       }
       if ((pi || connection.authMethod === 'key') && !connection.credential) throw authError();
       if (signal.aborted) throw cancelled();
@@ -165,10 +175,10 @@ export function createAcpAdapter(systemRoot, { launch = launchAcpAgent, findAgen
       const callTraces = new Map();
       // 生成系统包含 Agent 自带的读写、搜索和执行，项目资料读取仍受通用额度约束。
       const scopedSystem = isScopedSystemTurn(input);
-      const systemTurn = !probe && (input.purpose === 'system' || scopedSystem || input.context.generationFeedback?.length);
+      const systemTurn = !probe && !readOnlyTurn && (input.purpose === 'system' || scopedSystem || input.context.generationFeedback?.length);
       const maxToolCalls = systemTurn ? Math.max(systemToolLimit, input.limits.maxSteps) : input.limits.maxSteps;
       const planTurn = !probe && input.purpose === 'plan';
-      const requirementsTurn = !probe && (input.purpose === 'requirements' ||
+      const requirementsTurn = !probe && !readOnlyTurn && (input.purpose === 'requirements' ||
         (input.purpose === 'discuss' && input.context.scopeReview && !input.context.generationFeedback?.length && !input.context.planFeedback?.length));
       const submissionTools = [planTurn && operationPlanTool.name, systemTurn && demoSystemTool.name,
         requirementsTurn && requirementsToolName].filter(Boolean);
@@ -185,6 +195,9 @@ export function createAcpAdapter(systemRoot, { launch = launchAcpAgent, findAgen
       if (input.purpose !== 'handoff' && (!probe || probe.full)) {
         const context = contextForMcp(input);
         async function executeProjectTool({ name, arguments: args = {} }, trace) {
+          if (readOnlyTurn && !['get_demo_brief', 'get_current_source', 'read_attachment'].includes(name)) {
+            return { isError: true, content: [{ type: 'text', text: '本轮仅允许核对项目资料。' }] };
+          }
           if (probe && (name !== 'read_attachment' || !isProbeAttachmentRead(args))) {
             return { isError: true, content: [{ type: 'text', text: '完整检查仅可读取指定的合成附件片段。' }] };
           }
@@ -309,6 +322,12 @@ export function createAcpAdapter(systemRoot, { launch = launchAcpAgent, findAgen
           if (!choice) return noPermission;
           // 项目任务的权限只批准当前工具调用，避免写入 Agent 的永久授权。
           const allowOnce = { outcome: { outcome: 'selected', optionId: choice.optionId } };
+          if (readOnlyTurn) {
+            const { rawInput, _meta } = params.toolCall;
+            return agent.id === 'workbuddy' && _meta?.['codebuddy.ai/toolName'] === 'DeferExecuteTool' &&
+              ['get_demo_brief', 'get_current_source', 'read_attachment'].some(name => rawInput?.toolName === 'mcp__demo_studio__' + name)
+              ? allowOnce : noPermission;
+          }
           if (!probe) return allowOnce;
           if (probe?.full && agent.id === 'workbuddy' && !probeReadAllowed) {
             // WorkBuddy 通过延迟工具转发 MCP 调用，授权时核对实际目标和读取参数。
@@ -387,7 +406,7 @@ export function createAcpAdapter(systemRoot, { launch = launchAcpAgent, findAgen
         checks.startup = true;
         probe.resume = Boolean(resumeMethod);
       }
-      const mcpMode = probe ? '--acp-probe' : planTurn ? '--acp-plan' : systemTurn ? '--acp-system' : '--acp';
+      const mcpMode = probe ? '--acp-probe' : readOnlyTurn ? '--acp-read' : planTurn ? '--acp-plan' : systemTurn ? '--acp-system' : '--acp';
       const requirementsShape = input.context.storyboardFeedback ? 'storyboard' : input.context.scopeReview ? 'scoped' : 'plain';
       const mcpServers = bridge ? [{ name: 'demo_studio', command: process.execPath,
         args: [helper, mcpMode, ...(requirementsTurn ? [requirementsShape] : [])], env: [

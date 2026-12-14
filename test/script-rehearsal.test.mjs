@@ -5,9 +5,12 @@ import { createArtifactService } from '../dist-server/artifacts.js';
 import { createScriptService } from '../dist-server/scripts.js';
 import { AiTaskError } from '../dist-server/ai/contracts.js';
 import { fixture, makePlan, runningTask, sourceZip, waitForTask } from '../test-support/plan-fixture.mjs';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { createStudio } from '../server/studio.mjs';
+import { injectHttp } from '../test-support/http-inject.mjs';
 
 async function until(repository, taskId, matches) {
   for (let i = 0; i < 150; i++) {
@@ -42,6 +45,98 @@ async function setup(t, rehearse, repair, preflight) {
   const ended = (taskId) => until(repository, taskId, (value) => value.endedAt);
   return { scripts, repository, id, body, snapshot, start, awaiting, confirm, ended };
 }
+
+async function connectionFixture(t, checkScriptInBrowser) {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'studio-rehearsal-'));
+  const keys = new Map();
+  const calls = [];
+  const studio = await createStudio({ dataRoot, credentialStorage: {
+    async put(ref, value) { keys.set(ref, value); },
+    async get(ref) { return keys.get(ref); },
+    async delete(ref) { keys.delete(ref); },
+  }, acpAdapter: {
+    async execute(input, { connection }) {
+      const { mode } = input.context.operationPlan;
+      calls.push([mode, connection.id, connection.model, connection.credential]);
+      const draft = structuredClone(input.context.currentPlan);
+      if (mode === 'prepare') draft.steps[0].actions = [{ op: 'observe', target: 'result' }];
+      if (mode === 'repair') draft.elements[0].value = 'fixed-result';
+      return { reply: '已调整。', delivery: { kind: 'plan', draft } };
+    },
+  }, recordingOptions: { checkScriptInBrowser, resolveRehearsalTarget: async () => ({}) } });
+  t.after(async () => { await studio.close(); await rm(dataRoot, { recursive: true, force: true }); });
+  const { repository } = studio;
+  const send = (method, url, payload, headers) => injectHttp(studio.app, { method, url, payload, headers });
+  const add = async (name) => (await send('POST', '/api/v1/connections', {
+    name, kind: 'api_key', provider: 'deepseek', model: name, apiKey: 'fake-' + name,
+  })).json().data.id;
+  const a = await add('A');
+  const b = await add('B');
+  const setting = '/api/v1/new-project-connection';
+  const choose = async (connectionId) => send('PUT', setting, { connectionId },
+    { 'if-match': (await send('GET', setting)).headers.etag });
+  const { id } = (await send('POST', '/api/v1/projects', { title: '合成旧项目', brief: '测试', connectionId: a })).json().data;
+  const task = runningTask(repository, id, 't-source');
+  const source = await createArtifactService(repository).publishArtifact(task.id, { kind: 'source', extension: '.zip',
+    mime: 'application/zip', bytes: sourceZip(), metadata: { sourceKind: 'imported', adapterId: 'synthetic' } });
+  repository.saveTask({ ...task, state: 'succeeded' });
+  const start = async (requestId, prepare = false) => {
+    const body = makePlan(id);
+    Object.assign(body.steps[0], { operation: '查看结果', expectedResult: '显示测试值' });
+    if (prepare) body.steps[0].actions = [];
+    repository.saveOperationDraft({ projectId: id, sourceId: source.id, editToken: requestId, generated: body, body, pendingIds: [] });
+    const response = await send('POST', '/api/v1/projects/' + id + '/scripts', { requestId, operationPlanToken: requestId });
+    assert.equal(response.statusCode, 202, response.body);
+    return response.json().data.taskId;
+  };
+  return { send, start, choose, repository, a, b, calls };
+}
+
+for (const legacy of [false, true]) {
+  test('自测准备与修复固定同一连接，运行中禁止切换和修改凭据 · ' + (legacy ? '旧项目绑定' : '统一选择'), async (t) => {
+    const gate = Promise.withResolvers();
+    const { send, start, choose, repository, a, b, calls } = await connectionFixture(t, async (_target, input, signal) => {
+      if (input.plan.elements[0].value === 'fixed-result') return { ok: true };
+      signal.addEventListener('abort', gate.resolve, { once: true });
+      await gate.promise;
+      return { ok: false, code: 'STEP_FAILED', stepId: 'read', message: '缺少目标' };
+    });
+    const selected = legacy ? a : b;
+    if (!legacy) assert.equal((await choose(selected)).statusCode, 200);
+    const path = '/api/v1/connections/' + selected;
+    const taskId = await start('pinned', true);
+    try {
+      const task = await until(repository, taskId, (entry) => entry.phase === 'rehearsal_preflight');
+      assert.equal(task.connectionId, selected);
+      assert.equal(repository.hasActiveConnectionTask(selected), true);
+      for (const request of [() => choose(legacy ? b : a), () => choose(null),
+        () => send('PATCH', path, { apiKey: 'replacement' }), () => send('PATCH', path, { enabled: false })]) {
+        const denied = await request();
+        assert.equal(denied.statusCode, 409, denied.body);
+        assert.equal(denied.json().error.code, 'RESOURCE_BUSY');
+      }
+      assert.equal((await send('DELETE', path + '/credential', {})).statusCode, 409);
+    } finally { gate.resolve(); }
+    const done = await waitForTask(send, taskId);
+    assert.equal(done.state, 'succeeded', JSON.stringify(done.error));
+    const model = legacy ? 'A' : 'B';
+    assert.deepEqual(calls, ['prepare', 'repair'].map((mode) => [mode, selected, model, 'fake-' + model]));
+    assert.equal(repository.hasActiveConnectionTask(selected), false);
+    assert.equal((await choose(legacy ? b : a)).statusCode, 200);
+    assert.equal((await send('PATCH', path, { apiKey: 'replacement', enabled: false })).statusCode, 200);
+  });
+}
+
+test('显式清空连接后纯本地自测仍可发布，需要 AI 时不回退旧项目账号', async (t) => {
+  const { send, start, choose, repository, calls } = await connectionFixture(t, async () => ({ ok: true }));
+  assert.equal((await choose(null)).statusCode, 200);
+  const local = await start('no-ai');
+  assert.equal((await waitForTask(send, local)).state, 'succeeded');
+  assert.equal(repository.getTask(local).connectionId, null);
+  const missing = await waitForTask(send, await start('needs-ai', true));
+  assert.equal(missing.error?.code, 'CONNECTION_UNAVAILABLE');
+  assert.deepEqual(calls, []);
+});
 
 test('下一步短时提示失效时改为标注已核对的业务结果', async (t) => {
   const markers = [];

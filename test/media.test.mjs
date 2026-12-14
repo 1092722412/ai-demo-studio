@@ -2,12 +2,76 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { unzipSync, strFromU8 } from 'fflate';
 import { createMediaService } from '../dist-server/media.js';
 import { compileTimeline } from '../dist-server/media-timeline.js';
 import { mediaFixture } from '../test-support/media-fixture.mjs';
 import { waitForTask } from '../test-support/plan-fixture.mjs';
-import { renderHyperFrames } from '../workers/media.mjs';
+import { renderHyperFrames, renderMedia } from '../workers/media.mjs';
+import { composeMedia, layerRanges } from '../workers/media-composite.mjs';
+
+test('长片只在图层切换时绘制，保留空白、重叠和相邻字幕的逐帧边界', () => {
+  const ranges = layerRanges([
+    { startMs: 900, endMs: 2400 }, { startMs: 950, endMs: 1550 },
+    { startMs: 1550, endMs: 1800 }, { startMs: 1801, endMs: 1802 },
+  ], 30, 16860);
+  assert.deepEqual(ranges, [
+    { frames: 27, visible: [] }, { frames: 2, visible: [0] },
+    { frames: 18, visible: [0, 1] }, { frames: 7, visible: [0, 2] },
+    { frames: 18, visible: [0] }, { frames: 16788, visible: [] },
+  ]);
+});
+
+test('合成按绝对采样点放置旁白，无讲解时补静音，停止后不遗留图层文件', async (t) => {
+  const { root } = await mediaFixture(t);
+  const controller = new AbortController();
+  const input = { projectDir: root, outputPath: join(root, 'video.mp4'), signal: controller.signal,
+    fps: 25, composition: { visuals: [], voices: [], durationMs: 3000 } };
+  const filters = () => readFile(join(root, 'layers', 'filters.txt'), 'utf8');
+  await composeMedia(input, null, 'ffmpeg', async (command, args, cwd, output) => {
+    assert.match(await filters(), /anullsrc=.*atrim=end_sample=144000/);
+    await writeFile(output, '首版成片');
+  });
+  input.composition.voices = [{ startMs: 100, endMs: 550 }, { startMs: 900, endMs: 1600 }];
+  await assert.rejects(composeMedia(input, null, 'ffmpeg', async (command, args, cwd, output, signal, progress, frames) => {
+    assert.equal(frames, 75);
+    assert.deepEqual(args.filter((arg) => arg.endsWith('.mp3')), ['assets/voice-1.mp3', 'assets/voice-2.mp3']);
+    const graph = await filters();
+    assert.match(graph, /atrim=end_sample=21600,.*adelay=4800S:all=1,apad=whole_len=26400/);
+    assert.match(graph, /atrim=end_sample=33600,.*adelay=16800S:all=1,apad=whole_len=50400/);
+    await writeFile(output, '未完成');
+    controller.abort();
+    signal.throwIfAborted();
+  }), { name: 'AbortError' });
+  await assert.rejects(filters(), { code: 'ENOENT' });
+  assert.equal(await readFile(input.outputPath, 'utf8'), '首版成片');
+});
+
+test('快速合成不可用时回退原渲染器，取消后不回退', async (t) => {
+  const { root } = await mediaFixture(t);
+  const controller = new AbortController();
+  const stages = [];
+  const input = { projectDir: root, outputPath: join(root, 'video.mp4'), signal: controller.signal,
+    fps: 30, composition: { durationMs: 3000, visuals: [], voices: [] }, onProgress: (stage) => stages.push(stage) };
+  const previous = process.env.DEMO_STUDIO_FFMPEG;
+  const cli = process.env.DEMO_STUDIO_HYPERFRAMES;
+  try {
+    delete process.env.DEMO_STUDIO_HYPERFRAMES;
+    process.env.DEMO_STUDIO_FFMPEG = join(root, 'missing-ffmpeg');
+    await renderMedia(input, async (options) => {
+      assert.equal(options, input);
+      stages.push('original');
+    });
+    assert.deepEqual(stages, ['composite', 'fallback', 'original']);
+    controller.abort();
+    await assert.rejects(renderMedia(input, assert.fail), { name: 'AbortError' });
+  } finally {
+    if (previous === undefined) delete process.env.DEMO_STUDIO_FFMPEG;
+    else process.env.DEMO_STUDIO_FFMPEG = previous;
+    if (cli !== undefined) process.env.DEMO_STUDIO_HYPERFRAMES = cli;
+  }
+});
 
 test('人工字幕使用独立文案，保留原讲解音频及字幕边界', async (t) => {
   const { capture } = await mediaFixture(t);
@@ -16,6 +80,36 @@ test('人工字幕使用独立文案，保留原讲解音频及字幕边界', as
   const voice = timeline.segments.find(({ narrationId }) => narrationId === 'line');
   assert.equal(voice.audioArtifactId, capture.audio[0].artifactId);
   assert.deepEqual(voice.cues, [{ startMs: 950, endMs: 1550, text: '已核对测试值' }]);
+});
+
+test('结果提前返回时顺延旁白与字幕，实测验证和标框时刻保持不变', async (t) => {
+  const { capture } = await mediaFixture(t);
+  capture.plan.narration.push({ id: 'intro', stepId: 'read', anchor: 'start', text: '先查看页面。' });
+  capture.audio.push({ narrationId: 'intro', artifactId: 'a-intro', durationMs: 1100,
+    cues: [{ startMs: 0, endMs: 1100, text: '先查看页面。' }] });
+  const compile = () => compileTimeline(capture, capture.plan.profile, { taskId: capture.taskId, captureArtifactId: 'a-test' });
+  const { segments } = compile();
+  const voices = segments.filter(({ narrationId }) => narrationId);
+  assert.deepEqual(voices.map(({ narrationId, startMs, endMs }) => [narrationId, startMs, endMs]),
+    [['intro', 250, 1350], ['line', 1350, 2050]]);
+  assert.deepEqual(voices[1].cues, [{ startMs: 1400, endMs: 2000, text: '当前显示测试值。' }]);
+  assert.deepEqual(capture.events.map(({ atMs }) => atMs), [250, 900, 2400]);
+  assert.equal(segments.flatMap(({ overlays }) => overlays)[0].startMs, 900);
+  capture.events[2].atMs = 2049;
+  assert.throws(compile, { code: 'NEEDS_RERECORD' });
+});
+
+test('结果返回较慢时等待实测验证，每个锚点按方案顺序完整播放多段旁白', async (t) => {
+  const { capture } = await mediaFixture(t);
+  capture.events[1].atMs = 1500;
+  for (const [id, anchor, durationMs] of [['intro', 'start', 600], ['detail', 'start', 500], ['end', 'verified', 200]]) {
+    capture.plan.narration.push({ id, stepId: 'read', anchor, text: '查看页面。' });
+    capture.audio.unshift({ narrationId: id, artifactId: 'a-' + id, durationMs,
+      cues: [{ startMs: 0, endMs: durationMs, text: '查看页面。' }] });
+  }
+  const { segments } = compileTimeline(capture, capture.plan.profile, { taskId: capture.taskId, captureArtifactId: 'a-test' });
+  assert.deepEqual(segments.filter(({ narrationId }) => narrationId).map(({ narrationId, startMs, endMs }) =>
+    [narrationId, startMs, endMs]), [['intro', 250, 850], ['detail', 850, 1350], ['line', 1500, 2200], ['end', 2200, 2400]]);
 });
 
 test('仅完整项目内采集清单及实际可用素材可发起渲染', async (t) => {
@@ -42,11 +136,15 @@ test('仅完整项目内采集清单及实际可用素材可发起渲染', async
 });
 
 test('编译原片绝对时间与实测标注，拒绝超窗、重叠字幕和越界锚点', async (t) => {
-  const ctx = await mediaFixture(t, async ({ projectDir, outputPath }) => {
+  const ctx = await mediaFixture(t, async ({ projectDir, outputPath, composition }) => {
     assert.equal(await readFile(join(projectDir, 'assets', 'desktop.mp4'), 'utf8'), '合成原片');
     const html = await readFile(join(projectDir, 'index.html'), 'utf8');
     assert.match(html, /src="assets\/desktop.mp4"/);
     assert.match(html, /data-start="0.95"/);
+    assert.doesNotMatch(composition.html, /<(audio|video|script)\b/);
+    assert.deepEqual(composition.html.match(/<div class="clip[^>]+>/g), html.match(/<div class="clip[^>]+>/g));
+    assert.deepEqual(composition.visuals, [{ startMs: 900, endMs: 2400 }, { startMs: 950, endMs: 1550 }]);
+    assert.deepEqual(composition.voices, [{ startMs: 900, endMs: 1600 }]);
     await writeFile(outputPath, '合成输出');
   });
   const started = await ctx.start('valid');
@@ -183,10 +281,55 @@ test('媒体执行器在工程目录中调用配置的本机 CLI 入口并传递
   }
 });
 
+test('渲染超过原来的三十分钟仍可完成，手动停止仍能终止进程', async (t) => {
+  const { root } = await mediaFixture(t);
+  const cli = join(root, 'long-render.mjs');
+  const outputPath = join(root, 'render.mp4');
+  await writeFile(cli, `import { existsSync, writeFileSync } from 'node:fs';
+    import { setTimeout as delay } from 'node:timers/promises';
+    writeFileSync('started', '1');
+    while (!existsSync('finish')) await delay(10);
+    writeFileSync('render.mp4', '合成成片');`);
+  const previous = process.env.DEMO_STUDIO_HYPERFRAMES;
+  process.env.DEMO_STUDIO_HYPERFRAMES = cli;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    for (const cancel of [false, true]) {
+      const controller = new AbortController();
+      const result = renderHyperFrames({ projectDir: root, outputPath, fps: 25, signal: controller.signal })
+        .catch((error) => error);
+      try {
+        for (let i = 0; i < 200 && !(await readFile(join(root, 'started')).catch(() => null)); i++) await delay(10);
+        assert.equal(await readFile(join(root, 'started'), 'utf8'), '1');
+        t.mock.timers.tick(24 * 60 * 60 * 1000);
+        if (cancel) {
+          controller.abort();
+          assert.equal(await result, controller.signal.reason);
+        } else {
+          await writeFile(join(root, 'finish'), '1');
+          assert.equal(await result, undefined);
+          assert.equal(await readFile(outputPath, 'utf8'), '合成成片');
+          await rm(join(root, 'finish'));
+          await rm(join(root, 'started'));
+        }
+      } finally {
+        controller.abort();
+        await result;
+      }
+    }
+  } finally {
+    t.mock.timers.reset();
+    if (previous === undefined) delete process.env.DEMO_STUDIO_HYPERFRAMES;
+    else process.env.DEMO_STUDIO_HYPERFRAMES = previous;
+  }
+});
+
 test('后期保留明确的工具失败原因，任务记录不回显工具原始输出', async (t) => {
   const ctx = await mediaFixture(t, renderHyperFrames);
   const cli = join(ctx.root, 'failing-hyperframes.mjs');
-  await writeFile(cli, `process.stdout.write('@hf-progress {"code":"assemble","pct":90}\\n');
+  await writeFile(cli, `process.stdout.write('@hf-progress invalid\\n@hf-progress {"code":"capture","pct":42}\\n');
+    process.stdout.write('@hf-progress {"code":"capture","pct":42}\\n@hf-progress {"code":"synthetic-private-path","pct":55}\\n');
+    process.stdout.write('@hf-progress {"code":"assemble","pct":90}\\n');
     console.error('No space left on device: synthetic-private-path'); process.exitCode = 7;`);
   const previous = process.env.DEMO_STUDIO_HYPERFRAMES;
   process.env.DEMO_STUDIO_HYPERFRAMES = cli;
@@ -197,6 +340,10 @@ test('后期保留明确的工具失败原因，任务记录不回显工具原�
     assert.match(failed.error.message, /空间不足/);
     assert.match(failed.error.message, /合并音视频.*退出码 7/);
     assert.doesNotMatch(failed.error.message, /synthetic-private-path/);
+    const events = ctx.repository.listEvents(failed.taskId);
+    assert.deepEqual(events.map((event) => event.payload.label).filter((label) => label?.includes('%')),
+      ['渲染画面 · 42%', '合并音视频 · 90%']);
+    assert.doesNotMatch(JSON.stringify(events), /synthetic-private-path/);
   } finally {
     if (previous === undefined) delete process.env.DEMO_STUDIO_HYPERFRAMES;
     else process.env.DEMO_STUDIO_HYPERFRAMES = previous;

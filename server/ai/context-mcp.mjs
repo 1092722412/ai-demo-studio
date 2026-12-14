@@ -6,14 +6,16 @@ import { callProjectTool, demoSystemTool, operationPlanTool, projectTools, requi
 
 const [contextFile, projectRoot, systemRoot = projectRoot] = process.argv.slice(2);
 const probe = contextFile === '--acp-probe';
+const advisory = contextFile === '--acp-read';
 const plan = contextFile === '--acp-plan';
 const system = contextFile === '--acp-system';
 const requirements = ['plain', 'scoped', 'storyboard'].includes(projectRoot) ? requirementsTool(projectRoot) : null;
-const acp = probe || plan || system || contextFile === '--acp';
+const acp = probe || advisory || plan || system || contextFile === '--acp';
 const server = new Server({ name: 'ai-demo-studio', version: '1.0.0' }, { capabilities: { tools: {} } });
 
 server.setRequestHandler(ListToolsRequestSchema, () => ({
   tools: probe ? projectTools.filter(({ name }) => name === 'read_attachment')
+    : advisory ? projectTools.filter(({ name }) => ['get_demo_brief', 'read_attachment', 'get_current_source'].includes(name))
     : [...projectTools, ...(plan ? [operationPlanTool] : []), ...(system ? [demoSystemTool] : []),
       ...(acp && requirements ? [requirements] : [])],
 }));

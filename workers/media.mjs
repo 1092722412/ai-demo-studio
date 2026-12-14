@@ -42,16 +42,16 @@ export async function archiveMediaProject(outputPath, projectDir, files, signal)
   }
 }
 
-function run(command, args, cwd, outputPath, signal) {
+function run(command, args, cwd, outputPath, signal, onProgress, totalFrames) {
   signal.throwIfAborted();
   return new Promise((done, reject) => {
     const windows = process.platform === 'win32';
     const child = spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: !windows,
       env: { ...process.env, ...mediaToolPaths(), ...mediaBrowserPath(), HYPERFRAMES_RENDER_DETACHED: '0',
         HYPERFRAMES_NO_TELEMETRY: '1', DO_NOT_TRACK: '1' } });
-    let stopped = false;
     let stop = Promise.resolve();
     let renderStage;
+    let encoded = 0;
     let progressLine = '';
     let stderr = '';
     let artifactValidated = false;
@@ -60,8 +60,20 @@ function run(command, args, cwd, outputPath, signal) {
       const lines = (progressLine + chunk).split('\n');
       progressLine = lines.pop().slice(-4096);
       for (const line of lines) {
-        const progress = /^@hf-progress \{"code":"([a-z_]{1,40})"/.exec(line);
-        if (progress) renderStage = progress[1];
+        if (totalFrames && line.startsWith('frame=') && !signal.aborted) {
+          encoded = Number(line.slice(6));
+          if (Number.isSafeInteger(encoded)) onProgress?.('composite', Math.min(99, 15 + Math.floor(84 * encoded / totalFrames)));
+          continue;
+        }
+        if (!line.startsWith('@hf-progress ') || signal.aborted) continue;
+        let progress;
+        try { progress = JSON.parse(line.slice('@hf-progress '.length)); }
+        catch { continue; }
+        if (typeof progress?.code !== 'string' || !/^[a-z_]{1,40}$/.test(progress.code)) continue;
+        renderStage = progress.code;
+        if (Number.isFinite(progress.pct) && progress.pct >= 0 && progress.pct <= 100) {
+          onProgress?.(renderStage, Math.round(progress.pct));
+        }
       }
     });
     child.stderr.setEncoding('utf8');
@@ -71,8 +83,6 @@ function run(command, args, cwd, outputPath, signal) {
       stderr = output.slice(-8192);
     });
     function cancel() {
-      if (stopped) return;
-      stopped = true;
       if (!child.pid) return;
       if (windows) {
         stop = new Promise((finish) => {
@@ -86,21 +96,21 @@ function run(command, args, cwd, outputPath, signal) {
         try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill(); }
       }
     }
-    const timer = setTimeout(cancel, 30 * 60 * 1000);
+    // 长视频可能长时间停留在同一阶段，只在工作台明确要求取消时停止进程。
     signal.addEventListener('abort', cancel, { once: true });
     child.once('error', reject);
     child.once('close', async (code, signalName) => {
-      clearTimeout(timer);
       signal.removeEventListener('abort', cancel);
       await stop;
+      if (signal.aborted) { reject(signal.reason); return; }
       // Windows 下 HyperFrames 可能在验证并写完成片后异常退出，交由工作台独立复检。
-      if (!stopped && !signal.aborted && windows && (code >>> 0) === 0xc0000409 && artifactValidated) {
+      if (windows && (code >>> 0) === 0xc0000409 && artifactValidated) {
         const output = await stat(outputPath).catch(() => null);
         if (output?.isFile() && output.size > 0) { done(); return; }
       }
-      if (stopped || code !== 0) {
-        const failure = stopped ? 'RENDER_TIMEOUT'
-          : /ENOSPC|no space left|not enough space on the disk|disk full/i.test(stderr) ? 'RENDER_DISK_FULL'
+      const missingFrames = totalFrames && (!Number.isSafeInteger(encoded) || encoded < 1 || Math.abs(encoded - totalFrames) > 1);
+      if (code !== 0 || missingFrames) {
+        const failure = /ENOSPC|no space left|not enough space on the disk|disk full/i.test(stderr) ? 'RENDER_DISK_FULL'
           : /Target closed|Session closed|browser.*(?:crash|disconnect)|Failed to launch the browser|ProtocolError/i.test(stderr) ? 'RENDER_BROWSER_FAILED'
           : /ffmpeg.*(?:error|failed|not found|ENOENT)|(?:encoder|encode|extraction) failed/i.test(stderr) ? 'RENDER_FFMPEG_FAILED'
           : 'RENDER_TOOL_FAILED';
@@ -142,7 +152,7 @@ export async function hyperframesEntry() {
   return fileURLToPath(new URL(typeof bin === 'string' ? bin : bin.hyperframes, packageFile));
 }
 
-export async function renderHyperFrames({ projectDir, outputPath, fps, signal }) {
+export async function renderHyperFrames({ projectDir, outputPath, fps, signal, onProgress }) {
   let cliPath;
   try {
     cliPath = await hyperframesEntry();
@@ -151,5 +161,24 @@ export async function renderHyperFrames({ projectDir, outputPath, fps, signal })
     throw Object.assign(new Error('HyperFrames CLI 入口不可用。'), { code: 'HYPERFRAMES_UNAVAILABLE', cause });
   }
   const workers = process.platform === 'win32' ? ['--workers', '1'] : [];
-  await run(process.execPath, [cliPath, 'render', '--output', outputPath, '--format', 'mp4', '--fps', String(fps), ...workers], projectDir, outputPath, signal);
+  await run(process.execPath, [cliPath, 'render', '--output', outputPath, '--format', 'mp4', '--fps', String(fps), ...workers], projectDir, outputPath, signal, onProgress);
+}
+
+export async function renderMedia(input, fallback = renderHyperFrames) {
+  const { composition, signal, onProgress } = input;
+  const { HYPERFRAMES_FFMPEG_PATH: ffmpeg } = mediaToolPaths();
+  const browser = process.env.HYPERFRAMES_BROWSER_PATH || process.env.PRODUCER_HEADLESS_SHELL_PATH ||
+    process.env.PUPPETEER_EXECUTABLE_PATH || mediaBrowserPath().HYPERFRAMES_BROWSER_PATH;
+  if (composition && ffmpeg && (browser || !composition.visuals.length) && !process.env.DEMO_STUDIO_HYPERFRAMES) {
+    try {
+      const { composeMedia } = await import('./media-composite.mjs');
+      await composeMedia(input, browser, ffmpeg, run);
+      return;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (['ENOSPC', 'RENDER_DISK_FULL'].includes(error?.code)) throw error;
+      onProgress?.('fallback', 0);
+    }
+  }
+  await fallback(input);
 }

@@ -55,6 +55,8 @@ export async function writeMediaProject(projectDir: string, capture: CaptureMani
   };
   let clipIndex = 0;
   const tags = [`<video class="clip desktop" ${clip('desktop', 0, capture.durationMs)} src="assets/desktop.mp4" data-volume="0" muted playsinline></video>`];
+  const voices: MediaClip[] = [];
+  const visuals: MediaClip[] = [];
   const zCaption = capture.plan.layers.find(({ type }) => type === 'captions')!.z;
   const visual = new Map<string, Array<{ x: number; y: number; width: number; height: number }>>();
   for (const event of capture.events) {
@@ -94,17 +96,20 @@ export async function writeMediaProject(projectDir: string, capture: CaptureMani
   for (const segment of manifest.segments) {
     signal.throwIfAborted();
     if (segment.audioArtifactId) {
+      voices.push({ startMs: segment.startMs, endMs: segment.endMs });
       const name = 'assets/voice-' + (++voiceIndex) + '.mp3';
       await copyFile(paths.get(segment.audioArtifactId)!, join(projectDir, name));
       files.push(name);
       tags.push(`<audio class="clip" ${clip('voice', segment.startMs, segment.endMs)} src="${name}" data-volume="1"></audio>`);
     }
     for (const cue of segment.cues) {
+      visuals.push({ startMs: cue.startMs, endMs: cue.endMs });
       const style = textStyle(segment.stepId, subtitle.position, subtitle.sizePx, zCaption, cue.text, cue.startMs, cue.endMs) +
         `;color:${subtitle.color};background:rgba(${background.join(',')},${subtitle.opacity});font-family:${font},sans-serif`;
       tags.push(`<div class="clip text" ${clip('caption', cue.startMs, cue.endMs)} style="${escape(style)}">${escape(cue.text)}</div>`);
     }
     for (const overlay of segment.overlays) {
+      visuals.push({ startMs: overlay.startMs, endMs: overlay.endMs });
       const attributes = clip(overlay.type, overlay.startMs, overlay.endMs);
       if (overlay.type === 'card') {
         const style = textStyle(segment.stepId, overlay.position, Math.min(36, subtitle.sizePx), overlay.z,
@@ -120,10 +125,16 @@ export async function writeMediaProject(projectDir: string, capture: CaptureMani
   }
   const canvas = `data-duration="${time(capture.durationMs)}" data-fps="${manifest.profile.output.fps}" data-width="${widthPx}" ` +
     `data-height="${heightPx}" style="width:${widthPx}px;height:${heightPx}px"`;
-  const html = template.replace('{{canvas}}', () => canvas).replace('{{clips}}', () => tags.join('\n    '));
+  const page = (clips: string[]) => template.replace('{{canvas}}', () => canvas).replace('{{clips}}', () => clips.join('\n    '));
+  const html = page(tags);
   const timeline = JSON.stringify({ durationMs: capture.durationMs, widthPx, heightPx, segments: manifest.segments }, null, 2);
   await writeFile(join(projectDir, 'index.html'), html);
   await writeFile(join(projectDir, 'timeline.json'), timeline);
   await writeFile(join(projectDir, 'README.md'), '解压整个工程，在解压目录运行已安装的 HyperFrames CLI 的 preview 或 render 命令。素材位于 assets。\n');
-  return { files, timeline };
+  // 只复用工作台生成并转义过的静态图层，不读取编辑器或外部工程中的 HTML。
+  const composition = widthPx === capture.widthPx && heightPx === capture.heightPx ? {
+    widthPx, heightPx, durationMs: capture.durationMs, voices, visuals,
+    html: page(tags.filter((tag) => tag.startsWith('<div '))),
+  } : null;
+  return { files, timeline, composition };
 }

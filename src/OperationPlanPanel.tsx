@@ -58,6 +58,7 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
   const planTask = task?.taskId === snapshot?.taskId ? task : storedPlanTask?.taskId === snapshot?.taskId ? storedPlanTask : null;
   const rehearsalError = scriptTask?.phase !== 'rehearsal_consent' ? scriptTask?.error : null;
   const editable = current && !hidden && (!busy || rendering);
+  const savePaused = rendering || (task?.kind === 'record' && isTaskActive(task.state));
   const generating = isTaskActive(planTask?.state);
 
   useEffect(() => { setRequirement(scopeJump); }, [scopeJump]);
@@ -98,7 +99,8 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
     if (saving.current) return saving.current;
     const change = submitted.current;
     if (!change) return Promise.resolve(true);
-    if (change.sourceId !== sourceId || conflict) return Promise.resolve(false);
+    if (change.sourceId !== sourceId || conflict || savePaused) return Promise.resolve(false);
+    setFailure('');
     setSaveState('正在保存…');
     saving.current = api.saveOperationPlan(projectId, change.token, change.body).then((saved) => {
       if (!saved.draft || saved.draft.sourceId !== change.sourceId) throw new Error('保存期间系统版本已变更。');
@@ -114,7 +116,8 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
     }).catch((reason) => {
       setFailure(message(reason));
       setSaveState('有未保存的修改');
-      setConflict(reason instanceof ApiError && reason.status === 409);
+      // 其他窗口可能刚启动录制或渲染。任务占用不改变编辑基线，仍可用原令牌重试。
+      setConflict(reason instanceof ApiError && reason.status === 409 && reason.code !== 'RESOURCE_BUSY');
       return false;
     }).finally(() => { saving.current = null; });
     return saving.current;
@@ -128,10 +131,10 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
   useEffect(() => () => { void flushRef.current(); }, []);
 
   useEffect(() => {
-    if (!edited || conflict) return;
+    if (!edited || conflict || savePaused) return;
     const timeout = window.setTimeout(() => { void flushRef.current(); }, 300);
     return () => window.clearTimeout(timeout);
-  }, [edited, conflict]);
+  }, [edited, conflict, savePaused]);
 
   useEffect(() => {
     if (!edited) return;
@@ -214,7 +217,8 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
 
   return <>{preparation}<section className="panel handoff-section operation-plan" aria-labelledby="operation-plan-heading">
     <div className="handoff-card-heading"><h2 id="operation-plan-heading">操作方案清单</h2>
-      {saveState && <small role="status">{saveState}</small>}
+      {saveState && <small role="status">{savePaused && edited && !conflict
+        ? '修改暂存于本页，任务结束后自动保存' : saveState}</small>}
     </div>
     {generating && <p role="status">正在生成或更新操作方案…</p>}
     {planTask?.error && planTask.taskId !== task?.taskId && <p className="notice" role="alert">{planTask.error.message}</p>}
@@ -229,7 +233,7 @@ export function OperationPlanPanel({ projectId, sourceId, snapshot, legacy, hidd
         }).catch((reason) => setFailure(message(reason)));
       }}>放弃本地修改，读取最新草稿</button>
     </div>}
-    {!conflict && edited && failure && <button type="button" className="text-button" onClick={() => void flushChanges()}>重试保存</button>}
+    {!savePaused && !conflict && edited && failure && <button type="button" className="text-button" onClick={() => void flushChanges()}>重试保存</button>}
     {requirement && <div className="plan-scope-context">
       <strong>{scopeTitle || '对应需求'}</strong>
       <button type="button" className="text-button" onClick={onReturnScope}>返回需求条目</button>

@@ -11,11 +11,13 @@ import { canUseConnection } from '../dist-server/ai/agent-registry.js';
 import { initializeStore } from '../dist-server/store/repository.js';
 import { TaskService } from '../dist-server/tasks.js';
 import { resolveConnection } from '../dist-server/connections.js';
-import { credentialStore } from '../dist-server/credentials.js';
+import { workspaceConnectionId } from '../dist-server/settings.js';
+import { credentialStore, createCredentialService } from '../dist-server/credentials.js';
 import { AiTaskError } from '../dist-server/ai/contracts.js';
 import { currentProfile, validatePlan } from '../dist-server/plans.js';
 import { recoverScriptPublications, sourceBindingIssue } from '../dist-server/scripts.js';
 import { recoverZipPublications } from '../dist-server/artifacts.js';
+import { recoverAttachmentExtractions } from '../dist-server/services/artifact-jobs.js';
 import { conversationInstruction } from '../dist-server/services/projects.js';
 import { checkGeneratedSystem } from './generation-check.mjs';
 import generationRules from '../shared/generation-rules.json' with { type: 'json' };
@@ -64,9 +66,11 @@ export async function createStudio({ dataRoot = process.env.DEMO_STUDIO_DATA_DIR
 }
 
 async function setupStudio(dataDirectory, { adapter: injectedAdapter, acpAdapter = createAcpAdapter(applicationRoot),
-  credentialStorage = credentialStore, systemSourceBuilder,
+  credentialStorage = credentialStore, systemSourceBuilder, recordingOptions,
   systemGenerationCheck = checkGeneratedSystem, frontendDirectory = join(applicationRoot, 'dist') }) {
   const repository = await initializeStore(dataDirectory);
+  // 在接收配置请求前重试，避免系统凭据操作受到 HTTP 就绪钩子时限影响。
+  await createCredentialService(credentialStorage, repository).retryCleanup();
   const defaultConnection = injectedAdapter ? { id: 'codex-local', kind: 'codex', provider: 'codex', model: '' } : null;
   const runners = { ...(injectedAdapter ? { codex: injectedAdapter } : {}), 'api-key': acpAdapter, acp: acpAdapter };
   const managedRunners = [...new Set(Object.values(runners))];
@@ -111,9 +115,10 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, acpAdapter
     createRuntime: async (input) => {
       const projectRoot = repository.getProjectRoot(input.projectId);
       const task = repository.getTask(input.taskId);
-      const id = task?.connectionId ?? repository.getProject(input.projectId)?.connectionId ?? defaultConnection?.id;
+      const id = task?.kind === 'script' ? task.connectionId
+        : task?.connectionId ?? workspaceConnectionId(repository, repository.getProject(input.projectId)?.connectionId) ?? defaultConnection?.id;
       const connection = id ? repository.getConnection(id) : null;
-      const resolved = connection ? resolveConnection(connection) : defaultConnection;
+      const resolved = connection ? resolveConnection(connection) : null;
       if (!resolved) throw new AiTaskError('CONNECTION_UNAVAILABLE', '请在「设置 → AI 连接」中选择可用连接。');
       if (resolved.kind === 'api-key' || (resolved.kind === 'acp' && resolved.authMethod === 'key')) {
         try { resolved.credential = connection.credentialRef ? await credentialStorage.get(connection.credentialRef) : null; }
@@ -201,12 +206,13 @@ async function setupStudio(dataDirectory, { adapter: injectedAdapter, acpAdapter
     },
   };
 
+  recoverAttachmentExtractions(repository);
   recoverScriptPublications(repository);
   recoverZipPublications(repository, 'source', (task) => task.kind === 'ai',
     'AI 任务因工作台重启中断，请重新发起任务。');
   const deferredDirectories = repository.migrateProjectDirectories();
   if (deferredDirectories) console.warn(`有 ${deferredDirectories} 个项目目录待迁移，保留原目录并在下次启动重试。`);
-  const app = createHttpApp({ repository, tasks, adapters, credentialStorage,
+  const app = createHttpApp({ repository, tasks, adapters, credentialStorage, recordingOptions,
     connectionProbes: { ...(injectedAdapter ? { codex_app_server: executeAdapter } : {}), api_key: executeAdapter, acp: executeAdapter } });
   // 与进程内 API 固定在同一版本，构建中的磁盘更新在下次启动时加载。
   const frontend = await loadFrontend(frontendDirectory);
